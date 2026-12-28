@@ -101,6 +101,12 @@ pub struct User {
 }
 
 @derive(std.Json)
+pub struct GroupsReply { pub success: bool = false, pub data: Map<str, GroupNote> = Map.new() }
+
+@derive(std.Json)
+pub struct GroupNote { pub desc: str = "" }
+
+@derive(std.Json)
 pub struct Session { pub access_token: str = "", pub user: User = User {} }
 
 @derive(std.Json)

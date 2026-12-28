@@ -12,6 +12,15 @@ priv const TIMER_COPIED: u32 = 8
 priv const SUB_RESIZE: u32 = 9
 priv const STORE_PREFS: u32 = 10
 priv const STORE_SEEN: u32 = 11
+priv const STORE_CHAT: u32 = 13
+priv const STORE_CHOICE: u32 = 14
+priv const CHAT_KEY: str = "playground_messages"
+priv const CHAT_CHOICE_KEY: str = "playground_config"
+/// Elements whose scripts read a reply, keep the list at its end, and save a file.
+pub const CHAT_WIRE: str = "chat-wire"
+pub const CHAT_LIST: str = "chat-list"
+pub const FILE_SAVER: str = "file-saver"
+priv const TIMER_THOUGHT: u32 = 800_000_000
 priv const STORE_LANG: u32 = 12
 priv const LANG_KEY: str = "i18nextLng"
 /// Request number of the translations, away from the numbers of the API calls.
@@ -30,6 +39,8 @@ priv const REFRESH_MS: u32 = 600_000
 
 @derive(Copy, Eq, Show)
 pub enum Ask {
+    ChatGroups
+    ChatModels
     KeepLang
     Setup
     Refresh
@@ -174,6 +185,8 @@ pub fn init(mut s: State, mut cmds: web.Cmds<Msg>) {
     cmds.clock(CLOCK_ID)
     cmds.storage_get(STORE_PREFS, PREFS_KEY)
     cmds.storage_get(STORE_LANG, LANG_KEY)
+    cmds.storage_get(STORE_CHOICE, CHAT_CHOICE_KEY)
+    cmds.storage_get(STORE_CHAT, CHAT_KEY)
     if s.lang != "en" { fetch_texts(s, mut cmds) }
     cmds.set_title("New API")
     cmds.storage_get(STORE_SEEN, SEEN_KEY)
@@ -220,6 +233,10 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
     cmds.clock(CLOCK_ID)
     let page = "p=${s.paging.page}&page_size=${s.paging.size}"
     match s.route {
+        .Playground => {
+            send(mut s, .ChatGroups, "GET", "/api/user/self/groups", "", mut cmds)
+            chat_models(mut s, mut cmds)
+        }
         .Keys => {
             s.loading = true
             let name = web.percent_encode(s.key_name.trim())
@@ -330,6 +347,100 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
 }
 
 priv const DAY: i64 = 86_400
+
+priv fn chat_models(mut s: State, mut cmds: web.Cmds<Msg>) {
+    send(mut s, .ChatModels, "GET", "/api/user/models?group=${web.percent_encode(s.play.group)}", "", mut cmds)
+}
+
+/// Sends the conversation, whose last line is the empty reply to fill in.
+priv fn ask_model(mut s: State, mut cmds: web.Cmds<Msg>) {
+    let headers = json_object([("Content-Type", "\"application/json\""), ("Authorization", json_text("Bearer ${s.token}")), ("New-Api-User", "\"${s.user.id}\"")])
+    let call = json_object([("url", "\"/pg/chat/completions\""), ("headers", headers), ("body", json_text(s.play.request()))])
+    cmds.port(CHAT_WIRE, call)
+    cmds.port(CHAT_LIST, "end")
+}
+
+priv fn keep_chat(s: State, mut cmds: web.Cmds<Msg>) { cmds.storage_set(CHAT_KEY, s.play.log_text()) }
+
+priv fn keep_choice(s: State, mut cmds: web.Cmds<Msg>) { cmds.storage_set(CHAT_CHOICE_KEY, s.play.choice_text()) }
+
+priv fn chat_send(mut s: State, text: str, mut cmds: web.Cmds<Msg>) {
+    s.play.push_mine(text)
+    let n = s.play.log.len()
+    s.play.expect_reply(n)
+    ask_model(mut s, mut cmds)
+}
+
+/// Runs a button of a message.
+priv fn chat_do(mut s: State, act: ChatAct, id: i64, mut cmds: web.Cmds<Msg>) {
+    s.menu = .None
+    let at = s.play.find(id) ?? return
+    // While a reply arrives only looking and copying are allowed.
+    if s.play.busy && act != ChatAct.Copy && act != ChatAct.Plain && act != ChatAct.Thought {
+        toast(mut s, false, "Please wait for the current generation to complete", mut cmds)
+        return
+    }
+    match act {
+        .Copy => {
+            cmds.clipboard_write(split_thought(s.play.log[at].text).1)
+            s.copied = id
+            cmds.timeout(TIMER_COPIED, 2000)
+        }
+        .Plain => s.play.log[at].plain = !s.play.log[at].plain,
+        .Thought => s.play.log[at].thinking_open = !s.play.log[at].thinking_open,
+        .Again => {
+            s.play.expect_reply(if s.play.log[at].mine { at + 1 } else { at })
+            ask_model(mut s, mut cmds)
+        }
+        .Edit => {
+            // From a failed reply this edits the question before it.
+            let from = at
+            while s.play.log[from].stage == Stage.Failed && from > 0 { from -= 1 }
+            s.play.editing = s.play.log[from].id
+            s.play.edit_text = s.play.log[from].text.clone()
+        }
+        .Undo => s.play.edit_text = s.play.log[at].text.clone(),
+        .Leave => if s.play.edit_text == s.play.log[at].text { s.play.editing = 0 } else { s.dialog = .LeaveEdit },
+        .Save | .SaveSend => {
+            if s.play.edit_text.trim().is_empty() { return }
+            s.play.log[at].text = s.play.edit_text.clone()
+            s.play.editing = 0
+            if act == ChatAct.SaveSend {
+                s.play.log[at].at = 0
+                s.play.expect_reply(at + 1)
+                ask_model(mut s, mut cmds)
+            }
+            keep_chat(s, mut cmds)
+        }
+        .Drop => {
+            let _ = s.play.log.remove(at) catch { _ => return }
+            keep_chat(s, mut cmds)
+        }
+    }
+}
+
+/// News from the stream reader in `web/public/stream.js`.
+priv fn chat_news(mut s: State, name: str, data: str, mut cmds: web.Cmds<Msg>) -> bool {
+    let cut = data.find("\n") ?? data.len()
+    let ms = std.num.parse_i64(data[0..cut]) ?? 0
+    let rest = if cut < data.len() { data[cut + 1..data.len()].clone() } else { "" }
+    match name {
+        "open" => {
+            for i in 0..s.play.log.len() { if s.play.log[i].at == 0 { s.play.log[i].at = ms } }
+            keep_chat(s, mut cmds)
+        }
+        "data" => if s.play.busy { s.play.hear(ms, rest) } else { return false },
+        "end" => {
+            if !s.play.busy { return false }
+            let why = s.play.end(ms, std.num.parse_i64(rest) ?? 0)
+            if !why.is_empty() { toast(mut s, false, why, mut cmds) }
+            cmds.timeout(TIMER_THOUGHT, 1000)
+            keep_chat(s, mut cmds)
+        }
+        _ => return false,
+    }
+    true
+}
 
 priv fn load_usage(mut s: State, path: str, from: i64, until: i64, more: str, mut cmds: web.Cmds<Msg>) {
     s.loading = true
@@ -463,6 +574,10 @@ pub fn LogFilter.is_default(f: LogFilter) -> bool {
 
 pub fn State.field_text(s: State, field: Field) -> str {
     match field {
+        .ChatDraft => s.play.draft.clone(),
+        .ChatWord => s.play.word.clone(),
+        .ChatEdit => s.play.edit_text.clone(),
+        .ChatKnob(i) => s.play.values[i.to_u64()].clone(),
         .Username => s.username.clone(),
         .Password => s.password.clone(),
         .Password2 => s.password2.clone(),
@@ -532,6 +647,13 @@ pub fn State.field_text(s: State, field: Field) -> str {
 
 priv fn typed(mut s: State, field: Field, move text: str, mut cmds: web.Cmds<Msg>) {
     match field {
+        .ChatDraft => s.play.draft = text,
+        .ChatWord => s.play.word = text,
+        .ChatEdit => s.play.edit_text = text,
+        .ChatKnob(i) => {
+            s.play.values[i.to_u64()] = KNOBS[i.to_u64()].fit(text)
+            keep_choice(s, mut cmds)
+        }
         .Username => s.username = text,
         .Password => {
             s.password = text
@@ -1187,11 +1309,15 @@ priv fn save_vendor(mut s: State, mut cmds: web.Cmds<Msg>) {
     send(mut s, .SaveVendor(id == 0), if id == 0 { "POST" } else { "PUT" }, "/api/vendors/", body, mut cmds)
 }
 
-priv fn menu_selector(m: Menu) -> str {
+priv fn menu_selector(m: Menu, s_mobile: bool) -> str {
     match m {
         .None => "",
         .Lang => "#menu-lang",
         .LangPick => "#menu-lang-pick",
+        .ChatAttach => "#menu-chat-attach",
+        .ChatKnobs => "#menu-chat-knobs",
+        .ChatModels => if s_mobile { "#menu-chat-models-phone" } else { "#menu-chat-models" },
+        .ChatMore(id) => "#menu-chat-$id",
         .Account => "#menu-account",
         .PageSize => "#menu-page-size",
         .KeyRow(id) => "#menu-key-$id",
@@ -1259,7 +1385,7 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             } else {
                 s.menu = m
                 s.anchor = Anchor {}
-                cmds.measure(MEASURE_ID, menu_selector(m))
+                cmds.measure(MEASURE_ID, menu_selector(m, s.mobile))
                 if m == Menu.Bell {
                     s.seen = s.news()
                     cmds.storage_set(SEEN_KEY, s.seen)
@@ -1267,6 +1393,71 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             }
         }
         .CloseMenu => s.menu = .None,
+        .ChatSend => {
+            cmds.prevent_default()
+            if !s.play.can_send() { return false }
+            let text = s.play.draft.clone()
+            s.play.draft = ""
+            chat_send(mut s, text, mut cmds)
+        }
+        .ChatKey => {
+            let k = web.KeyEvent.parse(ev.value)
+            // Shift starts a new line, and Enter may still be choosing a word in an input method.
+            if s.play.editing > 0 && s.play.find(s.play.editing) is .Some(at) {
+                if k.key == "Escape" {
+                    chat_do(mut s, .Leave, s.play.editing, mut cmds)
+                } else if k.key == "Enter" && (k.mods == 2 || k.mods == 8) {
+                    chat_do(mut s, if s.play.log[at].mine { .SaveSend } else { .Save }, s.play.editing, mut cmds)
+                } else {
+                    return false
+                }
+                cmds.prevent_default()
+                return true
+            }
+            if k.key != "Enter" || k.mods % 2 == 1 || k.composing { return false }
+            cmds.prevent_default()
+            if !s.play.can_send() { return false }
+            let text = s.play.draft.clone()
+            s.play.draft = ""
+            chat_send(mut s, text, mut cmds)
+        }
+        .ChatStop => {
+            cmds.port(CHAT_WIRE, "")
+            let ms = if s.play.log.is_empty() { 0 } else { std.num.max(s.now * 1000 - s.play.log[s.play.log.len() - 1].at, 0) }
+            let _ = s.play.end(ms, -1)
+            keep_chat(s, mut cmds)
+        }
+        .ChatStarter(i) => {
+            if s.play.busy || s.play.models.is_empty() { return false }
+            chat_send(mut s, s.tr(STARTERS[i.to_u64()].1), mut cmds)
+        }
+        .ChatModel(i) => {
+            if i < s.play.models.len() { s.play.model = s.play.models[i].clone() }
+            s.play.word = ""
+            s.menu = .None
+            keep_choice(s, mut cmds)
+        }
+        .ChatGroup(i) => {
+            if i < s.play.groups.len() { s.play.group = s.play.groups[i].clone() }
+            keep_choice(s, mut cmds)
+            chat_models(mut s, mut cmds)
+        }
+        .ChatKnob(i) => {
+            s.play.on[i.to_u64()] = !s.play.on[i.to_u64()]
+            keep_choice(s, mut cmds)
+        }
+        .ChatDo(act, id) => chat_do(mut s, act, id, mut cmds),
+        .ChatSoon(search) => {
+            s.menu = .None
+            toast(mut s, false, if search { "Search feature in development" } else { "Feature in development" }, mut cmds)
+        }
+        .CopyCode(c) => if s.play.code(c) is .Some(found) {
+            cmds.clipboard_write(found.1)
+            toast(mut s, true, "Copied to clipboard", mut cmds)
+        },
+        .KeepCode(c) => if s.play.code(c) is .Some(found) {
+            cmds.port(FILE_SAVER, "${if found.0.is_empty() { "code.txt" } else { "code.${found.0}" }}\n${found.1}")
+        },
         .UseLang(i) => {
             s.menu = .None
             let code = LANGS[i].0
@@ -1426,6 +1617,19 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             if s.busy { return false }
             s.busy = true
             match s.dialog {
+                .ClearChat => {
+                    s.play.log.clear()
+                    s.play.editing = 0
+                    s.busy = false
+                    s.dialog = .None
+                    keep_chat(s, mut cmds)
+                    toast(mut s, true, "Conversation cleared", mut cmds)
+                }
+                .LeaveEdit => {
+                    s.play.editing = 0
+                    s.busy = false
+                    s.dialog = .None
+                }
                 .DeleteKey(id) => send(mut s, .DropKey, "DELETE", "/api/token/$id/", "", mut cmds),
                 .DeleteChannel(id) => send(mut s, .DropChannel, "DELETE", "/api/channel/$id/", "", mut cmds),
                 .DeleteUser(id) => ask_proof(mut s, .DeleteUser(id), mut cmds),
@@ -1836,6 +2040,9 @@ pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool 
             // Browsers count minutes to add to local time to get UTC.
             s.tz_min = 0 - c.tz_offset_min.to_i64()
         }
+        .Storage(STORE_CHAT, text) => s.play.read_log(text),
+        .Storage(STORE_CHOICE, text) => s.play.read_choice(text),
+        .Port(news) => return chat_news(mut s, news.event, news.data, mut cmds),
         .Storage(STORE_SEEN, text) => s.seen = text.clone(),
         .Storage(STORE_PREFS, text) => read_prefs(mut s, text),
         .Measure(MEASURE_ID, r) => {
@@ -1872,6 +2079,8 @@ pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool 
             }
             if id == TIMER_SEARCH {
                 reload_first(mut s, mut cmds)
+            } else if id == TIMER_THOUGHT {
+                for i in 0..s.play.log.len() { if s.play.log[i].stage != Stage.Arriving { s.play.log[i].thinking_open = false } }
             } else if id == TIMER_COPIED {
                 s.copied = 0
             } else if id == TOAST_BASE + s.toast.id {
@@ -2136,6 +2345,20 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
             if ok { load(mut s, mut cmds) }
         }
         .KeepLang => {},
+        .ChatGroups => {
+            let got = std.json.decode<GroupsReply>(body) ?? GroupsReply {}
+            s.play.groups = got.data.keys()
+            s.play.groups.sort()
+            if !s.play.groups.is_empty() && !s.play.groups.contains(s.play.group) {
+                s.play.group = if s.play.groups.contains("default") { "default" } else { s.play.groups[0].clone() }
+                chat_models(mut s, mut cmds)
+            }
+        }
+        .ChatModels => {
+            let got = std.json.decode<TextsReply>(body) ?? TextsReply {}
+            s.play.models = got.data.clone()
+            if !s.play.models.is_empty() && !s.play.models.contains(s.play.model) { s.play.model = s.play.models[0].clone() }
+        }
         .SavePrice(back) => {
             if worked(mut s, r, if back { "Default pricing restored" } else { "Model prices saved" }, mut cmds) { load(mut s, mut cmds) }
         }

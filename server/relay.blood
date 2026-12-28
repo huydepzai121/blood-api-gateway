@@ -53,7 +53,7 @@ priv fn Flight.call_to(f: Flight, c: Channel) -> Result<http.ClientRequest, str>
     let wrong_key = "Channel #${c.id} has an invalid key"
     let model = mapped_model(c, f.model)
     if to is .OpenAi && f.way is .OpenAi {
-        let text = rewrite_body(f.body, model, f.stream && f.path.ends_with("/completions")) ?? return .Err(BAD_BODY)
+        let text = rewrite_body(f.body, model, f.stream && f.path.ends_with("/completions"), f.token.id == 0) ?? return .Err(BAD_BODY)
         let call = post_json("$origin${f.path}", text).with_bearer(c.key) ?? return .Err(wrong_key)
         return .Ok(call)
     }
@@ -63,7 +63,7 @@ priv fn Flight.call_to(f: Flight, c: Channel) -> Result<http.ClientRequest, str>
         if to is .Claude && manner.thinking >= 0 { manner.thinking = claude_budget(ask, manner) }
         write_ask(to, ask, manner)
     } else if to is .Claude {
-        rewrite_body(f.body, model, false) ?? return .Err(BAD_BODY)
+        rewrite_body(f.body, model, false, false) ?? return .Err(BAD_BODY)
     } else {
         std.text.from_utf8_lossy(f.body)
     }
@@ -86,6 +86,9 @@ priv fn Flight.call_to(f: Flight, c: Channel) -> Result<http.ClientRequest, str>
         },
     }
 }
+
+/// Where the console sends its own chats, signed in as a user instead of with an API key.
+pub const PLAYGROUND: str = "/pg/chat/completions"
 
 priv const BAD_BODY: str = "The request body is not a valid chat request"
 
@@ -244,14 +247,15 @@ priv fn mapped_model(c: Channel, model: str) -> str {
     root.str_or(model, model) ?? model.clone()
 }
 
-/// Copies the JSON object, replacing `model` and asking a stream to end with its usage.
-priv fn rewrite_body(body: [u8], model: str, stream: bool) -> str fails { std.json.Bad, std.Malformed } {
+/// Copies the JSON object, replacing `model` and asking a stream to end with its usage. Calls from
+/// the playground also carry a `group`, which is ours alone.
+priv fn rewrite_body(body: [u8], model: str, stream: bool, from_playground: bool) -> str fails { std.json.Bad, std.Malformed } {
     let root = std.json.Cursor.new(body)
     let out = "{\"model\":${jstr(model)}"
     let walk = std.json.Cursor.new(body)
     while walk.next_field()? is .Some(f) {
         let name = f.key_str()?
-        let ours = name == "model" || (stream && name == "stream_options")
+        let ours = name == "model" || (stream && name == "stream_options") || (from_playground && name == "group")
         if !ours {
             out.push(",${jstr(name)}:")
             out.push(std.text.from_utf8_slice(root.field(name)?.raw()?)?)
@@ -284,10 +288,22 @@ priv fn guess_prompt(body: [u8]) -> u64 {
     } catch { std.json.Bad { .. } => bytes / 4 + 1 }
 }
 
-pub fn plan_relay(req: http.Request, path: str, request_id: str) -> Planned
+/// The signed-in user of a playground call, with a stand-in for the API key.
+priv fn playground_caller(req: http.Request, request_id: str) -> Result<(Token, User), http.Response> needs { sql.Db, std.sys.Clock } {
+    let .Some(user) = current_user(req) else { return .Err(relay_refusal(.OpenAi, 401, "", "Unauthorized, invalid access token", request_id)) }
+    if user.quota <= 0 { return .Err(relay_refusal(.OpenAi, 403, "insufficient_user_quota", "User quota is not enough", request_id)) }
+    let asked = std.json.Cursor.new(req.body_bytes()).str_or("group", "") ?? ""
+    if !may_use_group(user, asked) { return .Err(relay_refusal(.OpenAi, 403, "", "You can't use the group $asked", request_id)) }
+    let grp = if asked.is_empty() || asked == "auto" { user.grp.clone() } else { asked }
+    .Ok((Token { user_id: user.id, name: "playground-$grp", unlimited_quota: true, grp }, user))
+}
+
+pub fn plan_relay(req: http.Request, asked_path: str, request_id: str) -> Planned
     needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error }
 {
-    let (token, user) = match relay_token(req, request_id)? {
+    let own = asked_path == PLAYGROUND
+    let path = if own { "/v1/chat/completions" } else { asked_path.clone() }
+    let (token, user) = match if own { playground_caller(req, request_id) } else { relay_token(req, request_id)? } {
         .Ok(pair) => pair,
         .Err(reply) => return .Refuse(reply),
     }

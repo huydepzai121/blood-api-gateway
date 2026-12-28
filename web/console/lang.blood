@@ -75,11 +75,18 @@ priv fn fill(t: str, numbers: [str]) -> str {
 /// Translates everything on a drawn page that is not typed in by someone.
 pub fn translate(s: State, mut v: web.View<Msg>) {
     if s.texts.is_empty() { return }
+    // Parts marked `translate="no"` hold other people's words, such as a model's answer.
+    let theirs: Vec<bool> = []
+    for _ in 0..v.nodes.len() + 1 { theirs.push(false) }
+    for a in v.attrs { if a.name == "translate" { theirs[a.node.to_u64()] = true } }
     for i in 0..v.nodes.len() {
+        let up = v.nodes[i].parent.to_u64()
+        if up < theirs.len() && theirs[up] { theirs[v.nodes[i].id.to_u64()] = true; continue }
         if v.nodes[i].kind == web.NodeKind.Text { v.nodes[i].value = s.tr(v.nodes[i].value) }
     }
     let fixed = 0u32
     for i in 0..v.attrs.len() {
+        if theirs[v.attrs[i].node.to_u64()] { continue }
         let name = v.attrs[i].name.clone()
         if name == "readonly" { fixed = v.attrs[i].node }
         let spoken = name == "placeholder" || name == "aria-label" || name == "title"

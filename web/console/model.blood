@@ -3,6 +3,7 @@ namespace console
 
 @derive(Copy, Eq, Show)
 pub enum Route {
+    Playground
     Setup
     SignIn
     SignUp
@@ -40,6 +41,10 @@ pub enum Auth {
 @derive(Copy, Eq, Show)
 pub enum Menu {
     None
+    ChatAttach
+    ChatKnobs
+    ChatModels
+    ChatMore(i64)
     Lang
     LangPick
     Account
@@ -99,6 +104,8 @@ pub enum Sheet {
 @derive(Copy, Eq, Show)
 pub enum Dialog {
     None
+    ClearChat
+    LeaveEdit
     DeleteKey(i64)
     DeleteChannel(i64)
     DeleteUser(i64)
@@ -157,6 +164,11 @@ pub fn Proof.user(p: Proof) -> i64 {
 /// Every text input, so one message handles typing anywhere.
 @derive(Copy, Eq, Show)
 pub enum Field {
+    ChatDraft
+    ChatWord
+    ChatEdit
+    /// Value of one of `KNOBS`.
+    ChatKnob(u32)
     Username
     Password
     Password2
@@ -234,7 +246,34 @@ pub enum Expiry {
 }
 
 @derive(Copy, Eq, Show)
+pub enum ChatAct {
+    Copy
+    Plain
+    Again
+    Edit
+    Drop
+    Thought
+    Save
+    SaveSend
+    Undo
+    Leave
+}
+
+@derive(Copy, Eq, Show)
 pub enum Msg {
+    ChatSend
+    ChatKey
+    ChatStop
+    ChatStarter(u32)
+    ChatModel(u64)
+    ChatGroup(u64)
+    ChatKnob(u32)
+    /// A button of the message with this id.
+    ChatDo(ChatAct, i64)
+    /// Tools the original doesn't have yet either.
+    ChatSoon(bool)
+    CopyCode(CodeRef)
+    KeepCode(CodeRef)
     Go(Route)
     Unavailable
     ToggleSidebar
@@ -556,6 +595,7 @@ pub struct State {
     /// Interface language, and its texts by their English wording (empty for English).
     pub lang: str = "en"
     pub texts: Map<str, str> = Map.new()
+    pub play: Play = Play {}
     pub route: Route = .SignIn
     pub auth: Auth = .Checking
     pub token: str = ""
@@ -760,6 +800,7 @@ pub fn route_of(target: str) -> Route {
         "/usage-logs" | "/usage-logs/common" => return .Logs,
         "/users" => return .Users,
         "/redemption-codes" => return .Codes,
+        "/playground" => return .Playground,
         "/wallet" => return .Wallet,
         "/profile" => return .Profile,
         "/security" => return .Security,
@@ -791,6 +832,7 @@ pub fn route_path(r: Route) -> str {
         .Logs => "/usage-logs/common",
         .Users => "/users",
         .Codes => "/redemption-codes",
+        .Playground => "/playground",
         .Wallet => "/wallet",
         .Profile => "/profile",
         .Security => "/security",
@@ -817,6 +859,7 @@ pub fn route_title(r: Route) -> str {
         .Logs => "Common Logs",
         .Users => "Users",
         .Codes => "Redemption Codes",
+        .Playground => "Playground",
         .Wallet => "Wallet",
         .Profile => "Profile",
         .Security => "Security & Access",

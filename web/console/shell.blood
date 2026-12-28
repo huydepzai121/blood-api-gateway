@@ -63,6 +63,7 @@ priv fn draw_shell(s: State, mut v: web.View<Msg>) {
                             .Channels => draw_channels(s, mut v),
                             .Users => draw_users(s, mut v),
                             .Codes => draw_codes(s, mut v),
+                            .Playground => draw_play(s, mut v),
                             .Wallet => draw_wallet(s, mut v),
                             .Profile => draw_profile(s, mut v),
                             .Security => draw_security(s, mut v),
@@ -93,6 +94,8 @@ priv fn draw_layers(s: State, mut v: web.View<Msg>) {
     }
     match s.dialog {
         .None => {},
+        .ClearChat => confirm_dialog(s, "Clear chat history?", "All playground messages saved in this browser will be removed. This cannot be undone.", "Clear", mut v),
+        .LeaveEdit => confirm_dialog(s, "Unsaved changes", "You have unsaved changes. Are you sure you want to leave?", "Leave", mut v),
         .DeleteKey(id) => draw_delete_key(s, id, mut v),
         .DeleteChannel(id) => draw_delete_channel(s, id, mut v),
         .DeleteUser(id) => draw_delete_user(s, id, mut v),
@@ -140,6 +143,10 @@ priv fn draw_layers(s: State, mut v: web.View<Msg>) {
             .VendorRow(id) => draw_vendor_menu(s, id, mut v),
             .Bell => draw_bell(s, mut v),
             .Lang => draw_lang_menu(s, mut v),
+            .ChatAttach => draw_attach(s, mut v),
+            .ChatKnobs => draw_knobs(s, mut v),
+            .ChatModels => draw_chat_models(s, mut v),
+            .ChatMore(id) => draw_say_menu(s, id, mut v),
             .LangPick => draw_lang_pick(s, mut v),
             .Option(i) => draw_option_menu(s, i, mut v),
             .DashStep | .PrefRange | .PrefStep | .PrefChart | .PrefCalls => draw_dash_menu(s, mut v),
