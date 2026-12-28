@@ -40,6 +40,8 @@ pub enum Auth {
 @derive(Copy, Eq, Show)
 pub enum Menu {
     None
+    Lang
+    LangPick
     Account
     PageSize
     KeyRow(i64)
@@ -239,6 +241,8 @@ pub enum Msg {
     CloseNav
     OpenMenu(Menu)
     CloseMenu
+    /// Place of the language in `LANGS`.
+    UseLang(u64)
     CloseToast
     Type(Field)
     ShowPassword
@@ -549,6 +553,9 @@ pub struct Toast {
 }
 
 pub struct State {
+    /// Interface language, and its texts by their English wording (empty for English).
+    pub lang: str = "en"
+    pub texts: Map<str, str> = Map.new()
     pub route: Route = .SignIn
     pub auth: Auth = .Checking
     pub token: str = ""
@@ -692,7 +699,7 @@ pub fn State.open(init_state: str) -> State {
     let form = web.form_parse(init_state)
     let route = route_of(form.get("path") ?? "/")
     let narrow = form.get("narrow") is .Some(_)
-    State { route, paging: first_page(route, narrow), narrow, origin: (form.get("origin") ?? "").clone() }
+    State { route, paging: first_page(route, narrow), narrow, origin: (form.get("origin") ?? "").clone(), lang: known_lang(form.get("lang") ?? "en") }
 }
 
 /// Logs show 100 lines a page, the admin lists 10 on a phone, and other lists 20.

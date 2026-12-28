@@ -12,6 +12,10 @@ priv const TIMER_COPIED: u32 = 8
 priv const SUB_RESIZE: u32 = 9
 priv const STORE_PREFS: u32 = 10
 priv const STORE_SEEN: u32 = 11
+priv const STORE_LANG: u32 = 12
+priv const LANG_KEY: str = "i18nextLng"
+/// Request number of the translations, away from the numbers of the API calls.
+priv const FETCH_TEXTS: u32 = 900_000_000
 
 /// Name the dashboard preferences are kept under in the browser.
 priv const SEEN_KEY: str = "notices_seen"
@@ -26,6 +30,7 @@ priv const REFRESH_MS: u32 = 600_000
 
 @derive(Copy, Eq, Show)
 pub enum Ask {
+    KeepLang
     Setup
     Refresh
     SignIn
@@ -137,6 +142,30 @@ priv fn toast(mut s: State, ok: bool, text: str, mut cmds: web.Cmds<Msg>) {
     cmds.timeout(TOAST_BASE + id, 4000)
 }
 
+priv fn fetch_texts(s: State, mut cmds: web.Cmds<Msg>) {
+    cmds.fetch_get(FETCH_TEXTS, "/locales/${s.lang}.json")
+}
+
+/// Switches the interface language. The old texts stay until the new ones arrive.
+priv fn use_lang(mut s: State, code: str, mut cmds: web.Cmds<Msg>) {
+    let code = known_lang(code)
+    if code == s.lang { return }
+    s.lang = move code
+    cmds.set_doc_attr("lang", s.lang)
+    if s.lang == "en" { s.texts = Map.new() } else { fetch_texts(s, mut cmds) }
+}
+
+@derive(std.Json)
+priv struct UserSetting { language: str = "" }
+
+/// The language kept with the account wins over the one of this browser.
+priv fn adopt_lang(mut s: State, mut cmds: web.Cmds<Msg>) {
+    let kept = std.json.decode<UserSetting>(s.user.setting) ?? UserSetting {}
+    if kept.language.is_empty() { return }
+    use_lang(mut s, kept.language, mut cmds)
+    cmds.storage_set(LANG_KEY, s.lang)
+}
+
 pub fn init(mut s: State, mut cmds: web.Cmds<Msg>) {
     cmds.subscribe(SUB_POPSTATE, "popstate")
     cmds.subscribe(SUB_KEYS, "keydown")
@@ -144,6 +173,8 @@ pub fn init(mut s: State, mut cmds: web.Cmds<Msg>) {
     cmds.match_media(MEDIA_PHONE, "(max-width: 767px)")
     cmds.clock(CLOCK_ID)
     cmds.storage_get(STORE_PREFS, PREFS_KEY)
+    cmds.storage_get(STORE_LANG, LANG_KEY)
+    if s.lang != "en" { fetch_texts(s, mut cmds) }
     cmds.set_title("New API")
     cmds.storage_get(STORE_SEEN, SEEN_KEY)
     send(mut s, .Site, "GET", "/api/status", "", mut cmds)
@@ -726,6 +757,7 @@ pub fn json_object(pairs: [(str, str)]) -> str {
 priv fn signed_in(mut s: State, move got: Session, mut cmds: web.Cmds<Msg>) {
     s.token = got.access_token.clone()
     s.user = got.user
+    adopt_lang(mut s, mut cmds)
     s.auth = .In
     cmds.timeout(TIMER_REFRESH, REFRESH_MS)
     send(mut s, .Notice, "GET", "/api/notice", "", mut cmds)
@@ -1158,6 +1190,8 @@ priv fn save_vendor(mut s: State, mut cmds: web.Cmds<Msg>) {
 priv fn menu_selector(m: Menu) -> str {
     match m {
         .None => "",
+        .Lang => "#menu-lang",
+        .LangPick => "#menu-lang-pick",
         .Account => "#menu-account",
         .PageSize => "#menu-page-size",
         .KeyRow(id) => "#menu-key-$id",
@@ -1233,6 +1267,13 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             }
         }
         .CloseMenu => s.menu = .None,
+        .UseLang(i) => {
+            s.menu = .None
+            let code = LANGS[i].0
+            use_lang(mut s, code, mut cmds)
+            cmds.storage_set(LANG_KEY, code)
+            if s.auth == Auth.In { send(mut s, .KeepLang, "PUT", "/api/user/self", "{\"language\":\"$code\"}", mut cmds) }
+        }
         .CloseToast => s.toast.text = "",
         .Type(field) => typed(mut s, field, ev.value.clone(), mut cmds),
         .ShowPassword => s.show_password = !s.show_password,
@@ -1776,6 +1817,13 @@ priv fn open_sheet(mut s: State, sheet: Sheet, mut cmds: web.Cmds<Msg>) {
 
 pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool {
     match ev {
+        .FetchOk(FETCH_TEXTS, reply) => {
+            // An older language may still be on its way when another is chosen: the last answer wins.
+            if reply.status != 200 { return false }
+            if s.lang != "en" { s.texts = std.json.decode<Map<str, str>>(reply.body) ?? Map.new() }
+        }
+        .FetchErr(FETCH_TEXTS, _) => return false,
+        .Storage(STORE_LANG, text) => if text.is_empty() { return false } else { use_lang(mut s, text, mut cmds) },
         .FetchOk(id, reply) => return answered(mut s, id, reply.status, reply.body, mut cmds),
         .FetchErr(id, _) => return answered(mut s, id, 0, "", mut cmds),
         .Media(MEDIA_PHONE, on) => {
@@ -2087,6 +2135,7 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
             s.dialog = .None
             if ok { load(mut s, mut cmds) }
         }
+        .KeepLang => {},
         .SavePrice(back) => {
             if worked(mut s, r, if back { "Default pricing restored" } else { "Model prices saved" }, mut cmds) { load(mut s, mut cmds) }
         }
@@ -2107,7 +2156,10 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
             if got.success { s.usage = got.data.clone() } else { toast(mut s, false, r.message, mut cmds) }
         }
         .Me => {
-            if (std.json.decode<MeReply>(body) ?? MeReply {}).data is .Some(me) { s.user = me.clone() }
+            if (std.json.decode<MeReply>(body) ?? MeReply {}).data is .Some(me) {
+                s.user = me.clone()
+                adopt_lang(mut s, mut cmds)
+            }
         }
         .Invite => s.invite = (std.json.decode<TextReply>(body) ?? TextReply {}).data,
         .TopupInfo => s.can_redeem = (std.json.decode<TopupReply>(body) ?? TopupReply {}).data.enable_redemption,

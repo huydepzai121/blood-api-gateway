@@ -1,0 +1,431 @@
+/// Replies in the three chat formats, whole or as a stream of events. A reply is heard as `Piece`s
+/// and said again in the format the caller asked in.
+namespace server
+
+pub enum Piece {
+    Start { id: str }
+    Text(str)
+    Thought(str)
+    Call { id: str, name: str }
+    /// More of the arguments of the latest call.
+    Args(str)
+    /// Why the model stopped, in OpenAI's words.
+    Stop(str)
+    Used(Usage)
+}
+
+/// Reads one JSON document: a stream event, or a whole reply.
+pub fn hear(way: Speech, json: [u8]) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let c = std.json.Cursor.new(json)
+    let heard = match way {
+        .OpenAi => try hear_chat(c, mut out),
+        .Claude => try hear_claude(c, mut out),
+        .Gemini => try hear_gemini(c, mut out),
+    }
+    // A malformed event gives what could be read before the fault.
+    let _ = heard.is_ok()
+    out
+}
+
+priv fn add_text(mut out: Vec<Piece>, text: str, thought: bool) {
+    if !text.is_empty() { out.push(if thought { .Thought(text.clone()) } else { .Text(text.clone()) }) }
+}
+
+priv fn hear_chat(c: std.json.Cursor, mut out: Vec<Piece>) fails { std.json.Bad } {
+    let id = c.str_or("id", "")?
+    if !id.is_empty() { out.push(.Start { id }) }
+    if c.opt_field("choices")? is .Some(list) {
+        let walk = list
+        if walk.next_elem()? is .Some(one) {
+            let said: Option<std.json.Cursor> = if one.opt_field("delta")? is .Some(d) { .Some(d) } else { one.opt_field("message")? }
+            if said is .Some(m) {
+                add_text(mut out, m.str_or("reasoning_content", "")?, true)
+                add_text(mut out, m.str_or("content", "")?, false)
+                if m.opt_field("tool_calls")? is .Some(calls) {
+                    let each = calls
+                    while each.next_elem()? is .Some(k) {
+                        let .Some(f) = k.opt_field("function")? else { continue }
+                        let name = f.str_or("name", "")?
+                        if !name.is_empty() { out.push(.Call { id: k.str_or("id", "")?, name }) }
+                        let args = f.str_or("arguments", "")?
+                        if !args.is_empty() { out.push(.Args(args)) }
+                    }
+                }
+            }
+            let why = one.str_or("finish_reason", "")?
+            if !why.is_empty() { out.push(.Stop(why)) }
+        }
+    }
+    if read_usage(c.raw()?) is .Some(u) { out.push(.Used(u)) }
+}
+
+priv fn claude_usage(u: std.json.Cursor) -> Usage fails { std.json.Bad } {
+    let cached = u.u64_or("cache_read_input_tokens", 0)?
+    Usage {
+        prompt: u.u64_or("input_tokens", 0)? + cached + u.u64_or("cache_creation_input_tokens", 0)?,
+        completion: u.u64_or("output_tokens", 0)?,
+        cached,
+    }
+}
+
+priv fn claude_reason(why: str) -> str {
+    match why {
+        "end_turn" | "stop_sequence" => "stop",
+        "max_tokens" | "pause_turn" => "length",
+        "tool_use" => "tool_calls",
+        "refusal" => "content_filter",
+        _ => why.clone(),
+    }
+}
+
+priv fn hear_claude(c: std.json.Cursor, mut out: Vec<Piece>) fails { std.json.Bad } {
+    match c.str_or("type", "")? {
+        "message_start" => {
+            let m = c.field("message")?
+            out.push(.Start { id: m.str_or("id", "")? })
+            if m.opt_field("usage")? is .Some(u) { out.push(.Used(claude_usage(u)?)) }
+        },
+        "content_block_start" => hear_block(c.field("content_block")?, false, mut out)?,
+        "content_block_delta" => {
+            let d = c.field("delta")?
+            add_text(mut out, d.str_or("text", "")?, false)
+            add_text(mut out, d.str_or("thinking", "")?, true)
+            let args = d.str_or("partial_json", "")?
+            if !args.is_empty() { out.push(.Args(args)) }
+        },
+        "message_delta" => {
+            let why = c.field("delta")?.str_or("stop_reason", "")?
+            if c.opt_field("usage")? is .Some(u) { out.push(.Used(claude_usage(u)?)) }
+            if !why.is_empty() { out.push(.Stop(claude_reason(why))) }
+        },
+        "message" => {
+            out.push(.Start { id: c.str_or("id", "")? })
+            let walk = c.field("content")?
+            while walk.next_elem()? is .Some(b) { hear_block(b, true, mut out)? }
+            if c.opt_field("usage")? is .Some(u) { out.push(.Used(claude_usage(u)?)) }
+            out.push(.Stop(claude_reason(c.str_or("stop_reason", "end_turn")?)))
+        },
+        _ => {},
+    }
+}
+
+/// `whole` is false for the opening event of a streamed block, whose input follows in pieces.
+priv fn hear_block(b: std.json.Cursor, whole: bool, mut out: Vec<Piece>) fails { std.json.Bad } {
+    match b.str_or("type", "")? {
+        "text" => add_text(mut out, b.str_or("text", "")?, false),
+        "thinking" => add_text(mut out, b.str_or("thinking", "")?, true),
+        "tool_use" => {
+            out.push(.Call { id: b.str_or("id", "")?, name: b.str_or("name", "")? })
+            if whole { if b.opt_field("input")? is .Some(i) { out.push(.Args(std.text.from_utf8_lossy(i.raw()?))) } }
+        },
+        _ => {},
+    }
+}
+
+priv fn hear_gemini(c: std.json.Cursor, mut out: Vec<Piece>) fails { std.json.Bad } {
+    out.push(.Start { id: c.str_or("responseId", "")? })
+    if c.opt_field("usageMetadata")? is .Some(u) {
+        out.push(.Used(Usage {
+            prompt: u.u64_or("promptTokenCount", 0)? + u.u64_or("toolUsePromptTokenCount", 0)?,
+            completion: u.u64_or("candidatesTokenCount", 0)? + u.u64_or("thoughtsTokenCount", 0)?,
+            cached: u.u64_or("cachedContentTokenCount", 0)?,
+        }))
+    }
+    let .Some(list) = c.opt_field("candidates")? else { return }
+    let walk = list
+    let .Some(one) = walk.next_elem()? else { return }
+    if one.opt_field("content")? is .Some(content) {
+        if content.opt_field("parts")? is .Some(parts) {
+            let each = parts
+            while each.next_elem()? is .Some(p) {
+                add_text(mut out, p.str_or("text", "")?, p.bool_or("thought", false)?)
+                if p.opt_field("functionCall")? is .Some(f) {
+                    out.push(.Call { id: f.str_or("id", "")?, name: f.str_or("name", "")? })
+                    out.push(.Args(if f.opt_field("args")? is .Some(a) { std.text.from_utf8_lossy(a.raw()?) } else { "{}" }))
+                }
+                if p.opt_field("inlineData")? is .Some(i) {
+                    out.push(.Text("![image](data:${i.str_or("mimeType", "image/png")?};base64,${i.str_or("data", "")?})"))
+                }
+            }
+        }
+    }
+    match one.str_or("finishReason", "")? {
+        "" => {},
+        "STOP" => out.push(.Stop("stop")),
+        "MAX_TOKENS" => out.push(.Stop("length")),
+        _ => out.push(.Stop("content_filter")),
+    }
+}
+
+// ── Saying it again ──────────────────────────────────────────────────────────
+
+@derive(Copy, std.Eq)
+priv enum Block { None, Text, Thought, Call }
+
+pub struct SaidCall { pub id: str, pub name: str, pub args: str = "" }
+
+pub struct Voice {
+    pub way: Speech,
+    pub stream: bool,
+    pub model: str,
+    /// Unix time of the request, and an id for formats that did not send one.
+    pub created: i64 = 0,
+    pub id: str = "",
+    /// Whether an OpenAI-format stream ends with its usage.
+    pub tell_usage: bool = false,
+    pub usage: Usage = Usage {},
+    text: str = "",
+    thought: str = "",
+    calls: Vec<SaidCall> = [],
+    reason: str = "",
+    started: bool = false,
+    open: Block = .None,
+    index: u64 = 0,
+}
+
+/// Usage reported in steps: every count only grows.
+pub fn Usage.grow(mut u: Usage, more: Usage) {
+    u.prompt = std.num.max(u.prompt, more.prompt)
+    u.completion = std.num.max(u.completion, more.completion)
+    u.cached = std.num.max(u.cached, more.cached)
+}
+
+pub fn Voice.say(mut v: Voice, move pieces: Vec<Piece>, mut out: std.bytes.Bytes) {
+    for p in move pieces {
+        match move p {
+            .Start { id } => {
+                if !id.is_empty() && !v.started { v.id = id }
+                if v.stream && !v.started { v.begin(mut out) }
+                v.started = true
+            },
+            .Text(t) => {
+                if v.stream { v.stream_text(t, false, mut out) } else { v.text.push(t) }
+            },
+            .Thought(t) => {
+                if v.stream { v.stream_text(t, true, mut out) } else { v.thought.push(t) }
+            },
+            .Call { id, name } => {
+                let own = if id.is_empty() { "call_${v.id}_${v.calls.len()}" } else { id }
+                v.calls.push(SaidCall { id: own, name })
+                if v.stream { v.stream_call(mut out) }
+            },
+            .Args(t) => {
+                let n = v.calls.len()
+                if n == 0 { continue }
+                v.calls[n - 1].args.push(t)
+                if v.stream { v.stream_args(t, mut out) }
+            },
+            .Stop(why) => v.reason = why,
+            .Used(u) => v.usage.grow(u),
+        }
+    }
+}
+
+priv fn Voice.event(v: Voice, name: str, data: str, mut out: std.bytes.Bytes) {
+    if v.way is .Claude { out.push_str("event: $name\n") }
+    out.push_str("data: $data\n\n")
+}
+
+priv fn Voice.chunk(v: Voice, delta: str, why: str, mut out: std.bytes.Bytes) {
+    v.event("", "{\"id\":${jstr(v.id)},\"object\":\"chat.completion.chunk\",\"created\":${v.created},\"model\":${jstr(v.model)},\"choices\":[{\"index\":0,\"delta\":$delta,\"finish_reason\":$why}]}", mut out)
+}
+
+priv fn Voice.begin(v: Voice, mut out: std.bytes.Bytes) {
+    match v.way {
+        .OpenAi => v.chunk("{\"role\":\"assistant\",\"content\":\"\"}", "null", mut out),
+        .Claude => v.event("message_start", "{\"type\":\"message_start\",\"message\":{\"id\":${jstr(v.id)},\"type\":\"message\",\"role\":\"assistant\",\"model\":${jstr(v.model)},\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":${v.usage.prompt},\"output_tokens\":0}}}", mut out),
+        .Gemini => {},
+    }
+}
+
+/// Closes the open Claude content block and opens one of `kind`.
+priv fn Voice.turn_to(mut v: Voice, kind: Block, opening: str, mut out: std.bytes.Bytes) {
+    if v.open == kind && !(kind is .Call) { return }
+    v.shut(mut out)
+    if kind is .None { return }
+    v.open = kind
+    v.event("content_block_start", "{\"type\":\"content_block_start\",\"index\":${v.index},\"content_block\":$opening}", mut out)
+}
+
+priv fn Voice.shut(mut v: Voice, mut out: std.bytes.Bytes) {
+    if v.open is .None { return }
+    v.event("content_block_stop", "{\"type\":\"content_block_stop\",\"index\":${v.index}}", mut out)
+    v.index += 1
+    v.open = .None
+}
+
+priv fn Voice.block_delta(v: Voice, delta: str, mut out: std.bytes.Bytes) {
+    v.event("content_block_delta", "{\"type\":\"content_block_delta\",\"index\":${v.index},\"delta\":$delta}", mut out)
+}
+
+priv fn Voice.stream_text(mut v: Voice, text: str, thought: bool, mut out: std.bytes.Bytes) {
+    match v.way {
+        .OpenAi => v.chunk("{\"${if thought { "reasoning_content" } else { "content" }}\":${jstr(text)}}", "null", mut out),
+        .Claude => {
+            if thought {
+                v.turn_to(.Thought, "{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}", mut out)
+                v.block_delta("{\"type\":\"thinking_delta\",\"thinking\":${jstr(text)}}", mut out)
+            } else {
+                v.turn_to(.Text, "{\"type\":\"text\",\"text\":\"\"}", mut out)
+                v.block_delta("{\"type\":\"text_delta\",\"text\":${jstr(text)}}", mut out)
+            }
+        },
+        .Gemini => {
+            let mark = if thought { ",\"thought\":true" } else { "" }
+            v.event("", "{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":${jstr(text)}$mark}]},\"index\":0}],\"modelVersion\":${jstr(v.model)}}", mut out)
+        },
+    }
+}
+
+priv fn Voice.stream_call(mut v: Voice, mut out: std.bytes.Bytes) {
+    let at = v.calls.len() - 1
+    let id = jstr(v.calls[at].id)
+    let name = jstr(v.calls[at].name)
+    match v.way {
+        .OpenAi => v.chunk("{\"tool_calls\":[{\"index\":$at,\"id\":$id,\"type\":\"function\",\"function\":{\"name\":$name,\"arguments\":\"\"}}]}", "null", mut out),
+        .Claude => v.turn_to(.Call, "{\"type\":\"tool_use\",\"id\":$id,\"name\":$name,\"input\":{}}", mut out),
+        // Gemini sends a call in one piece, so it waits for the end.
+        .Gemini => {},
+    }
+}
+
+priv fn Voice.stream_args(v: Voice, text: str, mut out: std.bytes.Bytes) {
+    match v.way {
+        .OpenAi => v.chunk("{\"tool_calls\":[{\"index\":${v.calls.len() - 1},\"function\":{\"arguments\":${jstr(text)}}}]}", "null", mut out),
+        .Claude => v.block_delta("{\"type\":\"input_json_delta\",\"partial_json\":${jstr(text)}}", mut out),
+        .Gemini => {},
+    }
+}
+
+/// OpenAI's reason to stop, taking calls into account: Gemini says "stop" after a call, too.
+priv fn Voice.why(v: Voice) -> str {
+    if !v.calls.is_empty() && (v.reason.is_empty() || v.reason == "stop") { "tool_calls" } else if v.reason.is_empty() { "stop" } else { v.reason.clone() }
+}
+
+priv fn Voice.claude_why(v: Voice) -> str {
+    match v.why() { "length" => "max_tokens", "tool_calls" => "tool_use", "content_filter" => "refusal", _ => "end_turn" }
+}
+
+priv fn Voice.gemini_why(v: Voice) -> str {
+    match v.why() { "length" => "MAX_TOKENS", "content_filter" => "SAFETY", _ => "STOP" }
+}
+
+priv fn Voice.chat_usage(v: Voice) -> str {
+    let u = v.usage
+    "{\"prompt_tokens\":${u.prompt},\"completion_tokens\":${u.completion},\"total_tokens\":${u.prompt + u.completion},\"prompt_tokens_details\":{\"cached_tokens\":${u.cached}}}"
+}
+
+priv fn Voice.claude_counts(v: Voice) -> str {
+    let u = v.usage
+    let fresh = if u.prompt > u.cached { u.prompt - u.cached } else { 0 }
+    "{\"input_tokens\":$fresh,\"cache_read_input_tokens\":${u.cached},\"output_tokens\":${u.completion}}"
+}
+
+priv fn Voice.gemini_end(v: Voice, parts: [str]) -> str {
+    let u = v.usage
+    "{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":${jlist(parts)}},\"finishReason\":\"${v.gemini_why()}\",\"index\":0}],\"usageMetadata\":{\"promptTokenCount\":${u.prompt},\"candidatesTokenCount\":${u.completion},\"totalTokenCount\":${u.prompt + u.completion},\"cachedContentTokenCount\":${u.cached}},\"modelVersion\":${jstr(v.model)},\"responseId\":${jstr(v.id)}}"
+}
+
+priv fn Voice.gemini_calls(v: Voice) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in v.calls { out.push("{\"functionCall\":{\"id\":${jstr(c.id)},\"name\":${jstr(c.name)},\"args\":${object_or_empty(c.args)}}}") }
+    out
+}
+
+/// Ends the stream, or writes the whole reply.
+pub fn Voice.finish(mut v: Voice, mut out: std.bytes.Bytes) {
+    if v.stream {
+        if !v.started {
+            v.started = true
+            v.begin(mut out)
+        }
+        match v.way {
+            .OpenAi => {
+                v.chunk("{}", jstr(v.why()), mut out)
+                if v.tell_usage {
+                    v.event("", "{\"id\":${jstr(v.id)},\"object\":\"chat.completion.chunk\",\"created\":${v.created},\"model\":${jstr(v.model)},\"choices\":[],\"usage\":${v.chat_usage()}}", mut out)
+                }
+                out.push_str("data: [DONE]\n\n")
+            },
+            .Claude => {
+                v.shut(mut out)
+                v.event("message_delta", "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"${v.claude_why()}\",\"stop_sequence\":null},\"usage\":${v.claude_counts()}}", mut out)
+                v.event("message_stop", "{\"type\":\"message_stop\"}", mut out)
+            },
+            .Gemini => {
+                let parts = v.gemini_calls()
+                v.event("", v.gemini_end(parts), mut out)
+            },
+        }
+        return
+    }
+    out.push_str(match v.way {
+        .OpenAi => {
+            let calls: Vec<str> = []
+            for c in v.calls { calls.push("{\"id\":${jstr(c.id)},\"type\":\"function\",\"function\":{\"name\":${jstr(c.name)},\"arguments\":${jstr(if c.args.is_empty() { "{}" } else { c.args.clone() })}}}") }
+            let content = if v.text.is_empty() && !calls.is_empty() { "null" } else { jstr(v.text) }
+            let extra = if v.thought.is_empty() { "" } else { ",\"reasoning_content\":${jstr(v.thought)}" }
+            if !calls.is_empty() { extra.push(",\"tool_calls\":${jlist(calls)}") }
+            "{\"id\":${jstr(v.id)},\"object\":\"chat.completion\",\"created\":${v.created},\"model\":${jstr(v.model)},\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":$content$extra},\"finish_reason\":${jstr(v.why())}}],\"usage\":${v.chat_usage()}}"
+        },
+        .Claude => {
+            let parts: Vec<str> = []
+            if !v.thought.is_empty() { parts.push("{\"type\":\"thinking\",\"thinking\":${jstr(v.thought)},\"signature\":\"\"}") }
+            if !v.text.is_empty() { parts.push("{\"type\":\"text\",\"text\":${jstr(v.text)}}") }
+            for c in v.calls { parts.push("{\"type\":\"tool_use\",\"id\":${jstr(c.id)},\"name\":${jstr(c.name)},\"input\":${object_or_empty(c.args)}}") }
+            "{\"id\":${jstr(v.id)},\"type\":\"message\",\"role\":\"assistant\",\"model\":${jstr(v.model)},\"content\":${jlist(parts)},\"stop_reason\":\"${v.claude_why()}\",\"stop_sequence\":null,\"usage\":${v.claude_counts()}}"
+        },
+        .Gemini => {
+            let parts: Vec<str> = []
+            if !v.thought.is_empty() { parts.push("{\"text\":${jstr(v.thought)},\"thought\":true}") }
+            if !v.text.is_empty() { parts.push("{\"text\":${jstr(v.text)}}") }
+            for c in v.gemini_calls() { parts.push(c.clone()) }
+            v.gemini_end(parts)
+        },
+    })
+}
+
+/// An error in the caller's own format.
+pub fn error_json(way: Speech, status: u16, code: str, message: str) -> str {
+    let m = jstr(message)
+    match way {
+        .OpenAi => "{\"error\":{\"code\":${jstr(code)},\"message\":$m,\"type\":\"new_api_error\"}}",
+        .Claude => "{\"type\":\"error\",\"error\":{\"type\":\"new_api_error\",\"message\":$m}}",
+        .Gemini => "{\"error\":{\"code\":$status,\"message\":$m,\"status\":\"${if status == 401 { "UNAUTHENTICATED" } else if status == 429 { "RESOURCE_EXHAUSTED" } else if status < 500 { "INVALID_ARGUMENT" } else { "INTERNAL" }}\"}}",
+    }
+}
+
+test "a Claude stream is said as a chat stream" {
+    let v = Voice { way: .OpenAi, stream: true, model: "m", tell_usage: true }
+    let out = std.bytes.Bytes.new()
+    for e in [
+        "{\"type\":\"message_start\",\"message\":{\"id\":\"x\",\"usage\":{\"input_tokens\":5,\"cache_read_input_tokens\":2,\"output_tokens\":1}}}",
+        "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}",
+        "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"look\",\"input\":{}}}",
+        "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}",
+        "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":9}}",
+    ] { v.say(hear(.Claude, std.bytes.of_str(e)), mut out) }
+    v.finish(mut out)
+    let text = std.text.from_utf8_lossy(out.view_of())
+    assert text.contains("\"delta\":{\"content\":\"Hi\"}")
+    assert text.contains("\"name\":\"look\"")
+    assert text.contains("\"finish_reason\":\"tool_calls\"")
+    assert text.contains("\"prompt_tokens\":7,\"completion_tokens\":9,\"total_tokens\":16")
+    assert text.ends_with("data: [DONE]\n\n")
+}
+
+test "a chat reply is said as Claude and Gemini replies" {
+    let reply = "{\"id\":\"a\",\"choices\":[{\"message\":{\"content\":\"Hi\",\"reasoning_content\":\"hm\"},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4}}"
+    for way in [Speech.Claude, Speech.Gemini] {
+        let v = Voice { way, stream: false, model: "m" }
+        let out = std.bytes.Bytes.new()
+        v.say(hear(.OpenAi, std.bytes.of_str(reply)), mut out)
+        v.finish(mut out)
+        let again = Voice { way: .OpenAi, stream: false, model: "m" }
+        let back = std.bytes.Bytes.new()
+        again.say(hear(way, out.view_of()), mut back)
+        again.finish(mut back)
+        assert std.text.from_utf8_lossy(back.view_of()) == "{\"id\":\"a\",\"object\":\"chat.completion\",\"created\":0,\"model\":\"m\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"Hi\",\"reasoning_content\":\"hm\"},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4,\"total_tokens\":7,\"prompt_tokens_details\":{\"cached_tokens\":0}}}"
+    }
+}

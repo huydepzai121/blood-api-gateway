@@ -36,20 +36,114 @@ pub struct Flight {
     minor: u8 = 1,
     /// A channel test of the console: the reply is judged, not passed on or billed.
     is_test: bool = false,
+    /// The format the caller speaks, and the one the asked channel answers in.
+    way: Speech,
+    heard: Speech,
+    /// Says a reply in the caller's format when the channel speaks another one.
+    voice: Voice,
+    /// The caller's `anthropic-beta` header.
+    beta: str = "",
 }
 
 /// The call to channel `c`, or why it cannot be made.
-priv fn Flight.call_to(f: Flight, c: Channel) -> Result<http.ClientRequest, str> {
+priv fn Flight.call_to(f: Flight, c: Channel) -> Result<http.ClientRequest, str> needs { sql.Db } {
     let origin = c.origin()
     if origin.is_empty() { return .Err("Channel #${c.id} has no base URL") }
-    let text = rewrite_body(f.body, mapped_model(c, f.model), f.stream && f.path.ends_with("/completions")) ?? return .Err("The request body is not valid JSON")
-    let call = http.ClientRequest.post("$origin${f.path}").with_json_body(text).with_timeout(http.ClientTimeout.streaming())
-    let keyed = call.with_bearer(c.key) ?? return .Err("Channel #${c.id} has an invalid key")
-    .Ok(keyed)
+    let .Some(to) = c.speech() else { return .Err("Channels of this type are not supported yet") }
+    let wrong_key = "Channel #${c.id} has an invalid key"
+    let model = mapped_model(c, f.model)
+    if to is .OpenAi && f.way is .OpenAi {
+        let text = rewrite_body(f.body, model, f.stream && f.path.ends_with("/completions")) ?? return .Err(BAD_BODY)
+        let call = post_json("$origin${f.path}", text).with_bearer(c.key) ?? return .Err(wrong_key)
+        return .Ok(call)
+    }
+    let manner = manner_for(to, model, f.stream)
+    let text = if to != f.way {
+        let ask = read_ask(f.way, f.body) ?? return .Err(BAD_BODY)
+        if to is .Claude && manner.thinking >= 0 { manner.thinking = claude_budget(ask, manner) }
+        write_ask(to, ask, manner)
+    } else if to is .Claude {
+        rewrite_body(f.body, model, false) ?? return .Err(BAD_BODY)
+    } else {
+        std.text.from_utf8_lossy(f.body)
+    }
+    match to {
+        .OpenAi => {
+            let call = post_json("$origin/v1/chat/completions", text).with_bearer(c.key) ?? return .Err(wrong_key)
+            .Ok(call)
+        },
+        .Claude => {
+            let call = post_json("$origin/v1/messages", text).with_header("anthropic-version", "2023-06-01") ?? return .Err(wrong_key)
+            let beta = if f.beta.is_empty() { move call } else { call.with_header("anthropic-beta", f.beta) ?? return .Err("Invalid anthropic-beta header") }
+            let keyed = beta.with_header("x-api-key", c.key) ?? return .Err(wrong_key)
+            .Ok(keyed)
+        },
+        .Gemini => {
+            let version = picked(setting("gemini.version_settings"), manner.model, "v1beta")
+            let action = if f.stream { "streamGenerateContent?alt=sse" } else { "generateContent" }
+            let call = post_json("$origin/$version/models/${manner.model}:$action", text).with_header("x-goog-api-key", c.key) ?? return .Err(wrong_key)
+            .Ok(call)
+        },
+    }
+}
+
+priv const BAD_BODY: str = "The request body is not a valid chat request"
+
+priv fn post_json(url: str, body: str) -> http.ClientRequest {
+    http.ClientRequest.post(url).with_json_body(body).with_timeout(http.ClientTimeout.streaming())
+}
+
+/// How to write a request for `model`, from the Claude and Gemini settings. A name ending in
+/// `-thinking`, `-thinking-1024` or `-nothinking` sets how much the model thinks.
+priv fn manner_for(to: Speech, model: str, stream: bool) -> Manner needs { sql.Db } {
+    let m = Manner { model: model.clone(), stream }
+    match to {
+        .OpenAi => {},
+        .Claude => {
+            let table = std.json.Cursor.new(std.bytes.of_str(setting("claude.default_max_tokens")))
+            m.claude_max = table.i64_or(model, table.i64_or("default", 8192) ?? 8192) ?? 8192
+            if setting_on("claude.thinking_adapter_enabled") && model.ends_with("-thinking") {
+                m.model = model[0..model.len() - 9].clone()
+                m.thinking = ((std.num.parse_f64(setting("claude.thinking_adapter_budget_tokens_percentage")) ?? 0.8) * 1000.0).to_i64()
+            }
+        },
+        .Gemini => {
+            m.safety = setting("gemini.safety_settings")
+            m.sign_calls = setting_on("gemini.function_call_thought_signature_enabled")
+            m.keep_answer_ids = !setting_on("gemini.remove_function_response_id_enabled")
+            if setting_on("gemini.thinking_adapter_enabled") {
+                let at = (try model.rfind("-thinking")).ok() ?? 0
+                if model.ends_with("-nothinking") {
+                    m.model = model[0..model.len() - 11].clone()
+                    m.thinking = 0
+                } else if at > 0 {
+                    let tail = model[at + 9..model.len()]
+                    let wanted = if tail.is_empty() { 8192 } else { std.num.parse_i64(tail[1..tail.len()]) ?? -1 }
+                    if wanted >= 0 {
+                        m.model = model[0..at].clone()
+                        m.thinking = wanted
+                    }
+                }
+            }
+        },
+    }
+    m
+}
+
+/// Tokens Claude may think: `thinking` thousandths of the reply's limit, and at least 1,024.
+priv fn claude_budget(a: Ask, m: Manner) -> i64 {
+    let most = if a.max_tokens > 0 { a.max_tokens } else { m.claude_max }
+    std.num.max(most * m.thinking / 1000, 1024)
+}
+
+/// Whether the caller asked for usage at the end of a stream.
+priv fn wants_usage(root: std.json.Cursor) -> bool {
+    let options = root.opt_field("stream_options") ?? return false
+    match options { .Some(o) => o.bool_or("include_usage", false) ?? false, .None => false }
 }
 
 /// Picks the next channel and makes its call; the error tells why the last one tried was unusable.
-pub fn Flight.next_call(mut f: Flight, roll: u64) -> Result<http.ClientRequest, str> {
+pub fn Flight.next_call(mut f: Flight, roll: u64) -> Result<http.ClientRequest, str> needs { sql.Db } {
     let why = "No channel left to ask"
     while f.tries > 0 && !f.rest.is_empty() {
         f.tries -= 1
@@ -57,6 +151,7 @@ pub fn Flight.next_call(mut f: Flight, roll: u64) -> Result<http.ClientRequest, 
         match f.call_to(c) {
             .Ok(call) => {
                 f.channel_id = c.id
+                f.heard = c.speech() ?? .OpenAi
                 f.tried.push(c.id)
                 return .Ok(call)
             },
@@ -74,29 +169,42 @@ pub enum Planned {
     Send { flight: Flight, upstream: http.ClientRequest }
 }
 
-priv fn relay_refusal(status: u16, code: str, message: str, request_id: str) -> http.Response {
-    relay_error(status, code, "$message (request id: $request_id)")
+priv fn relay_refusal(way: Speech, status: u16, code: str, message: str, request_id: str) -> http.Response {
+    json_reply(status, error_json(way, status, code, "$message (request id: $request_id)"))
+}
+
+/// The format a relay path is asked in.
+pub fn speech_of(path: str) -> Speech {
+    if path == "/v1/messages" { .Claude } else if path.starts_with("/v1beta/models/") || path.starts_with("/v1/models/") { .Gemini } else { .OpenAi }
+}
+
+/// The model in `/v1beta/models/{model}:{action}`.
+priv fn gemini_model(path: str) -> str {
+    let from = (path.rfind("/") ?? 0) + 1
+    let to = path.rfind(":") ?? path.len()
+    if to > from { path[from..to].clone() } else { "" }
 }
 
 /// Checks a relay key: it must exist, be enabled, unexpired and have quota left.
 pub fn relay_token(req: http.Request, request_id: str) -> Result<(Token, User), http.Response> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let sent = req.bearer() ?? (req.header("x-api-key") ?? "")
+    let way = speech_of(std.text.from_utf8_lossy(req.path()))
+    let sent = req.bearer() ?? (req.header("x-api-key") ?? (req.header("x-goog-api-key") ?? query_value(std.text.from_utf8_lossy(req.query()), "key")))
     let bare = sent.trim()
     let key = if bare.starts_with("sk-") { bare[3..bare.len()].clone() } else { bare }
-    if key.is_empty() { return .Err(relay_refusal(401, "", "Invalid token", request_id)) }
-    let .Some(token) = Token.by_key(key)? else { return .Err(relay_refusal(401, "", "Invalid token", request_id)) }
-    if token.status != TOKEN_ENABLED { return .Err(relay_refusal(401, "", "Invalid token", request_id)) }
+    if key.is_empty() { return .Err(relay_refusal(way, 401, "", "Invalid token", request_id)) }
+    let .Some(token) = Token.by_key(key)? else { return .Err(relay_refusal(way, 401, "", "Invalid token", request_id)) }
+    if token.status != TOKEN_ENABLED { return .Err(relay_refusal(way, 401, "", "Invalid token", request_id)) }
     if token.expired_time != -1 && token.expired_time < now_s() {
         let _ = sql"UPDATE tokens SET status = $TOKEN_EXPIRED WHERE id = ${token.id}".exec()?
-        return .Err(relay_refusal(401, "", "Invalid token", request_id))
+        return .Err(relay_refusal(way, 401, "", "Invalid token", request_id))
     }
     if !token.unlimited_quota && token.remain_quota <= 0 {
         let _ = sql"UPDATE tokens SET status = $TOKEN_EXHAUSTED WHERE id = ${token.id}".exec()?
-        return .Err(relay_refusal(401, "", "Invalid token", request_id))
+        return .Err(relay_refusal(way, 401, "", "Invalid token", request_id))
     }
-    let .Some(user) = User.find(token.user_id) else { return .Err(relay_refusal(401, "", "Invalid token", request_id)) }
-    if user.status != 1 { return .Err(relay_refusal(403, "", "User has been banned", request_id)) }
-    if user.quota <= 0 { return .Err(relay_refusal(403, "insufficient_user_quota", "User quota is not enough", request_id)) }
+    let .Some(user) = User.find(token.user_id) else { return .Err(relay_refusal(way, 401, "", "Invalid token", request_id)) }
+    if user.status != 1 { return .Err(relay_refusal(way, 403, "", "User has been banned", request_id)) }
+    if user.quota <= 0 { return .Err(relay_refusal(way, 403, "insufficient_user_quota", "User quota is not enough", request_id)) }
     .Ok((token, user))
 }
 
@@ -183,35 +291,38 @@ pub fn plan_relay(req: http.Request, path: str, request_id: str) -> Planned
         .Ok(pair) => pair,
         .Err(reply) => return .Refuse(reply),
     }
+    let way = speech_of(path)
     let body = req.body_bytes()
     let root = std.json.Cursor.new(body)
-    let model = root.str_or("model", "") ?? return .Refuse(relay_refusal(400, "invalid_request", "The request body is not valid JSON", request_id))
-    if model.is_empty() { return .Refuse(relay_refusal(400, "", "Model name not specified, model name cannot be empty", request_id)) }
-    let stream = root.bool_or("stream", false) ?? false
+    let model = if way is .Gemini { gemini_model(path) } else { root.str_or("model", "") ?? return .Refuse(relay_refusal(way, 400, "invalid_request", "The request body is not valid JSON", request_id)) }
+    if model.is_empty() { return .Refuse(relay_refusal(way, 400, "", "Model name not specified, model name cannot be empty", request_id)) }
+    let stream = if way is .Gemini { path.ends_with(":streamGenerateContent") } else { root.bool_or("stream", false) ?? false }
     if !allows_model(token, model) {
-        return .Refuse(relay_refusal(403, "", "This token has no access to model $model", request_id))
+        return .Refuse(relay_refusal(way, 403, "", "This token has no access to model $model", request_id))
     }
     let group = group_of(token, user)
-    if over_limit(user.id, group)? is .Some(why) { return .Refuse(relay_refusal(429, "rate_limit_exceeded", why, request_id)) }
+    if over_limit(user.id, group)? is .Some(why) { return .Refuse(relay_refusal(way, 429, "rate_limit_exceeded", why, request_id)) }
     let options: Vec<Channel> = []
     for c in channels_for(model, group)? {
-        if c.speaks_openai() { options.push(c.clone_row()) }
+        // Only chat can be translated; the other paths need a channel that speaks the caller's format.
+        if c.speech() is .Some(own) { if own == way || !(way is .OpenAi) || path == "/v1/chat/completions" { options.push(c.clone_row()) } }
     }
     if options.is_empty() {
-        return .Refuse(relay_refusal(404, "model_not_found", "Model $model is not configured for any group available to this request", request_id))
+        return .Refuse(relay_refusal(way, 404, "model_not_found", "Model $model is not configured for any group available to this request", request_id))
     }
     if price_in_force(model).is_none() && option_value("SelfUseModeEnabled", "false") != "true" {
-        return .Refuse(relay_refusal(500, "model_price_error", "Model $model has no price. Turn on self-use mode or set one.", request_id))
+        return .Refuse(relay_refusal(way, 500, "model_price_error", "Model $model has no price. Turn on self-use mode or set one.", request_id))
     }
     let flight = Flight {
         username: user.username.clone(), channel_id: 0, model, group, path: path.clone(), request_id: request_id.clone(),
         stream, started_ns: std.sys.Clock.now(),
-        prompt_guess: guess_prompt(body), token,
+        prompt_guess: guess_prompt(body), token, way, heard: way, beta: req.header("anthropic-beta") ?? "",
+        voice: Voice { way, stream, model: model.clone(), created: now_s(), id: "chatcmpl-$request_id", tell_usage: wants_usage(root) },
         body: body.to_vec(), rest: options, tries: 1 + setting_int("RetryTimes"), retry_on: setting("AutomaticRetryStatusCodes"),
     }
     match flight.next_call(std.rand.below(1_000_000_007) ?? 0) {
         .Ok(upstream) => .Send { flight, upstream },
-        .Err(why) => .Refuse(relay_refusal(500, "channel_error", why, request_id)),
+        .Err(why) => .Refuse(relay_refusal(way, 500, "channel_error", why, request_id)),
     }
 }
 
@@ -221,7 +332,7 @@ pub fn plan_test(req: http.Request, id: i64, request_id: str) -> Planned needs {
     let .Some(user) = current_user(req) else { return .Refuse(unauthorized("Unauthorized, invalid access token")) }
     if user.role < ROLE_ADMIN { return .Refuse(json_reply(403, "{\"message\":\"Forbidden, insufficient privileges\",\"success\":false}")) }
     let .Some(c) = Channel.find(id) else { return .Refuse(refuse("Channel not found")) }
-    if !c.speaks_openai() { return .Refuse(refuse("Channels of this type cannot be tested yet")) }
+    if c.speech().is_none() { return .Refuse(refuse("Channels of this type cannot be tested yet")) }
     let asked = query_value(std.text.from_utf8_lossy(req.query()), "model")
     let first = c.models[0..(try c.models.find(",")).ok() ?? c.models.len()].clone()
     let model = if !asked.is_empty() { asked } else if !(c.test_model ?? "").is_empty() { (c.test_model ?? "").clone() } else { first.trim().clone() }
@@ -230,7 +341,8 @@ pub fn plan_test(req: http.Request, id: i64, request_id: str) -> Planned needs {
     let flight = Flight {
         username: user.username.clone(), channel_id: 0, model, group: "", path: "/v1/chat/completions", request_id: request_id.clone(),
         stream: false, started_ns: std.sys.Clock.now(), token: Token {},
-        body: std.bytes.of_str(body).clone(), rest: [c.clone_row()], is_test: true,
+        body: std.bytes.of_str(body).clone(), rest: [c.clone_row()], is_test: true, way: .OpenAi, heard: .OpenAi,
+        voice: Voice { way: .OpenAi, stream: false, model: "" },
     }
     match flight.next_call(0) {
         .Ok(upstream) => .Send { flight, upstream },
@@ -266,13 +378,26 @@ pub fn read_usage(json: [u8]) -> Option<Usage> {
     } catch { std.json.Bad { .. } => .None }
 }
 
-/// Handles one upstream chunk: passes it on unchanged, and notes the usage as it goes by.
+/// Handles one upstream chunk: passes it on, translated if need be, and notes the usage as it goes by.
 pub fn Flight.take_chunk(mut f: Flight, chunk: [u8], done: bool, now_ns: u64, mut out: std.bytes.Bytes) {
     if f.first_ns == 0 && chunk.len() > 0 { f.first_ns = now_ns }
-    out.push_bytes(chunk)
+    let same = f.heard == f.way
+    if same { out.push_bytes(chunk) }
     if f.pending.len() + chunk.len() <= MAX_KEPT_BYTES { f.pending.push_bytes(chunk) }
-    if !f.stream || f.status != 200 {
-        if done { if read_usage(f.pending.view_of()) is .Some(u) { f.usage = u } }
+    if f.status != 200 {
+        if done && !same {
+            let why = failure_text(f.pending.view_of())
+            out.push_str(error_json(f.way, f.status, "upstream_error", if why.is_empty() { "The upstream answered with status ${f.status}" } else { why }))
+        }
+        return
+    }
+    if !f.stream {
+        if done {
+            let held = std.mem.replace(mut f.pending, std.bytes.Bytes.new())
+            f.hear_one(held.view_of(), mut out)
+            if !same { f.voice.finish(mut out) }
+            f.usage = f.voice.usage
+        }
         return
     }
     let held = std.mem.replace(mut f.pending, std.bytes.Bytes.new())
@@ -282,16 +407,29 @@ pub fn Flight.take_chunk(mut f: Flight, chunk: [u8], done: bool, now_ns: u64, mu
         let end = std.bytes.find_byte(text, at, text.len(), '\n')
         if end >= text.len() && !done { break }
         let next = std.num.min(end + 1, text.len())
-        f.note_line(text[at..next])
+        let line = text[at..next]
+        if line.len() > 5 && line[0..5] == b"data:" {
+            f.events += 1
+            f.hear_one(line[5..line.len()], mut out)
+        }
         at = next
     }
     f.pending.push_bytes(text[at..text.len()])
+    if done && !same { f.voice.finish(mut out) }
+    f.usage = f.voice.usage
 }
 
-priv fn Flight.note_line(mut f: Flight, line: [u8]) {
-    if line.len() > 5 && line[0..5] == b"data:" {
-        f.events += 1
-        if read_usage(line[5..line.len()]) is .Some(u) { f.usage = u }
+/// Notes the usage in one event or whole reply, and says it to a caller who speaks another format.
+priv fn Flight.hear_one(mut f: Flight, json: [u8], mut out: std.bytes.Bytes) {
+    if f.heard is .OpenAi && f.way is .OpenAi {
+        if read_usage(json) is .Some(u) { f.voice.usage.grow(u) }
+        return
+    }
+    let pieces = hear(f.heard, json)
+    if f.heard == f.way {
+        for p in pieces { if p is .Used(u) { f.voice.usage.grow(u) } }
+    } else {
+        f.voice.say(move pieces, mut out)
     }
 }
 

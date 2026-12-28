@@ -1,0 +1,531 @@
+/// Chat requests in the three formats clients and upstreams use: OpenAI chat completions, Claude
+/// messages, and Gemini generateContent. A request is read into an `Ask` and written in another format.
+namespace server
+
+@derive(Copy, std.Eq)
+pub enum Speech { OpenAi, Claude, Gemini }
+
+pub enum Part {
+    Text(str)
+    /// A picture as base64.
+    Image { mime: str, data: str }
+    ImageUrl(str)
+    /// A tool the model called, with its arguments as JSON text.
+    Call { id: str, name: str, args: str }
+    /// What the tool gave back.
+    Answer { id: str, name: str, text: str }
+}
+
+pub struct Turn { pub model: bool, pub parts: Vec<Part> = [] }
+
+pub struct Tool { pub name: str, pub about: str = "", pub schema: str = "" }
+
+pub struct Ask {
+    pub system: str = "",
+    pub turns: Vec<Turn> = [],
+    pub tools: Vec<Tool> = [],
+    /// `auto`, `none`, `any`, `=name` for one tool, or "" when the caller did not say.
+    pub choice: str = "",
+    pub max_tokens: i64 = 0,
+    pub temperature: Option<f64> = .None,
+    pub top_p: Option<f64> = .None,
+    pub stops: Vec<str> = [],
+}
+
+/// Settings that shape the written request.
+pub struct Manner {
+    pub model: str,
+    pub stream: bool = false,
+    pub claude_max: i64 = 8192,
+    /// Tokens the model may think, 0 to switch thinking off, -1 to leave it to the model.
+    pub thinking: i64 = -1,
+    pub safety: str = "{}",
+    pub sign_calls: bool = true,
+    pub keep_answer_ids: bool = false,
+}
+
+priv fn add_line(mut to: str, text: str) {
+    if text.is_empty() { return }
+    if !to.is_empty() { to.push("\n") }
+    to.push(text)
+}
+
+/// Appends the parts, joining turns of the same side, as Claude and Gemini expect.
+priv fn Ask.add(mut a: Ask, model: bool, move parts: Vec<Part>) {
+    if parts.is_empty() { return }
+    let n = a.turns.len()
+    if n > 0 && a.turns[n - 1].model == model {
+        for p in move parts { a.turns[n - 1].parts.push(move p) }
+    } else {
+        a.turns.push(Turn { model, parts })
+    }
+}
+
+/// The name of the tool call that `id` belongs to.
+priv fn Ask.call_name(a: Ask, id: str) -> str {
+    for t in a.turns {
+        for p in t.parts {
+            if p is .Call { id: own, name, .. } { if own == id { return name.clone() } }
+        }
+    }
+    ""
+}
+
+/// `raw` JSON if it is an object, or an empty object.
+priv fn object_or_empty(raw: str) -> str {
+    let c = std.json.Cursor.new(std.bytes.of_str(raw))
+    let whole = try c.raw()
+    if whole.is_err() { return "{}" }
+    let kind = c.kind() ?? .Null
+    if kind is .Object { raw.trim().clone() } else { "{}" }
+}
+
+priv fn json_of(c: std.json.Cursor) -> str fails { std.json.Bad } { std.text.from_utf8_lossy(c.raw()?) }
+
+/// A field that Gemini accepts in camelCase and in snake_case.
+priv fn either(c: std.json.Cursor, a: str, b: str) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    if c.opt_field(a)? is .Some(x) { return .Some(x) }
+    c.opt_field(b)?
+}
+
+/// Splits `data:image/png;base64,…`; any other address stays an address.
+priv fn image_part(url: str) -> Part {
+    if url.starts_with("data:") {
+        let mark = url.find(";base64,") ?? return .ImageUrl(url.clone())
+        return .Image { mime: url[5..mark].clone(), data: url[mark + 8..url.len()].clone() }
+    }
+    .ImageUrl(url.clone())
+}
+
+// ── Reading ──────────────────────────────────────────────────────────────────
+
+pub fn read_ask(way: Speech, body: [u8]) -> Ask fails { std.json.Bad } {
+    let c = std.json.Cursor.new(body)
+    match way {
+        .OpenAi => read_chat(c)?,
+        .Claude => read_claude(c)?,
+        .Gemini => read_gemini(c)?,
+    }
+}
+
+priv fn read_stops(c: std.json.Cursor, name: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let .Some(list) = c.opt_field(name)? else { return out }
+    if list.kind()? is .Str { return [list.as_str()?] }
+    let walk = list
+    while walk.next_elem()? is .Some(one) { out.push(one.as_str()?) }
+    out
+}
+
+/// Text of a message whose content is a string or a list of parts.
+priv fn text_of(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    match c.kind()? {
+        .Str => c.as_str()?,
+        .Array => {
+            let out = ""
+            let walk = c
+            while walk.next_elem()? is .Some(p) { add_line(mut out, p.str_or("text", "")?) }
+            out
+        },
+        .Null => "",
+        _ => json_of(c)?,
+    }
+}
+
+priv fn chat_parts(c: std.json.Cursor) -> Vec<Part> fails { std.json.Bad } {
+    let out: Vec<Part> = []
+    if c.kind()? is .Array {
+        let walk = c
+        while walk.next_elem()? is .Some(p) {
+            match p.str_or("type", "text")? {
+                "image_url" => {
+                    let holder = p.field("image_url")?
+                    let url = if holder.kind()? is .Str { holder.as_str()? } else { holder.str_or("url", "")? }
+                    out.push(image_part(url))
+                },
+                _ => {
+                    let text = p.str_or("text", "")?
+                    if !text.is_empty() { out.push(.Text(text)) }
+                },
+            }
+        }
+    } else {
+        let text = text_of(c)?
+        if !text.is_empty() { out.push(.Text(text)) }
+    }
+    out
+}
+
+priv fn read_chat(c: std.json.Cursor) -> Ask fails { std.json.Bad } {
+    let a = Ask {
+        max_tokens: c.i64_or("max_completion_tokens", c.i64_or("max_tokens", 0)?)?,
+        temperature: c.opt_f64("temperature")?, top_p: c.opt_f64("top_p")?, stops: read_stops(c, "stop")?,
+    }
+    let walk = c.field("messages")?
+    while walk.next_elem()? is .Some(m) {
+        let role = m.str_or("role", "user")?
+        let content = m.opt_field("content")?
+        if role == "system" || role == "developer" {
+            if content is .Some(x) { add_line(mut a.system, text_of(x)?) }
+        } else if role == "tool" || role == "function" {
+            let id = m.str_or("tool_call_id", "")?
+            let known = a.call_name(id)
+            let name = if known.is_empty() { m.str_or("name", "tool")? } else { known }
+            let text = if content is .Some(x) { text_of(x)? } else { "" }
+            a.add(false, [.Answer { id, name, text }])
+        } else {
+            let parts: Vec<Part> = if content is .Some(x) { chat_parts(x)? } else { [] }
+            if m.opt_field("tool_calls")? is .Some(calls) {
+                let each = calls
+                while each.next_elem()? is .Some(one) {
+                    let f = one.field("function")?
+                    parts.push(.Call { id: one.str_or("id", "")?, name: f.str_or("name", "")?, args: object_or_empty(f.str_or("arguments", "")?) })
+                }
+            }
+            a.add(role == "assistant", move parts)
+        }
+    }
+    if c.opt_field("tools")? is .Some(list) {
+        let each = list
+        while each.next_elem()? is .Some(t) {
+            if t.opt_field("function")? is .Some(f) {
+                let schema = if f.opt_field("parameters")? is .Some(p) { json_of(p)? } else { "" }
+                a.tools.push(Tool { name: f.str_or("name", "")?, about: f.str_or("description", "")?, schema })
+            }
+        }
+    }
+    if c.opt_field("tool_choice")? is .Some(t) {
+        a.choice = if t.kind()? is .Str {
+            match t.as_str()? { "required" => "any", other => other }
+        } else {
+            "=${t.field("function")?.str_or("name", "")?}"
+        }
+    }
+    a
+}
+
+priv fn read_claude(c: std.json.Cursor) -> Ask fails { std.json.Bad } {
+    let a = Ask {
+        max_tokens: c.i64_or("max_tokens", 0)?,
+        temperature: c.opt_f64("temperature")?, top_p: c.opt_f64("top_p")?, stops: read_stops(c, "stop_sequences")?,
+    }
+    if c.opt_field("system")? is .Some(x) { a.system = text_of(x)? }
+    let walk = c.field("messages")?
+    while walk.next_elem()? is .Some(m) {
+        let parts: Vec<Part> = []
+        let content = m.field("content")?
+        if content.kind()? is .Array {
+            let each = content
+            while each.next_elem()? is .Some(p) {
+                match p.str_or("type", "")? {
+                    "text" => parts.push(.Text(p.str_or("text", "")?)),
+                    "image" => {
+                        let from = p.field("source")?
+                        parts.push(if from.str_or("type", "")? == "url" {
+                            .ImageUrl(from.str_or("url", "")?)
+                        } else {
+                            .Image { mime: from.str_or("media_type", "image/png")?, data: from.str_or("data", "")? }
+                        })
+                    },
+                    "tool_use" => {
+                        let args = if p.opt_field("input")? is .Some(i) { json_of(i)? } else { "{}" }
+                        parts.push(.Call { id: p.str_or("id", "")?, name: p.str_or("name", "")?, args })
+                    },
+                    "tool_result" => {
+                        let id = p.str_or("tool_use_id", "")?
+                        let text = if p.opt_field("content")? is .Some(x) { text_of(x)? } else { "" }
+                        parts.push(.Answer { name: a.call_name(id), id, text })
+                    },
+                    // Thinking is only meaningful to the model that produced it.
+                    _ => {},
+                }
+            }
+        } else {
+            parts.push(.Text(content.as_str()?))
+        }
+        a.add(m.str_or("role", "user")? == "assistant", move parts)
+    }
+    if c.opt_field("tools")? is .Some(list) {
+        let each = list
+        while each.next_elem()? is .Some(t) {
+            if t.opt_field("input_schema")? is .Some(p) {
+                a.tools.push(Tool { name: t.str_or("name", "")?, about: t.str_or("description", "")?, schema: json_of(p)? })
+            }
+        }
+    }
+    if c.opt_field("tool_choice")? is .Some(t) {
+        let kind = t.str_or("type", "auto")?
+        a.choice = if kind == "tool" { "=${t.str_or("name", "")?}" } else { kind }
+    }
+    a
+}
+
+/// Gemini writes schema types in capitals; the other two want them in lower case.
+priv fn plain_schema(raw: str) -> str {
+    let out = raw.clone()
+    for t in ["OBJECT", "STRING", "ARRAY", "INTEGER", "NUMBER", "BOOLEAN"] {
+        let low = std.text.ascii_lower_str(t)
+        out = out.replace("\"type\":\"$t\"", "\"type\":\"$low\"").replace("\"type\": \"$t\"", "\"type\":\"$low\"")
+    }
+    out
+}
+
+priv fn read_gemini(c: std.json.Cursor) -> Ask fails { std.json.Bad } {
+    let a = Ask {}
+    if either(c, "systemInstruction", "system_instruction")? is .Some(x) {
+        if x.opt_field("parts")? is .Some(p) { a.system = text_of(p)? }
+    }
+    let calls: u64 = 0
+    let answers: u64 = 0
+    let walk = c.field("contents")?
+    while walk.next_elem()? is .Some(m) {
+        let parts: Vec<Part> = []
+        let .Some(each) = m.opt_field("parts")? else { continue }
+        while each.next_elem()? is .Some(p) {
+            if p.bool_or("thought", false)? { continue }
+            if p.opt_str("text")? is .Some(text) {
+                parts.push(.Text(text))
+            } else if either(p, "inlineData", "inline_data")? is .Some(i) {
+                let mime = i.str_or("mimeType", i.str_or("mime_type", "image/png")?)?
+                parts.push(.Image { mime, data: i.str_or("data", "")? })
+            } else if either(p, "fileData", "file_data")? is .Some(i) {
+                parts.push(.ImageUrl(i.str_or("fileUri", i.str_or("file_uri", "")?)?))
+            } else if either(p, "functionCall", "function_call")? is .Some(f) {
+                calls += 1
+                let args = if f.opt_field("args")? is .Some(x) { json_of(x)? } else { "{}" }
+                parts.push(.Call { id: f.str_or("id", "call_$calls")?, name: f.str_or("name", "")?, args })
+            } else if either(p, "functionResponse", "function_response")? is .Some(f) {
+                answers += 1
+                let text = if f.opt_field("response")? is .Some(x) { json_of(x)? } else { "{}" }
+                parts.push(.Answer { id: f.str_or("id", "call_$answers")?, name: f.str_or("name", "")?, text })
+            }
+        }
+        a.add(m.str_or("role", "user")? == "model", move parts)
+    }
+    if either(c, "generationConfig", "generation_config")? is .Some(g) {
+        a.max_tokens = g.i64_or("maxOutputTokens", 0)?
+        a.temperature = g.opt_f64("temperature")?
+        a.top_p = g.opt_f64("topP")?
+        a.stops = read_stops(g, "stopSequences")?
+    }
+    if c.opt_field("tools")? is .Some(list) {
+        let each = list
+        while each.next_elem()? is .Some(t) {
+            let .Some(fns) = either(t, "functionDeclarations", "function_declarations")? else { continue }
+            while fns.next_elem()? is .Some(f) {
+                let schema = if f.opt_field("parametersJsonSchema")? is .Some(p) { json_of(p)? }
+                    else if f.opt_field("parameters")? is .Some(p) { plain_schema(json_of(p)?) } else { "" }
+                a.tools.push(Tool { name: f.str_or("name", "")?, about: f.str_or("description", "")?, schema })
+            }
+        }
+    }
+    if either(c, "toolConfig", "tool_config")? is .Some(t) {
+        if either(t, "functionCallingConfig", "function_calling_config")? is .Some(f) {
+            a.choice = std.text.ascii_lower_str(f.str_or("mode", "")?)
+        }
+    }
+    a
+}
+
+// ── Writing ──────────────────────────────────────────────────────────────────
+
+pub fn write_ask(way: Speech, a: Ask, m: Manner) -> str {
+    match way {
+        .OpenAi => write_chat(a, m),
+        .Claude => write_claude(a, m),
+        .Gemini => write_gemini(a, m),
+    }
+}
+
+priv fn names_json(list: [str]) -> str {
+    let out: Vec<str> = []
+    for s in list { out.push(jstr(s)) }
+    jlist(out)
+}
+
+priv fn schema_or_empty(t: Tool) -> str {
+    if t.schema.is_empty() { "{\"type\":\"object\",\"properties\":{}}" } else { t.schema.clone() }
+}
+
+priv fn write_chat(a: Ask, m: Manner) -> str {
+    let list: Vec<str> = []
+    if !a.system.is_empty() { list.push("{\"role\":\"system\",\"content\":${jstr(a.system)}}") }
+    for t in a.turns {
+        let parts: Vec<str> = []
+        let calls: Vec<str> = []
+        let plain = ""
+        let pictures = false
+        for p in t.parts {
+            match p {
+                .Text(text) => {
+                    add_line(mut plain, text)
+                    parts.push("{\"type\":\"text\",\"text\":${jstr(text)}}")
+                },
+                .Image { mime, data } => {
+                    pictures = true
+                    parts.push("{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:$mime;base64,$data\"}}")
+                },
+                .ImageUrl(url) => {
+                    pictures = true
+                    parts.push("{\"type\":\"image_url\",\"image_url\":{\"url\":${jstr(url)}}}")
+                },
+                .Call { id, name, args } => calls.push("{\"id\":${jstr(id)},\"type\":\"function\",\"function\":{\"name\":${jstr(name)},\"arguments\":${jstr(args)}}}"),
+                .Answer { id, text, .. } => list.push("{\"role\":\"tool\",\"tool_call_id\":${jstr(id)},\"content\":${jstr(text)}}"),
+            }
+        }
+        if parts.is_empty() && calls.is_empty() { continue }
+        let content = if parts.is_empty() { "null" } else if pictures { jlist(parts) } else { jstr(plain) }
+        let extra = if calls.is_empty() { "" } else { ",\"tool_calls\":${jlist(calls)}" }
+        list.push("{\"role\":\"${if t.model { "assistant" } else { "user" }}\",\"content\":$content$extra}")
+    }
+    let out = "{\"model\":${jstr(m.model)},\"messages\":${jlist(list)}"
+    if a.max_tokens > 0 { out.push(",\"max_tokens\":${a.max_tokens}") }
+    if a.temperature is .Some(x) { out.push(",\"temperature\":${jnum(x)}") }
+    if a.top_p is .Some(x) { out.push(",\"top_p\":${jnum(x)}") }
+    if !a.stops.is_empty() { out.push(",\"stop\":${names_json(a.stops)}") }
+    if !a.tools.is_empty() {
+        let tools: Vec<str> = []
+        for t in a.tools { tools.push("{\"type\":\"function\",\"function\":{\"name\":${jstr(t.name)},\"description\":${jstr(t.about)},\"parameters\":${schema_or_empty(t)}}}") }
+        out.push(",\"tools\":${jlist(tools)}")
+        if a.choice.starts_with("=") {
+            out.push(",\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":${jstr(a.choice[1..a.choice.len()])}}}")
+        } else if !a.choice.is_empty() {
+            out.push(",\"tool_choice\":\"${if a.choice == "any" { "required" } else if a.choice == "none" { "none" } else { "auto" }}\"")
+        }
+    }
+    if m.stream { out.push(",\"stream\":true,\"stream_options\":{\"include_usage\":true}") }
+    out.push("}")
+    out
+}
+
+priv fn write_claude(a: Ask, m: Manner) -> str {
+    let list: Vec<str> = []
+    if a.turns.is_empty() || a.turns[0].model { list.push("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"...\"}]}") }
+    for t in a.turns {
+        let answers: Vec<str> = []
+        let parts: Vec<str> = []
+        for p in t.parts {
+            match p {
+                .Text(text) => if !text.trim().is_empty() { parts.push("{\"type\":\"text\",\"text\":${jstr(text)}}") },
+                .Image { mime, data } => parts.push("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":${jstr(mime)},\"data\":${jstr(data)}}}"),
+                .ImageUrl(url) => parts.push("{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":${jstr(url)}}}"),
+                .Call { id, name, args } => parts.push("{\"type\":\"tool_use\",\"id\":${jstr(id)},\"name\":${jstr(name)},\"input\":$args}"),
+                .Answer { id, text, .. } => answers.push("{\"type\":\"tool_result\",\"tool_use_id\":${jstr(id)},\"content\":${jstr(text)}}"),
+            }
+        }
+        // Claude wants tool results before anything else the user says.
+        for p in parts { answers.push(p.clone()) }
+        if !answers.is_empty() { list.push("{\"role\":\"${if t.model { "assistant" } else { "user" }}\",\"content\":${jlist(answers)}}") }
+    }
+    let most = if a.max_tokens > 0 { a.max_tokens } else { m.claude_max }
+    if m.thinking > 0 && most <= m.thinking { most = m.thinking + 1024 }
+    let out = "{\"model\":${jstr(m.model)},\"max_tokens\":$most,\"messages\":${jlist(list)}"
+    if !a.system.is_empty() { out.push(",\"system\":${jstr(a.system)}") }
+    if m.thinking > 0 {
+        // Claude refuses sampling settings while it thinks.
+        out.push(",\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":${m.thinking}}")
+    } else if a.temperature is .Some(x) {
+        // OpenAI allows up to 2, Claude up to 1. Newer Claude models take only one of the two settings.
+        out.push(",\"temperature\":${jnum(std.num.min(x, 1.0))}")
+    } else if a.top_p is .Some(x) {
+        out.push(",\"top_p\":${jnum(x)}")
+    }
+    if !a.stops.is_empty() { out.push(",\"stop_sequences\":${names_json(a.stops)}") }
+    if !a.tools.is_empty() {
+        let tools: Vec<str> = []
+        for t in a.tools { tools.push("{\"name\":${jstr(t.name)},\"description\":${jstr(t.about)},\"input_schema\":${schema_or_empty(t)}}") }
+        out.push(",\"tools\":${jlist(tools)}")
+        if a.choice.starts_with("=") {
+            out.push(",\"tool_choice\":{\"type\":\"tool\",\"name\":${jstr(a.choice[1..a.choice.len()])}}")
+        } else if !a.choice.is_empty() {
+            out.push(",\"tool_choice\":{\"type\":${jstr(a.choice)}}")
+        }
+    }
+    if m.stream { out.push(",\"stream\":true") }
+    out.push("}")
+    out
+}
+
+priv const HARMS: [str; 4] = ["HARM_CATEGORY_HARASSMENT", "HARM_CATEGORY_HATE_SPEECH", "HARM_CATEGORY_SEXUALLY_EXPLICIT", "HARM_CATEGORY_DANGEROUS_CONTENT"]
+
+/// The value for `key` in a JSON object of strings, or its `default`, or `fallback`.
+pub fn picked(map: str, key: str, fallback: str) -> str {
+    let c = std.json.Cursor.new(std.bytes.of_str(map))
+    c.str_or(key, c.str_or("default", fallback) ?? fallback) ?? fallback.clone()
+}
+
+priv fn write_gemini(a: Ask, m: Manner) -> str {
+    let list: Vec<str> = []
+    let sign = if m.sign_calls { ",\"thoughtSignature\":\"context_engineering_is_the_way_to_go\"" } else { "" }
+    for t in a.turns {
+        let parts: Vec<str> = []
+        for p in t.parts {
+            match p {
+                .Text(text) => parts.push("{\"text\":${jstr(text)}}"),
+                .Image { mime, data } => parts.push("{\"inlineData\":{\"mimeType\":${jstr(mime)},\"data\":${jstr(data)}}}"),
+                .ImageUrl(url) => parts.push("{\"fileData\":{\"mimeType\":${jstr(mime_of(url))},\"fileUri\":${jstr(url)}}}"),
+                .Call { name, args, .. } => parts.push("{\"functionCall\":{\"name\":${jstr(name)},\"args\":$args}$sign}"),
+                .Answer { id, name, text } => {
+                    let own = if m.keep_answer_ids { "\"id\":${jstr(id)}," } else { "" }
+                    let body = object_or_empty(text)
+                    let reply = if body == "{}" { "{\"result\":${jstr(text)}}" } else { body }
+                    parts.push("{\"functionResponse\":{$own\"name\":${jstr(name)},\"response\":$reply}}")
+                },
+            }
+        }
+        list.push("{\"role\":\"${if t.model { "model" } else { "user" }}\",\"parts\":${jlist(parts)}}")
+    }
+    let config: Vec<str> = []
+    if a.max_tokens > 0 { config.push("\"maxOutputTokens\":${a.max_tokens}") }
+    if a.temperature is .Some(x) { config.push("\"temperature\":${jnum(x)}") }
+    if a.top_p is .Some(x) { config.push("\"topP\":${jnum(x)}") }
+    if !a.stops.is_empty() { config.push("\"stopSequences\":${names_json(a.stops)}") }
+    if m.thinking >= 0 { config.push("\"thinkingConfig\":{\"thinkingBudget\":${m.thinking},\"includeThoughts\":${m.thinking > 0}}") }
+    let guards: Vec<str> = []
+    for h in HARMS { guards.push("{\"category\":\"$h\",\"threshold\":${jstr(picked(m.safety, h, "OFF"))}}") }
+    let out = "{\"contents\":${jlist(list)},\"safetySettings\":${jlist(guards)},\"generationConfig\":{${std.text.join(config, ",")}}"
+    if !a.system.is_empty() { out.push(",\"systemInstruction\":{\"parts\":[{\"text\":${jstr(a.system)}}]}") }
+    if !a.tools.is_empty() {
+        let tools: Vec<str> = []
+        for t in a.tools { tools.push("{\"name\":${jstr(t.name)},\"description\":${jstr(t.about)}${if t.schema.is_empty() { "" } else { ",\"parametersJsonSchema\":${t.schema}" }}}") }
+        out.push(",\"tools\":[{\"functionDeclarations\":${jlist(tools)}}]")
+        if a.choice.starts_with("=") {
+            out.push(",\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"ANY\",\"allowedFunctionNames\":[${jstr(a.choice[1..a.choice.len()])}]}}")
+        } else if !a.choice.is_empty() {
+            out.push(",\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"${if a.choice == "any" { "ANY" } else if a.choice == "none" { "NONE" } else { "AUTO" }}\"}}")
+        }
+    }
+    out.push("}")
+    out
+}
+
+/// A picture's type by the ending of its address.
+priv fn mime_of(url: str) -> str {
+    let path = url[0..(try url.find("?")).ok() ?? url.len()].clone()
+    let low = std.text.ascii_lower_str(path)
+    if low.ends_with(".png") { "image/png" } else if low.ends_with(".webp") { "image/webp" } else if low.ends_with(".gif") { "image/gif" } else { "image/jpeg" }
+}
+
+priv const SAMPLE_CHAT: str = "{\"model\":\"m\",\"temperature\":1.5,\"stop\":\"END\",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"look\",\"description\":\"d\",\"parameters\":{\"type\":\"object\"}}}],\"tool_choice\":\"required\",\"messages\":[{\"role\":\"system\",\"content\":\"Be brief\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"what?\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,QUJD\"}}]},{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"look\",\"arguments\":\"{\\\"q\\\":1}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"found\"}]}"
+
+test "a chat request becomes a Claude request" {
+    let a = read_ask(.OpenAi, std.bytes.of_str(SAMPLE_CHAT)) ?? Ask {}
+    assert write_ask(.Claude, a, Manner { model: "c", stream: true }) == "{\"model\":\"c\",\"max_tokens\":8192,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"what?\"},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"QUJD\"}}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"look\",\"input\":{\"q\":1}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"c1\",\"content\":\"found\"}]}],\"system\":\"Be brief\",\"temperature\":1.0,\"stop_sequences\":[\"END\"],\"tools\":[{\"name\":\"look\",\"description\":\"d\",\"input_schema\":{\"type\":\"object\"}}],\"tool_choice\":{\"type\":\"any\"},\"stream\":true}"
+}
+
+test "a chat request survives a trip through Claude and Gemini" {
+    let plain = Manner { model: "m", sign_calls: false, keep_answer_ids: true }
+    let a = read_ask(.OpenAi, std.bytes.of_str(SAMPLE_CHAT)) ?? Ask {}
+    let straight = write_ask(.OpenAi, a, plain)
+    let claude = write_ask(.Claude, a, plain)
+    let back = read_ask(.Claude, std.bytes.of_str(claude)) ?? Ask {}
+    back.temperature = a.temperature
+    back.max_tokens = 0
+    assert write_ask(.OpenAi, back, plain) == straight
+    let gemini = write_ask(.Gemini, a, plain)
+    let again = read_ask(.Gemini, std.bytes.of_str(gemini)) ?? Ask {}
+    assert again.turns.len() == 3
+    assert again.system == "Be brief"
+    assert again.tools[0].schema == "{\"type\":\"object\"}"
+    assert again.choice == "any"
+}

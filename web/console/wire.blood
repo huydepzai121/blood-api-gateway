@@ -96,6 +96,8 @@ pub struct User {
     pub quota: i64 = 0
     pub used_quota: i64 = 0
     pub request_count: i64 = 0
+    /// The person's own choices, as JSON.
+    pub setting: str = ""
 }
 
 @derive(std.Json)

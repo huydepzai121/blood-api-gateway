@@ -416,8 +416,9 @@ pub fn draw_setup(s: State, mut v: web.View<Msg>) {
             v.button { v =>
                 v.class(LANG_BUTTON)
                 v.attr("type", "button")
+                v.attr("id", "menu-lang")
                 v.attr("data-slot", "dropdown-menu-trigger")
-                v.on_click(.Unavailable)
+                v.on_click(.OpenMenu(.Lang))
                 icon(mut v, "languages", "24", "size-[1.2rem]")
                 leaf(mut v, "span", "sr-only", "Change language")
             }

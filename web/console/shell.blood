@@ -2,6 +2,11 @@
 namespace console
 
 pub fn draw(s: State, mut v: web.View<Msg>) {
+    draw_page(s, mut v)
+    translate(s, mut v)
+}
+
+priv fn draw_page(s: State, mut v: web.View<Msg>) {
     if s.auth == Auth.Checking {
         box(mut v, "flex min-h-svh items-center justify-center") { v =>
             icon(mut v, "loader-circle", "24", "text-muted-foreground size-6 animate-spin")
@@ -15,6 +20,10 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
         }
     } else {
         draw_shell(s, mut v)
+    }
+    if s.menu == Menu.Lang && s.route == Route.Setup {
+        menu_backdrop(mut v)
+        draw_lang_menu(s, mut v)
     }
     toaster(s, mut v)
 }
@@ -130,6 +139,8 @@ priv fn draw_layers(s: State, mut v: web.View<Msg>) {
             .FormVendor => draw_form_vendors(s, mut v),
             .VendorRow(id) => draw_vendor_menu(s, id, mut v),
             .Bell => draw_bell(s, mut v),
+            .Lang => draw_lang_menu(s, mut v),
+            .LangPick => draw_lang_pick(s, mut v),
             .Option(i) => draw_option_menu(s, i, mut v),
             .DashStep | .PrefRange | .PrefStep | .PrefChart | .PrefCalls => draw_dash_menu(s, mut v),
         }
@@ -263,8 +274,11 @@ priv fn draw_header(s: State, mut v: web.View<Msg>) {
                 v.button { v =>
                     v.class(LANG_BUTTON)
                     v.attr("type", "button")
+                    v.attr("id", "menu-lang")
                     v.attr("data-slot", "dropdown-menu-trigger")
-                    v.on_click(.Unavailable)
+                    v.attr("aria-haspopup", "menu")
+                    v.attr("aria-expanded", if s.menu == Menu.Lang { "true" } else { "false" })
+                    v.on_click(.OpenMenu(.Lang))
                     icon(mut v, "languages", "24", "size-[1.2rem]")
                     leaf(mut v, "span", "sr-only", "Change language")
                 }

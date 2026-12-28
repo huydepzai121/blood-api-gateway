@@ -280,7 +280,7 @@ pub fn draw_profile(s: State, mut v: web.View<Msg>) {
                 box(mut v, TWO_COLUMNS) { v =>
                     box(mut v, "space-y-4 sm:space-y-6") { v =>
                         profile_settings(s, mut v)
-                        profile_language(mut v)
+                        profile_language(s, mut v)
                     }
                 }
             }
@@ -446,7 +446,7 @@ priv fn setting_switch(label: str, text: str, on: bool, mut v: web.View<Msg>) {
     }
 }
 
-priv fn profile_language(mut v: web.View<Msg>) {
+priv fn profile_language(s: State, mut v: web.View<Msg>) {
     v.div { v =>
         v.class(PANEL)
         v.attr("data-slot", "card")
@@ -470,9 +470,10 @@ priv fn profile_language(mut v: web.View<Msg>) {
                     box(mut v, "min-w-0 w-full sm:w-48") { v =>
                         v.div { v =>
                             v.class(PICK_BOX)
+                            v.attr("id", "menu-lang-pick")
                             v.attr("data-slot", "input-group")
                             v.attr("role", "group")
-                            v.on_click(.Unavailable)
+                            v.on_click(.OpenMenu(.LangPick))
                             v.input { v =>
                                 v.class(PICK_INPUT)
                                 v.attr("type", "text")
@@ -480,7 +481,7 @@ priv fn profile_language(mut v: web.View<Msg>) {
                                 v.attr("readonly", "")
                                 v.attr("aria-label", "Interface Language")
                                 v.attr("data-slot", "input-group-control")
-                                v.prop_str("value", "English")
+                                v.prop_str("value", lang_name(s.lang))
                             }
                             v.div { v =>
                                 v.class(PICK_END)
