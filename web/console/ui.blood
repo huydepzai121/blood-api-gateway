@@ -49,7 +49,7 @@ pub fn State.popup_style(s: State, end: bool, above: bool) -> str {
 priv fn menu_backdrop(mut v: web.View<Msg>) {
     v.div { v =>
         v.attr("role", "presentation")
-        v.attr("style", "position: fixed; inset: 0px;")
+        v.attr("style", "position: fixed; inset: 0px; z-index: 45;")
         v.on_click(.CloseMenu)
     }
 }
