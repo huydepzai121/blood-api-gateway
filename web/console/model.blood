@@ -133,6 +133,8 @@ pub enum Msg {
     KeyCopy(i64)
     PickProvider(i64)
     SaveChannel
+    /// Enter in the channel form: finishes the model name being typed, or saves.
+    ChannelEnter
     ChannelTab(u32)
     ChannelAutoBan
     ChannelStatus(i64)
@@ -238,6 +240,8 @@ pub struct State {
     pub token: str = ""
     pub user: User = User {}
     pub mobile: bool = false
+    /// The page was opened on a phone-sized screen.
+    pub narrow: bool = false
     pub collapsed: bool = false
     pub nav_open: bool = false
     pub menu: Menu = .None
@@ -296,11 +300,14 @@ pub struct State {
 pub fn State.open(init_state: str) -> State {
     let form = web.form_parse(init_state)
     let route = route_of(form.get("path") ?? "/")
-    State { route, paging: first_page(route) }
+    let narrow = form.get("narrow") is .Some(_)
+    State { route, paging: first_page(route, narrow), narrow }
 }
 
-/// Logs show 100 lines a page, the other lists 20.
-pub fn first_page(r: Route) -> Paging { Paging { size: if r == Route.Logs { 100 } else { 20 } } }
+/// Logs show 100 lines a page, channels 10 on a phone, and other lists 20.
+pub fn first_page(r: Route, narrow: bool) -> Paging {
+    Paging { size: if r == Route.Logs { 100 } else if r == Route.Channels && narrow { 10 } else { 20 } }
+}
 
 // ── Routes ───────────────────────────────────────────────────────────────────
 

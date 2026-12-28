@@ -586,6 +586,7 @@ pub fn facet_search(mut v: web.View<Msg>) {
             v.div { v =>
                 v.class(COMMAND_ICON)
                 v.attr("data-slot", "input-group-addon")
+                v.attr("data-align", "inline-start")
                 icon(mut v, "find", "24", "size-4 shrink-0 opacity-50")
             }
         }

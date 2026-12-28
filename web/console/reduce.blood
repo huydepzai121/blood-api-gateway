@@ -110,7 +110,7 @@ priv fn visit(mut s: State, to: Route, mut cmds: web.Cmds<Msg>) {
         next = .SignIn
         s.after = to
     }
-    if next != s.route { s.paging = first_page(next) }
+    if next != s.route { s.paging = first_page(next, s.narrow) }
     s.route = next
     s.menu = .None
     s.sheet = .None
@@ -353,11 +353,12 @@ priv fn signed_in(mut s: State, move got: Session, mut cmds: web.Cmds<Msg>) {
 priv fn signed_out(mut s: State, mut cmds: web.Cmds<Msg>) {
     let here = s.route
     let phone = s.mobile
+    let thin = s.narrow
     let toast_id = s.toast.id
     let last = s.last_call
     let now = s.now
     let tz = s.tz_min
-    s = State { route: here, auth: .Out, mobile: phone, last_call: last, now, tz_min: tz }
+    s = State { route: here, auth: .Out, mobile: phone, narrow: thin, last_call: last, now, tz_min: tz }
     s.toast.id = toast_id
     visit(mut s, here, mut cmds)
     cmds.replace_state(route_path(s.route))
@@ -648,6 +649,14 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             s.channel_form.kind = kind
             s.sheet = .Channel(s.editing_channel)
             cmds.focus_sel("[role=dialog]")
+        }
+        .ChannelEnter => {
+            cmds.prevent_default()
+            if s.channel_form.typing.trim().is_empty() {
+                save_channel(mut s, mut cmds)
+            } else {
+                add_models(mut s.channel_form)
+            }
         }
         .SaveChannel => {
             cmds.prevent_default()

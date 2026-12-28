@@ -461,17 +461,17 @@ pub fn draw_setup(s: State, mut v: web.View<Msg>) {
                     v.form { v =>
                         v.class("space-y-6")
                         v.on_submit(.SetupNext)
-                        match s.setup_step {
-                            0 => setup_database(mut v),
-                            1 => setup_admin(s, mut v),
-                            2 => setup_mode(s, mut v),
-                            _ => setup_review(s, mut v),
-                        }
                         v.button { v =>
                             v.class("hidden")
                             v.attr("type", "submit")
                             v.attr("tabindex", "-1")
                             v.attr("aria-hidden", "true")
+                        }
+                        match s.setup_step {
+                            0 => setup_database(mut v),
+                            1 => setup_admin(s, mut v),
+                            2 => setup_mode(s, mut v),
+                            _ => setup_review(s, mut v),
                         }
                     }
                 }
@@ -653,7 +653,7 @@ priv const RADIO: str = "group/radio-group-item peer border-input data-checked:b
 priv fn setup_review(s: State, mut v: web.View<Msg>) {
     box(mut v, "flex flex-col items-center gap-6 text-center") { v =>
         box(mut v, "rounded-2xl bg-emerald-500/10 p-4 text-emerald-600 dark:bg-emerald-500/20 dark:text-emerald-300") { v =>
-            icon(mut v, "circle-check-big", "24", "size-8")
+            icon(mut v, "circle-check-line", "24", "size-8")
         }
         box(mut v, "space-y-2") { v =>
             leaf(mut v, "h2", "text-2xl font-semibold tracking-tight", "Ready to initialize")
@@ -662,7 +662,18 @@ priv fn setup_review(s: State, mut v: web.View<Msg>) {
         box(mut v, "bg-card w-full rounded-xl border p-6 text-left shadow-sm sm:p-8") { v =>
             v.el("dl") { v =>
                 v.class("grid gap-6")
-                review_line("Database", "sqlite", mut v)
+                box(mut v, "space-y-1.5") { v =>
+                    leaf(mut v, "dt", "text-muted-foreground text-xs font-medium tracking-wide uppercase", "Database")
+                    v.el("dd") { v =>
+                        v.class("text-sm font-semibold")
+                        v.text("sqlite")
+                        v.span { v =>
+                            v.class("ml-2 inline-flex w-fit items-center text-xs font-medium text-warning")
+                            v.attr("data-slot", "status-badge")
+                            v.text("sqlite")
+                        }
+                    }
+                }
                 v.div { v =>
                     v.class("bg-border shrink-0 h-px w-full")
                     v.attr("role", "separator")

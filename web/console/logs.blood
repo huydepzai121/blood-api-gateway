@@ -143,7 +143,11 @@ pub fn draw_logs(s: State, mut v: web.View<Msg>) {
             }
         }
     }
-    pager(s, mut v)
+    if s.narrow {
+        short_pager(s, mut v)
+    } else {
+        pager(s, mut v)
+    }
 }
 
 priv fn no_logs(s: State, mut v: web.View<Msg>) {
@@ -554,9 +558,11 @@ priv fn log_row(s: State, l: LogRow, admin: bool, mut v: web.View<Msg>) {
         v.td { v =>
             v.class(LOG_TD)
             v.attr("data-slot", "table-cell")
-            v.div { v =>
+            v.button { v =>
                 v.class(DETAILS_BUTTON)
+                v.attr("type", "button")
                 v.attr("title", details_text(l))
+                v.on_click(.Unavailable)
                 leaf(mut v, "span", "truncate leading-snug text-foreground", details_text(l))
             }
         }
@@ -596,6 +602,44 @@ priv fn log_cost(l: LogRow, mut v: web.View<Msg>) {
                 v.class(LOG_COST)
                 v.attr("data-slot", "status-badge")
                 leaf(mut v, "span", "whitespace-nowrap", "$$${dollars(l.quota, 6)}")
+            }
+        }
+    }
+}
+
+/// Paging bar of the log cards on a phone.
+priv fn short_pager(s: State, mut v: web.View<Msg>) {
+    let p = s.paging
+    let last = p.pages()
+    box(mut v, "bg-background shrink-0 border-t px-3 py-2.5 empty:hidden sm:px-4 sm:py-3") { v =>
+        v.nav { v =>
+            v.class("flex w-full min-w-0 flex-wrap items-center justify-between gap-2 text-sm")
+            v.attr("aria-label", "Page")
+            leaf(mut v, "span", "text-muted-foreground min-w-0 [overflow-wrap:anywhere]", "Total: ${p.total}")
+            box(mut v, "flex items-center gap-2") { v =>
+                v.button { v =>
+                    v.class(PAGE_TURN)
+                    v.attr("type", "button")
+                    v.attr("data-slot", "button")
+                    v.attr("aria-label", "Go to previous page")
+                    v.disabled(p.page <= 1)
+                    v.on_click(.PageGo(p.page - 1))
+                    icon(mut v, "chevron-left", "24", "")
+                }
+                v.span { v =>
+                    v.class("tabular-nums")
+                    v.attr("aria-live", "polite")
+                    v.text("${p.page} / $last")
+                }
+                v.button { v =>
+                    v.class(PAGE_TURN)
+                    v.attr("type", "button")
+                    v.attr("data-slot", "button")
+                    v.attr("aria-label", "Go to next page")
+                    v.disabled(p.page >= last)
+                    v.on_click(.PageGo(p.page + 1))
+                    icon(mut v, "chevron-right", "24", "")
+                }
             }
         }
     }
@@ -734,9 +778,11 @@ priv fn log_card(s: State, l: LogRow, mut v: web.View<Msg>) {
                 }
             }
             box(mut v, CARD_DETAILS) { v =>
-                v.div { v =>
+                v.button { v =>
                     v.class(DETAILS_BUTTON)
+                    v.attr("type", "button")
                     v.attr("title", details_text(l))
+                    v.on_click(.Unavailable)
                     leaf(mut v, "span", "truncate leading-snug text-foreground", details_text(l))
                 }
                 icon(mut v, "chevron-right", "24", "text-primary pointer-events-none absolute top-4 right-0 size-4")
