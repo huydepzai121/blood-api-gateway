@@ -177,9 +177,11 @@ pub fn set_up(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock,
     json_reply(200, "{\"data\":null,\"message\":\"System initialized successfully\",\"message_key\":\"System initialized successfully\",\"success\":true}")
 }
 
-/// Opens an ordinary account with no quota; an administrator tops it up.
+/// Opens an ordinary account with the quota set for new users.
 pub fn register(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     if !is_set_up() { return refuse("The system has not been initialized") }
+    if !setting_on("RegisterEnabled") { return refuse("New user registration is turned off") }
+    if !setting_on("PasswordRegisterEnabled") { return refuse("Registration with a password is turned off") }
     let form = std.json.decode_bytes<Credentials>(req.body_bytes()) ?? return refuse("Invalid parameters")
     let name = form.username.trim()
     if name.is_empty() || name.len() > 20 { return refuse("Username must be 1 to 20 characters") }
@@ -187,6 +189,6 @@ pub fn register(req: http.Request) -> http.Response needs { sql.Db, std.sys.Cloc
     let taken = sql"SELECT count(*) FROM users WHERE username = $name".scalar<i64>()?
     if taken > 0 { return refuse("Username already exists or has been deleted") }
     let hash = hash_password(form.password)?
-    let _ = sql"INSERT INTO users(username, password, display_name, role, created_at) VALUES($name, $hash, $name, $ROLE_USER, ${now_s()})".exec()?
+    let _ = sql"INSERT INTO users(username, password, display_name, role, quota, created_at) VALUES($name, $hash, $name, $ROLE_USER, ${std.num.max(setting_int("QuotaForNewUser"), 0)}, ${now_s()})".exec()?
     ok_empty()
 }

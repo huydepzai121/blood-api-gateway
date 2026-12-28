@@ -1,9 +1,7 @@
 /// Request routing: the console API under `/api`, the relay under `/v1`, and the console's files.
 namespace server
 
-pub layer Exchange.Gateway(web_dir: str, started: i64): http.Exchange needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
-    let flights: std.sync.Shared<std.sync.Mutex<Map<u64, Flight>>> = std.sync.Shared.new_mutex<Map<u64, Flight>>(Map.new())
-
+pub layer Exchange.Gateway(web_dir: str, started: i64, flights: std.sync.Shared<std.sync.Mutex<Map<u64, Flight>>>): http.Exchange needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let id: u32 = 1
         for m in [http.Method.Get, http.Method.Post, http.Method.Put, http.Method.Patch, http.Method.Delete] {
@@ -18,8 +16,9 @@ pub layer Exchange.Gateway(web_dir: str, started: i64): http.Exchange needs { sq
         let path = std.text.from_utf8_lossy(req.path())
         let rid = new_request_id()
         try {
-            if is_relay_path(path) && req.method() is .Post {
-                return match plan_relay(req, path, rid)? {
+            let tested = tested_channel(path)
+            if (is_relay_path(path) && req.method() is .Post) || (tested > 0 && req.method() is .Get) {
+                return match if tested > 0 { plan_test(req, tested, rid)? } else { plan_relay(req, path, rid)? } {
                     .Refuse(r) => .Reply(r),
                     .Send { flight, upstream } => {
                         std.sync.Shared.with_mutex(flights, { mut all => all.insert(meta.request_id, move flight) })
@@ -55,9 +54,17 @@ pub layer Exchange.Gateway(web_dir: str, started: i64): http.Exchange needs { sq
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
         let ended = std.sync.Shared.with_mutex(flights, { mut all => all.remove(meta.request_id) })
         if ended is .Some(f) {
+            if f.is_test { return }
             settle(f) catch { e => std.sys.Stdio.eprintln("usage of request ${f.request_id} was not recorded: $e") }
         }
     }
+}
+
+/// The id in `/api/channel/test/:id`, or 0 for any other path.
+priv fn tested_channel(path: str) -> i64 {
+    let head = "/api/channel/test/"
+    if !path.starts_with(head) { return 0 }
+    std.num.parse_i64(path[head.len()..path.len()]) ?? 0
 }
 
 priv fn is_relay_path(path: str) -> bool {

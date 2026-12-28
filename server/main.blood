@@ -25,7 +25,9 @@ pub fn main() -> u8 {
                 std.sys.Stdio.eprintln("New API in Blood is ready on http://localhost:$port")
                 // Channel addresses are set by administrators and may be local, as with Ollama.
                 let pipe = http.PipeConfig { client: http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true) }
-                provide { http.DnsLookup, http.HostLookup.Cached(300_000_000_000), http.SseHub.None, http.Ticker.None, http.WorkerLane.None, http.PipeLane.Live(pipe), Exchange.Gateway(web, now_s()) } {
+                let flights: std.sync.Shared<std.sync.Mutex<Map<u64, Flight>>> = std.sync.Shared.new_mutex<Map<u64, Flight>>(Map.new())
+                defer std.sync.Shared.release_mutex(move flights)
+                provide { http.DnsLookup, http.HostLookup.Cached(300_000_000_000), http.SseHub.None, http.Ticker.None, http.WorkerLane.None, http.PipeLane.Live(pipe), PipeLane.Retry(flights), Exchange.Gateway(web, now_s(), flights) } {
                     http.serve_exchange(port.to_u16(), options)?
                 }
             }

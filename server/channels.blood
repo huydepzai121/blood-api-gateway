@@ -4,6 +4,8 @@ namespace server
 priv const CHANNEL_COLUMNS: str = "id, type AS kind, key, status, name, weight, created_time, test_time, response_time, base_url, models, \"group\" AS grp, used_quota, model_mapping, priority, auto_ban, tag, remark, test_model, openai_organization"
 
 pub const CHANNEL_ENABLED: i64 = 1
+/// Turned off by the gateway itself.
+pub const CHANNEL_AUTO_OFF: i64 = 3
 
 @derive(sql.Row)
 pub struct Channel {
@@ -161,7 +163,7 @@ pub fn list_channels(query: str) -> http.Response needs { sql.Db } fails { sql.E
     let items: Vec<str> = []
     for c in rows { items.push(c.json()) }
     let joined = std.text.join(counts, ",")
-    ok_data(page.json(total, items, ",\"type_counts\":{$joined}"))
+    ok_data(page.json(total, items, ",\"type_counts\":{$joined},\"max_retries\":${setting_int("RetryTimes")}"))
 }
 
 @derive(sql.Row)

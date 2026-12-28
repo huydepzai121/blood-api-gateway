@@ -7,14 +7,13 @@ pub const TOKEN_ENABLED: i64 = 1
 pub const TOKEN_EXPIRED: i64 = 3
 pub const TOKEN_EXHAUSTED: i64 = 4
 
-priv const MAX_TOKENS: i64 = 1000
 priv const MAX_TOKEN_QUOTA: i64 = 500_000_000_000_000
 
 @derive(sql.Row)
 pub struct Token {
-    pub id: i64, pub user_id: i64, pub key: str, pub status: i64, pub name: str, pub created_time: i64,
-    pub accessed_time: i64, pub expired_time: i64, pub remain_quota: i64, pub unlimited_quota: bool,
-    pub model_limits_enabled: bool, pub model_limits: str, pub allow_ips: str, pub used_quota: i64, pub grp: str,
+    pub id: i64 = 0, pub user_id: i64 = 0, pub key: str = "", pub status: i64 = 0, pub name: str = "", pub created_time: i64 = 0,
+    pub accessed_time: i64 = 0, pub expired_time: i64 = 0, pub remain_quota: i64 = 0, pub unlimited_quota: bool = false,
+    pub model_limits_enabled: bool = false, pub model_limits: str = "", pub allow_ips: str = "", pub used_quota: i64 = 0, pub grp: str = "",
 }
 
 @derive(std.Json)
@@ -89,7 +88,9 @@ pub fn add_token(user: User, req: http.Request) -> http.Response needs { sql.Db,
     let f = std.json.decode_bytes<TokenForm>(req.body_bytes()) ?? return refuse("Invalid parameters")
     if token_problem(f) is .Some(why) { return refuse(why) }
     let count = sql"SELECT count(*) FROM tokens WHERE user_id = ${user.id}".scalar<i64>()?
-    if count >= MAX_TOKENS { return refuse("Maximum number of tokens reached ($MAX_TOKENS)") }
+    let most = setting_int("token_setting.max_user_tokens")
+    if count >= most { return refuse("Maximum number of tokens reached ($most)") }
+    if !may_use_group(user, f.grp) { return refuse("You can't use the group ${f.grp}") }
     let key = random_text(48)
     let now = now_s()
     let _ = sql"INSERT INTO tokens(user_id, key, name, created_time, accessed_time, expired_time, remain_quota, unlimited_quota, model_limits_enabled, model_limits, allow_ips, \"group\") VALUES(${user.id}, $key, ${f.name}, $now, $now, ${f.expired_time}, ${f.remain_quota}, ${f.unlimited_quota}, ${f.model_limits_enabled}, ${f.model_limits}, ${f.allow_ips ?? ""}, ${f.grp})".exec()?
@@ -114,6 +115,7 @@ pub fn update_token(user: User, req: http.Request, status_only: bool) -> http.Re
         let _ = sql"UPDATE tokens SET status = ${f.status} WHERE id = ${old.id}".exec()?
     } else {
         if token_problem(f) is .Some(why) { return refuse(why) }
+        if f.grp != old.grp && !may_use_group(user, f.grp) { return refuse("You can't use the group ${f.grp}") }
         let _ = sql"UPDATE tokens SET status = ${f.status}, name = ${f.name}, expired_time = $expires, remain_quota = $left, unlimited_quota = $unlimited, model_limits_enabled = ${f.model_limits_enabled}, model_limits = ${f.model_limits}, allow_ips = ${f.allow_ips ?? old.allow_ips}, \"group\" = ${f.grp} WHERE id = ${old.id}".exec()?
     }
     let .Some(now) = Token.owned(old.id, user.id) else { return refuse("Token not found") }

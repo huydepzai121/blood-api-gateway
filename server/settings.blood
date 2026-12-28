@@ -1,0 +1,347 @@
+/// System settings: one text value for each name, kept in `options`. Names follow New API where it
+/// has the same setting. Lists (`list.…`) and switches for menus (`nav.…`, `side.…`) are this version's own.
+namespace server
+
+/// What a setting is while nobody has changed it.
+pub fn default_of(key: str) -> str {
+    match key {
+        "AutomaticDisableChannelEnabled" => "false",
+        "AutomaticDisableKeywords" => "Your credit balance is too low\nThis organization has been disabled.\nYou exceeded your current quota\nPermission denied\nThe security token included in the request is invalid\nOperation not allowed\nYour account is not authorized",
+        "AutomaticDisableStatusCodes" => "401",
+        "AutomaticEnableChannelEnabled" => "false",
+        "AutomaticRetryStatusCodes" => "100-199,300-399,401-407,409-499,500-503,505-523,525-599",
+        "ChannelDisableThreshold" => "5",
+        "DataExportDefaultTime" => "hour",
+        "DataExportEnabled" => "true",
+        "DataExportInterval" => "5",
+        "DefaultCollapseSidebar" => "false",
+        "DefaultUseAutoGroup" => "false",
+        "DisplayInCurrencyEnabled" => "true",
+        "DisplayTokenStatEnabled" => "true",
+        "DrawingEnabled" => "true",
+        "EmailAliasRestrictionEnabled" => "false",
+        "EmailDomainRestrictionEnabled" => "false",
+        "EmailDomainWhitelist" => "gmail.com\n163.com\n126.com\nqq.com\noutlook.com\nhotmail.com\nicloud.com\nyahoo.com\nfoxmail.com",
+        "EmailProvider" => "smtp",
+        "EmailVerificationEnabled" => "false",
+        "GitHubOAuthEnabled" => "false",
+        "LinuxDOOAuthEnabled" => "false",
+        "LogConsumeEnabled" => "true",
+        "MinTopUp" => "1",
+        "MjAccountFilterEnabled" => "false",
+        "MjActionCheckSuccessEnabled" => "true",
+        "MjForwardUrlEnabled" => "true",
+        "MjModeClearEnabled" => "false",
+        "MjNotifyEnabled" => "false",
+        "ModelRequestRateLimitCount" => "0",
+        "ModelRequestRateLimitDurationMinutes" => "1",
+        "ModelRequestRateLimitEnabled" => "false",
+        "ModelRequestRateLimitGroup" => "{}",
+        "ModelRequestRateLimitSuccessCount" => "1000",
+        "PasswordLoginEnabled" => "true",
+        "PasswordRegisterEnabled" => "true",
+        "Price" => "7.3",
+        "QuotaForInvitee" => "0",
+        "QuotaForInviter" => "0",
+        "QuotaForNewUser" => "0",
+        "QuotaRemindEnabled" => "true",
+        "QuotaRemindThreshold" => "1000",
+        "RegisterEnabled" => "true",
+        "RetryTimes" => "0",
+        "SMTPForceAuthLogin" => "false",
+        "SMTPInsecureSkipVerify" => "false",
+        "SMTPPort" => "587",
+        "SMTPSSLEnabled" => "false",
+        "SMTPStartTLSEnabled" => "false",
+        "SystemName" => "New API",
+        "TaskEnabled" => "true",
+        "TelegramOAuthEnabled" => "false",
+        "TurnstileCheckEnabled" => "false",
+        "USDExchangeRate" => "7.3",
+        "WeChatAuthEnabled" => "false",
+        "WorkerAllowHttpImageRequestEnabled" => "false",
+        "channel_affinity_setting.default_ttl_seconds" => "3600",
+        "channel_affinity_setting.enabled" => "true",
+        "channel_affinity_setting.keep_on_channel_disabled" => "false",
+        "channel_affinity_setting.max_entries" => "100000",
+        "channel_affinity_setting.session_mode" => "prefer",
+        "channel_affinity_setting.switch_on_success" => "true",
+        "checkin_setting.enabled" => "false",
+        "checkin_setting.max_quota" => "10000",
+        "checkin_setting.min_quota" => "1000",
+        "claude.default_max_tokens" => "{\n  \"default\": 8192\n}",
+        "claude.model_headers_settings" => "{}",
+        "claude.thinking_adapter_budget_tokens_percentage" => "0.8",
+        "claude.thinking_adapter_enabled" => "true",
+        "console_setting.announcements_enabled" => "true",
+        "console_setting.api_info_enabled" => "true",
+        "console_setting.faq_enabled" => "true",
+        "console_setting.uptime_kuma_enabled" => "true",
+        "discord.enabled" => "false",
+        "fetch_setting.allow_private_ip" => "false",
+        "fetch_setting.allowed_ports" => "80,443,8080,8443",
+        "fetch_setting.apply_ip_filter_for_domain" => "true",
+        "fetch_setting.domain_filter_mode" => "false",
+        "fetch_setting.enable_ssrf_protection" => "true",
+        "fetch_setting.ip_filter_mode" => "false",
+        "gemini.function_call_thought_signature_enabled" => "true",
+        "gemini.remove_function_response_id_enabled" => "true",
+        "gemini.safety_settings" => "{\n  \"default\": \"OFF\"\n}",
+        "gemini.supported_imagine_models" => "[\n  \"gemini-2.0-flash-exp-image-generation\",\n  \"gemini-2.0-flash-exp\",\n  \"gemini-3-pro-image-preview\",\n  \"gemini-3-pro-image\",\n  \"gemini-2.5-flash-image\",\n  \"gemini-3.1-flash-image\",\n  \"gemini-3.1-flash-image-preview\"\n]",
+        "gemini.thinking_adapter_budget_tokens_percentage" => "0.6",
+        "gemini.thinking_adapter_enabled" => "false",
+        "gemini.version_settings" => "{\n  \"default\": \"v1beta\",\n  \"gemini-1.0-pro\": \"v1\"\n}",
+        "general_setting.custom_currency_exchange_rate" => "1",
+        "general_setting.custom_currency_symbol" => "¤",
+        "general_setting.docs_link" => "https://docs.newapi.pro",
+        "general_setting.ping_interval_enabled" => "false",
+        "general_setting.ping_interval_seconds" => "60",
+        "general_setting.quota_display_type" => "USD",
+        "global.chat_completions_to_responses_policy" => "{\n  \"enabled\": false,\n  \"all_channels\": true\n}",
+        "global.pass_through_request_enabled" => "false",
+        "global.thinking_model_blacklist" => "[\n  \"moonshotai/kimi-k2-thinking\",\n  \"kimi-k2-thinking\"\n]",
+        "grok.violation_deduction_amount" => "0.05",
+        "grok.violation_deduction_enabled" => "true",
+        "log_setting.max_range_days" => "365",
+        "log_setting.user_export_enabled" => "true",
+        "monitor_setting.auto_test_channel_enabled" => "false",
+        "monitor_setting.auto_test_channel_minutes" => "10",
+        "monitor_setting.channel_test_concurrency" => "1",
+        "monitor_setting.channel_test_mode" => "scheduled_all",
+        "oidc.enabled" => "false",
+        "passkey.allow_insecure_origin" => "false",
+        "passkey.enabled" => "false",
+        "passkey.rp_display_name" => "New API",
+        "passkey.user_verification" => "preferred",
+        "payment_setting.amount_discount" => "{}",
+        "payment_setting.amount_options" => "[\n  10,\n  20,\n  50,\n  100,\n  200,\n  500\n]",
+        "payment_setting.epay_sign_type" => "MD5",
+        "perf_metrics_setting.bucket_time" => "hour",
+        "perf_metrics_setting.enabled" => "true",
+        "perf_metrics_setting.flush_interval" => "5",
+        "perf_metrics_setting.retention_days" => "0",
+        "performance_setting.disk_cache_enabled" => "false",
+        "performance_setting.disk_cache_max_size_mb" => "1024",
+        "performance_setting.disk_cache_threshold_mb" => "10",
+        "performance_setting.monitor_cpu_threshold" => "90",
+        "performance_setting.monitor_disk_threshold" => "95",
+        "performance_setting.monitor_enabled" => "true",
+        "performance_setting.monitor_memory_threshold" => "90",
+        "quota_setting.enable_free_model_pre_consume" => "true",
+        "quota_setting.pre_consume_multiplier" => "1",
+        "quota_setting.trust_quota_usd" => "10",
+        "system_task_setting.retention_days" => "30",
+        "token_setting.max_user_tokens" => "1000",
+        "list.groups" => "[{\"name\":\"default\",\"ratio\":\"1\",\"selectable\":\"true\",\"description\":\"Default group\"},{\"name\":\"svip\",\"ratio\":\"1\",\"selectable\":\"false\",\"description\":\"\"},{\"name\":\"vip\",\"ratio\":\"1\",\"selectable\":\"true\",\"description\":\"VIP group\"}]",
+        "list.announcements" | "list.api_info" | "list.faq" | "list.uptime" | "list.rate_limits" => "[]",
+        "list.chats" => "[{\"name\":\"Cherry Studio\",\"url\":\"cherrystudio://providers/api-keys?v=1&data={cherryConfig}\"},{\"name\":\"AionUI\",\"url\":\"aionui://provider/add?v=1&data={aionuiConfig}\"},{\"name\":\"流畅阅读\",\"url\":\"fluentread\"},{\"name\":\"CC Switch\",\"url\":\"ccswitch\"},{\"name\":\"DeepChat\",\"url\":\"deepchat://provider/install?v=1&data={deepchatConfig}\"},{\"name\":\"AQBot\",\"url\":\"aqbot://providers?{aqbotConfig}\"},{\"name\":\"Lobe Chat 官方示例\",\"url\":\"https://chat-preview.lobehub.com/?settings={\\\"keyVaults\\\":{\\\"openai\\\":{\\\"apiKey\\\":\\\"{key}\\\",\\\"baseURL\\\":\\\"{address}/v1\\\"}}}\"},{\"name\":\"AI as Workspace\",\"url\":\"https://aiaw.app/set-provider?provider={\\\"type\\\":\\\"openai\\\",\\\"settings\\\":{\\\"apiKey\\\":\\\"{key}\\\",\\\"baseURL\\\":\\\"{address}/v1\\\",\\\"compatibility\\\":\\\"strict\\\"}}\"},{\"name\":\"AMA 问天\",\"url\":\"ama://set-api-key?server={address}&key={key}\"},{\"name\":\"OpenCat\",\"url\":\"opencat://team/join?domain={address}&token={key}\"}]",
+        "SMTPSecurity" => "none",
+        "model_deployment.ionet.enabled" => "false",
+        "SelfUseModeEnabled" | "DemoSiteEnabled" => "false",
+        _ => if key.starts_with("nav.") || key.starts_with("side.") { if key.ends_with(".login") { "false" } else { "true" } } else { "" },
+    }
+}
+
+pub fn setting(key: str) -> str needs { sql.Db } { option_value(key, default_of(key)) }
+
+pub fn setting_on(key: str) -> bool needs { sql.Db } { setting(key) == "true" }
+
+pub fn setting_int(key: str) -> i64 needs { sql.Db } { std.num.parse_i64(setting(key).trim()) ?? (std.num.parse_i64(default_of(key)) ?? 0) }
+
+/// Values that are accepted but never sent back.
+priv fn is_secret(key: str) -> bool {
+    match key {
+        "SMTPToken" | "ResendKey" | "WorkerValidKey" | "TurnstileSecretKey" | "GitHubClientSecret" | "discord.client_secret"
+        | "oidc.client_secret" | "TelegramBotToken" | "telegram.client_secret" | "LinuxDOClientSecret" | "WeChatServerToken" => true,
+        _ => false,
+    }
+}
+
+@derive(std.Json, sql.Row)
+pub struct Setting { pub key: str = "", pub value: str = "" }
+
+/// `GET /api/option?keys=a,b`: the named settings, or every one that was changed.
+pub fn list_settings(query: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let want = query_value(query, "keys")
+    let out: Vec<str> = []
+    if want.is_empty() {
+        for o in sql"SELECT key, value FROM options ORDER BY key".query_as<Setting>()? {
+            out.push("{\"key\":${jstr(o.key)},\"value\":${jstr(if is_secret(o.key) { "" } else { o.value })}}")
+        }
+    } else {
+        for key in want.split(",") {
+            out.push("{\"key\":${jstr(key)},\"value\":${jstr(if is_secret(key) { "" } else { setting(key) })}}")
+        }
+    }
+    ok_data(jlist(out))
+}
+
+priv fn setting_problem(o: Setting) -> Option<str> {
+    let v = o.value.trim()
+    let d = default_of(o.key)
+    if o.key.is_empty() || o.key.len() > 100 || o.value.len() > 1_000_000 { return .Some("Invalid parameters") }
+    if o.key.starts_with("payment_setting.compliance") { return .Some("Invalid parameters") }
+    if (d == "true" || d == "false") && v != "true" && v != "false" { return .Some("Invalid parameters") }
+    if o.key == "PasswordLoginEnabled" && v == "false" {
+        return .Some("Password sign-in is the only method in this version, so it can't be turned off")
+    }
+    if (try std.num.parse_f64(d)).is_ok() {
+        let x = std.num.parse_f64(v) ?? return .Some("${o.key} must be a number")
+        if x < 0.0 { return .Some("${o.key} can't be negative") }
+    }
+    if d.starts_with("{") || d.starts_with("[") {
+        if !is_json(v) { return .Some("${o.key} is not valid JSON") }
+    }
+    if o.key == "list.groups" { return groups_problem(v) }
+    .None
+}
+
+priv fn is_json(text: str) -> bool {
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(text))
+        match c.kind()? {
+            .Object => while c.next_field()? is .Some(_) {},
+            .Array => while c.next_elem()? is .Some(_) {},
+            _ => return false,
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+}
+
+/// `PUT /api/option` with `{key, value}`, or `PUT /api/option/batch` with a list of them: all or none.
+pub fn save_settings(req: http.Request, many: bool) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let list: Vec<Setting> = if many {
+        std.json.decode_bytes<Vec<Setting>>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    } else {
+        [std.json.decode_bytes<Setting>(req.body_bytes()) ?? return refuse("Invalid parameters")]
+    }
+    if list.len() > 200 { return refuse("Invalid parameters") }
+    for o in list { if setting_problem(o) is .Some(why) { return refuse(why) } }
+    let _ = sql.tx_write<i64>({ mut tx: sql.Tx =>
+        for o in list {
+            let _ = tx.exec(sql"INSERT INTO options(key, value) VALUES(${o.key}, ${o.value}) ON CONFLICT(key) DO UPDATE SET value = excluded.value")?
+        }
+        0
+    })?
+    ok_empty()
+}
+
+// ── Groups ───────────────────────────────────────────────────────────────────
+
+/// A line of the group list. Every part is text because the console's list editor keeps text.
+@derive(std.Json)
+pub struct Group { pub name: str = "", pub ratio: str = "1", pub selectable: str = "true", pub description: str = "" }
+
+pub fn Group.factor(g: Group) -> f64 { std.num.parse_f64(g.ratio.trim()) ?? 1.0 }
+
+pub fn all_groups() -> Vec<Group> needs { sql.Db } {
+    std.json.decode<Vec<Group>>(setting("list.groups")) ?? (std.json.decode<Vec<Group>>(default_of("list.groups")) ?? [])
+}
+
+pub fn group_factor(name: str) -> f64 needs { sql.Db } {
+    for g in all_groups() { if g.name == name { return g.factor() } }
+    1.0
+}
+
+/// Whether `user` may put `name` on an API key: groups open to all, and the user's own.
+pub fn may_use_group(user: User, name: str) -> bool needs { sql.Db } {
+    if name.is_empty() || name == "auto" || name == user.grp { return true }
+    for g in all_groups() { if g.name == name { return g.selectable == "true" } }
+    false
+}
+
+pub fn groups_json(user: User) -> str needs { sql.Db } {
+    let out: Vec<str> = []
+    for g in all_groups() {
+        if g.selectable == "true" || g.name == user.grp {
+            out.push("${jstr(g.name)}:{\"desc\":${jstr(if g.description.is_empty() { g.name } else { g.description })},\"ratio\":${jnum(g.factor())}}")
+        }
+    }
+    let list = jlist(out)
+    "{${list[1..list.len() - 1]}}"
+}
+
+priv fn groups_problem(text: str) -> Option<str> {
+    let list = std.json.decode<Vec<Group>>(text) ?? return .Some("The group list is not valid")
+    let has_default = false
+    for i in 0..list.len() {
+        let g = list[i]
+        if g.name.trim().is_empty() || g.name.contains(",") { return .Some("Every group needs a name without commas") }
+        if g.name == "default" { has_default = true }
+        let x = std.num.parse_f64(g.ratio.trim()) ?? -1.0
+        if x < 0.0 { return .Some("The ratio of ${g.name} must be a number, 0 or more") }
+        for j in 0..i { if list[j].name == g.name { return .Some("Group ${g.name} is listed twice") } }
+    }
+    if has_default { .None } else { .Some("The group default can't be removed") }
+}
+
+// ── Status codes ─────────────────────────────────────────────────────────────
+
+/// Whether `code` is in a list such as `401,500-503`.
+pub fn code_in(list: str, code: u16) -> bool {
+    let want = code.to_i64()
+    for part in list.split(",") {
+        let p = part.trim()
+        let ends = p.split("-")
+        let from = std.num.parse_i64(ends[0].trim()) ?? -1
+        let to = if ends.len() == 2 { std.num.parse_i64(ends[1].trim()) ?? -1 } else { from }
+        if want >= from && want <= to { return true }
+    }
+    false
+}
+
+test "status code lists hold single codes and ranges" {
+    assert code_in("401, 500-503", 401)
+    assert code_in("401, 500-503", 502)
+    assert !code_in("401, 500-503", 504)
+    assert !code_in("", 200)
+}
+
+test "settings are checked before they are stored" {
+    assert setting_problem(Setting { key: "SystemName", value: "Mine" }).is_none()
+    assert setting_problem(Setting { key: "RetryTimes", value: "-1" }).is_some()
+    assert setting_problem(Setting { key: "RegisterEnabled", value: "maybe" }).is_some()
+    assert setting_problem(Setting { key: "gemini.safety_settings", value: "{" }).is_some()
+    assert groups_problem("[{\"name\":\"vip\"}]").is_some()
+    assert groups_problem(default_of("list.groups")).is_none()
+}
+
+// ── Limits ───────────────────────────────────────────────────────────────────
+
+/// A line of the group rate limits, which replace the general ones for that group.
+@derive(std.Json)
+priv struct GroupLimit { group: str = "", total: str = "", success: str = "" }
+
+/// Counts a relay request of the user, or says why it has to wait.
+pub fn over_limit(user_id: i64, group: str) -> Option<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if !setting_on("ModelRequestRateLimitEnabled") { return .None }
+    let minutes = std.num.max(setting_int("ModelRequestRateLimitDurationMinutes"), 1)
+    let since = now_s() - minutes * 60
+    let most = setting_int("ModelRequestRateLimitCount")
+    let good = setting_int("ModelRequestRateLimitSuccessCount")
+    for r in std.json.decode<Vec<GroupLimit>>(setting("list.rate_limits")) ?? [] {
+        if r.group == group {
+            most = std.num.parse_i64(r.total.trim()) ?? 0
+            good = std.num.parse_i64(r.success.trim()) ?? 0
+        }
+    }
+    let _ = sql"DELETE FROM relay_hits WHERE at < $since".exec()?
+    let all = sql"SELECT count(*) FROM relay_hits WHERE user_id = $user_id".scalar<i64>()?
+    let ok = sql"SELECT count(*) FROM relay_hits WHERE user_id = $user_id AND ok".scalar<i64>()?
+    if most > 0 && all >= most { return .Some("You have reached the request limit: at most $most requests in $minutes minutes, including failed ones") }
+    if good > 0 && ok >= good { return .Some("You have reached the request limit: at most $good requests in $minutes minutes") }
+    let _ = sql"INSERT INTO relay_hits(user_id, at, ok) VALUES($user_id, ${now_s()}, 0)".exec()?
+    .None
+}
+
+/// Turns the channel off when the reply shows that its account no longer works.
+pub fn ban_channel(id: i64, status: u16, reply: str) needs { sql.Db } fails { sql.Error } {
+    if status == 200 || !setting_on("AutomaticDisableChannelEnabled") { return }
+    let low = std.text.ascii_lower_str(reply)
+    let bad = code_in(setting("AutomaticDisableStatusCodes"), status)
+    for word in setting("AutomaticDisableKeywords").split("\n") {
+        let w = std.text.ascii_lower_str(word.trim())
+        if !w.is_empty() && low.contains(w) { bad = true }
+    }
+    if bad { let _ = sql"UPDATE channels SET status = $CHANNEL_AUTO_OFF WHERE id = $id AND auto_ban = 1 AND status = $CHANNEL_ENABLED".exec()? }
+}

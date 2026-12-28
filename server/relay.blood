@@ -22,6 +22,48 @@ pub struct Flight {
     /// without reporting its usage, for example because the caller hung up.
     prompt_guess: u64 = 0,
     events: u64 = 0,
+    /// The request as the caller sent it, kept while another channel may still have to answer it.
+    body: Vec<u8> = [],
+    /// Channels not asked yet, best priority first.
+    rest: Vec<Channel> = [],
+    /// How many more channels may be asked.
+    tries: i64 = 1,
+    /// Upstream statuses that move the request on, as `500-503,429`.
+    retry_on: str = "",
+    /// Every channel asked so far.
+    tried: Vec<i64> = [],
+    /// The caller's HTTP/1 minor version.
+    minor: u8 = 1,
+    /// A channel test of the console: the reply is judged, not passed on or billed.
+    is_test: bool = false,
+}
+
+/// The call to channel `c`, or why it cannot be made.
+priv fn Flight.call_to(f: Flight, c: Channel) -> Result<http.ClientRequest, str> {
+    let origin = c.origin()
+    if origin.is_empty() { return .Err("Channel #${c.id} has no base URL") }
+    let text = rewrite_body(f.body, mapped_model(c, f.model), f.stream && f.path.ends_with("/completions")) ?? return .Err("The request body is not valid JSON")
+    let call = http.ClientRequest.post("$origin${f.path}").with_json_body(text).with_timeout(http.ClientTimeout.streaming())
+    let keyed = call.with_bearer(c.key) ?? return .Err("Channel #${c.id} has an invalid key")
+    .Ok(keyed)
+}
+
+/// Picks the next channel and makes its call; the error tells why the last one tried was unusable.
+pub fn Flight.next_call(mut f: Flight, roll: u64) -> Result<http.ClientRequest, str> {
+    let why = "No channel left to ask"
+    while f.tries > 0 && !f.rest.is_empty() {
+        f.tries -= 1
+        let c = f.rest.remove(choose(f.rest, roll)) catch { _ => return .Err(why) }
+        match f.call_to(c) {
+            .Ok(call) => {
+                f.channel_id = c.id
+                f.tried.push(c.id)
+                return .Ok(call)
+            },
+            .Err(e) => why = e,
+        }
+    }
+    .Err(why)
 }
 
 /// Largest non-streaming reply kept for reading its usage (32 MiB). Longer ones still pass through.
@@ -150,6 +192,7 @@ pub fn plan_relay(req: http.Request, path: str, request_id: str) -> Planned
         return .Refuse(relay_refusal(403, "", "This token has no access to model $model", request_id))
     }
     let group = group_of(token, user)
+    if over_limit(user.id, group)? is .Some(why) { return .Refuse(relay_refusal(429, "rate_limit_exceeded", why, request_id)) }
     let options: Vec<Channel> = []
     for c in channels_for(model, group)? {
         if c.speaks_openai() { options.push(c.clone_row()) }
@@ -160,20 +203,39 @@ pub fn plan_relay(req: http.Request, path: str, request_id: str) -> Planned
     if price_in_force(model).is_none() && option_value("SelfUseModeEnabled", "false") != "true" {
         return .Refuse(relay_refusal(500, "model_price_error", "Model $model has no price. Turn on self-use mode or set one.", request_id))
     }
-    let roll = std.rand.below(1_000_000_007) ?? 0
-    let c = options[choose(options, roll)]
-    let origin = c.origin()
-    if origin.is_empty() { return .Refuse(relay_refusal(500, "channel_error", "Channel #${c.id} has no base URL", request_id)) }
-    let is_chat = path.ends_with("/completions")
-    let text = rewrite_body(body, mapped_model(c, model), stream && is_chat) ?? return .Refuse(relay_refusal(400, "invalid_request", "The request body is not valid JSON", request_id))
-    let call = http.ClientRequest.post("$origin$path").with_json_body(text).with_timeout(http.ClientTimeout.streaming())
-    let keyed = call.with_bearer(c.key) ?? return .Refuse(relay_refusal(500, "channel_error", "Channel #${c.id} has an invalid key", request_id))
     let flight = Flight {
-        username: user.username.clone(), channel_id: c.id, model, group, path: path.clone(), request_id: request_id.clone(),
+        username: user.username.clone(), channel_id: 0, model, group, path: path.clone(), request_id: request_id.clone(),
         stream, started_ns: std.sys.Clock.now(),
         prompt_guess: guess_prompt(body), token,
+        body: body.to_vec(), rest: options, tries: 1 + setting_int("RetryTimes"), retry_on: setting("AutomaticRetryStatusCodes"),
     }
-    .Send { flight, upstream: keyed }
+    match flight.next_call(std.rand.below(1_000_000_007) ?? 0) {
+        .Ok(upstream) => .Send { flight, upstream },
+        .Err(why) => .Refuse(relay_refusal(500, "channel_error", why, request_id)),
+    }
+}
+
+/// `GET /api/channel/test/:id?model=`: asks the channel for a few tokens. The answer is written once
+/// the channel has replied.
+pub fn plan_test(req: http.Request, id: i64, request_id: str) -> Planned needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(user) = current_user(req) else { return .Refuse(unauthorized("Unauthorized, invalid access token")) }
+    if user.role < ROLE_ADMIN { return .Refuse(json_reply(403, "{\"message\":\"Forbidden, insufficient privileges\",\"success\":false}")) }
+    let .Some(c) = Channel.find(id) else { return .Refuse(refuse("Channel not found")) }
+    if !c.speaks_openai() { return .Refuse(refuse("Channels of this type cannot be tested yet")) }
+    let asked = query_value(std.text.from_utf8_lossy(req.query()), "model")
+    let first = c.models[0..(try c.models.find(",")).ok() ?? c.models.len()].clone()
+    let model = if !asked.is_empty() { asked } else if !(c.test_model ?? "").is_empty() { (c.test_model ?? "").clone() } else { first.trim().clone() }
+    if model.is_empty() { return .Refuse(refuse("The channel has no model to test with")) }
+    let body = "{\"model\":${jstr(model)},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":16}"
+    let flight = Flight {
+        username: user.username.clone(), channel_id: 0, model, group: "", path: "/v1/chat/completions", request_id: request_id.clone(),
+        stream: false, started_ns: std.sys.Clock.now(), token: Token {},
+        body: std.bytes.of_str(body).clone(), rest: [c.clone_row()], is_test: true,
+    }
+    match flight.next_call(0) {
+        .Ok(upstream) => .Send { flight, upstream },
+        .Err(why) => .Refuse(refuse(why)),
+    }
 }
 
 pub fn Channel.clone_row(c: Channel) -> Channel {
@@ -233,6 +295,21 @@ priv fn Flight.note_line(mut f: Flight, line: [u8]) {
     }
 }
 
+/// Notes that a channel failed a request which now moves on to another one.
+pub fn note_failure(f: Flight, status: u16, reply: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    ban_channel(f.channel_id, status, reply)?
+    let used_s = ((std.sys.Clock.now() - f.started_ns) / 1_000_000_000).to_i64()
+    let other = "{\"admin_info\":{\"use_channel\":${f.tried_json()}},\"request_path\":${jstr(f.path)}}"
+    let content = "The upstream answered with status $status; another channel was asked"
+    let _ = sql"INSERT INTO logs(user_id, created_at, type, content, username, token_name, model_name, quota, prompt_tokens, completion_tokens, use_time, is_stream, channel_id, token_id, \"group\", request_id, other) VALUES(${f.token.user_id}, ${now_s()}, $LOG_ERROR, $content, ${f.username}, ${f.token.name}, ${f.model}, 0, 0, 0, $used_s, ${f.stream}, ${f.channel_id}, ${f.token.id}, ${f.group}, ${f.request_id}, $other)".exec()?
+}
+
+priv fn Flight.tried_json(f: Flight) -> str {
+    let out: Vec<str> = []
+    for id in f.tried { out.push("\"$id\"") }
+    jlist(out)
+}
+
 /// Charges the user, the key and the channel, and writes the log, all in one transaction.
 pub fn settle(f: Flight) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let ended = std.sys.Clock.now()
@@ -245,14 +322,19 @@ pub fn settle(f: Flight) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     } else {
         Usage { prompt: f.usage.prompt, completion: f.usage.completion, cached: f.usage.cached }
     }
-    let quota = if ok { quota_for(price, usage) } else { 0 }
+    let factor = group_factor(f.group)
+    let charged = Price { per_call: if price.per_call < 0.0 { price.per_call } else { price.per_call * factor }, model: price.model * factor, completion: price.completion, cache: price.cache }
+    let quota = if ok { quota_for(charged, usage) } else { 0 }
+    if !ok { ban_channel(f.channel_id, f.status, std.text.from_utf8_lossy(f.pending.view_of()))? }
     let kind = if ok { LOG_CONSUME } else { LOG_ERROR }
     let frt: i64 = if f.stream && f.first_ns > 0 { ((f.first_ns - f.started_ns) / 1_000_000).to_i64() } else { -1000 }
-    let other = "{\"admin_info\":{\"use_channel\":[\"${f.channel_id}\"]},\"billing_source\":\"wallet\",\"cache_ratio\":${jnum(price.cache)},\"cache_tokens\":${usage.cached},\"completion_ratio\":${jnum(price.completion)},\"frt\":$frt,\"group_ratio\":1,\"model_price\":${jnum(price.per_call)},\"model_ratio\":${jnum(price.model)},\"request_path\":${jstr(f.path)},\"user_group_ratio\":-1}"
+    let other = "{\"admin_info\":{\"use_channel\":${f.tried_json()}},\"billing_source\":\"wallet\",\"cache_ratio\":${jnum(price.cache)},\"cache_tokens\":${usage.cached},\"completion_ratio\":${jnum(price.completion)},\"frt\":$frt,\"group_ratio\":${jnum(factor)},\"model_price\":${jnum(price.per_call)},\"model_ratio\":${jnum(price.model)},\"request_path\":${jstr(f.path)},\"user_group_ratio\":-1}"
     let content = if ok { "" } else { "The upstream answered with status ${f.status}" }
     let at = now_s()
+    let keep = !ok || setting_on("LogConsumeEnabled")
     let _ = sql.tx_write<i64>({ mut tx: sql.Tx =>
-        let _ = tx.exec(sql"INSERT INTO logs(user_id, created_at, type, content, username, token_name, model_name, quota, prompt_tokens, completion_tokens, use_time, is_stream, channel_id, token_id, \"group\", request_id, other) VALUES(${f.token.user_id}, $at, $kind, $content, ${f.username}, ${f.token.name}, ${f.model}, $quota, ${usage.prompt.to_i64()}, ${usage.completion.to_i64()}, ${(used_ms / 1000).to_i64()}, ${f.stream}, ${f.channel_id}, ${f.token.id}, ${f.group}, ${f.request_id}, $other)")?
+        if ok { let _ = tx.exec(sql"UPDATE relay_hits SET ok = 1 WHERE id = (SELECT max(id) FROM relay_hits WHERE user_id = ${f.token.user_id} AND NOT ok)")? }
+        if keep { let _ = tx.exec(sql"INSERT INTO logs(user_id, created_at, type, content, username, token_name, model_name, quota, prompt_tokens, completion_tokens, use_time, is_stream, channel_id, token_id, \"group\", request_id, other) VALUES(${f.token.user_id}, $at, $kind, $content, ${f.username}, ${f.token.name}, ${f.model}, $quota, ${usage.prompt.to_i64()}, ${usage.completion.to_i64()}, ${(used_ms / 1000).to_i64()}, ${f.stream}, ${f.channel_id}, ${f.token.id}, ${f.group}, ${f.request_id}, $other)")? }
         if ok {
             let _ = tx.exec(sql"UPDATE users SET quota = quota - $quota, used_quota = used_quota + $quota, request_count = request_count + 1 WHERE id = ${f.token.user_id}")?
             let _ = tx.exec(sql"UPDATE tokens SET used_quota = used_quota + $quota, remain_quota = remain_quota - CASE WHEN unlimited_quota THEN 0 ELSE $quota END, accessed_time = $at WHERE id = ${f.token.id}")?

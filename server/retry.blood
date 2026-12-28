@@ -1,0 +1,184 @@
+/// Sits on top of the upstream lane: when a channel fails before its reply reached the caller, the
+/// request goes to the next channel. It also judges the replies of channel tests, and gives calls
+/// that could not be opened a readable error.
+namespace server
+
+/// A reply kept back from the caller.
+priv struct Held {
+    conn: http.ConnId,
+    meta: http.RequestMeta,
+    status: u16,
+    headers: http.ClientHeaders,
+    head_only: bool,
+    minor: u8,
+    body: Vec<u8> = [],
+}
+
+/// How much of a failed reply is read before moving on.
+priv const MAX_FAILURE_BYTES: u64 = 65_536
+
+pub layer PipeLane.Retry(flights: std.sync.Shared<std.sync.Mutex<Map<u64, Flight>>>): http.PipeLane
+    needs { http.PipeLane, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let held: std.sync.Shared<std.sync.Mutex<Map<u64, Held>>> = std.sync.Shared.new_mutex<Map<u64, Held>>(Map.new())
+
+    fn enqueue(reactor_id: u64, conn: http.ConnId, meta: http.RequestMeta, move upstream: http.ClientRequest, flight: http.FlightId, head_only: bool, minor: u8) -> bool {
+        std.sync.Shared.with_mutex(flights, { mut all => all.modify(meta.request_id, { mut f => f.minor = minor }) })
+        http.PipeLane.enqueue(reactor_id, conn, meta, move upstream, flight, head_only, minor)
+    }
+
+    fn step(reactor_id: u64, mut poll: std.sys.Poller, ready: [std.sys.PollEvent], now_ns: u64, mut out: Vec<http.PipeAction>) -> bool {
+        let got: Vec<http.PipeAction> = []
+        let more = http.PipeLane.step(reactor_id, mut poll, ready, now_ns, mut got)
+        for act in move got {
+            match move act {
+                .OpenedHead { conn, meta, status, headers, head_only, minor, has_body } => {
+                    if !keeps_back(flights, meta.request_id, status) {
+                        out.push(.OpenedHead { conn, meta, status, headers, head_only, minor, has_body })
+                        continue
+                    }
+                    let one = Held { conn, meta, status, headers, head_only, minor }
+                    if has_body {
+                        std.sync.Shared.with_mutex(held, { mut all => all.insert(conn.raw(), move one) })
+                        if read_on(reactor_id, mut poll, conn, now_ns, mut more) { continue }
+                        let kept = std.sync.Shared.with_mutex(held, { mut all => all.remove(conn.raw()) })
+                        if kept is .Some(h) { decide(flights, reactor_id, move h, mut out) }
+                    } else {
+                        decide(flights, reactor_id, move one, mut out)
+                    }
+                    more = true
+                },
+                .Chunk { conn, meta, flight, chunk, done, minor } => {
+                    let size = std.sync.Shared.with_mutex(held, { mut all =>
+                        let n: i64 = -1
+                        let _ = all.modify(conn.raw(), { mut h =>
+                            h.body.append_cloned(chunk)
+                            n = h.body.len().to_i64()
+                        })
+                        n
+                    })
+                    if size < 0 {
+                        out.push(.Chunk { conn, meta, flight, chunk, done, minor })
+                        continue
+                    }
+                    if !done && size.to_u64() < MAX_FAILURE_BYTES && read_on(reactor_id, mut poll, conn, now_ns, mut more) { continue }
+                    if !done { http.PipeLane.finish_conn(reactor_id, mut poll, conn, true, now_ns) }
+                    let kept = std.sync.Shared.with_mutex(held, { mut all => all.remove(conn.raw()) })
+                    if kept is .Some(h) { decide(flights, reactor_id, move h, mut out) }
+                    more = true
+                },
+                .OpenFailed { conn, meta, status, head_only } => {
+                    let minor: u8 = std.sync.Shared.with_mutex(flights, { all => match all.get_view(meta.request_id) { .Some(f) => f.minor, .None => 1 } })
+                    let headers = http.ClientHeaders.new()
+                    let _ = try headers.set("Content-Type", "application/json; charset=utf-8")
+                    let why = if status == 504 { "The channel did not answer in time" } else { "The channel could not be reached" }
+                    let body = "{\"error\":{\"code\":\"do_request_failed\",\"message\":${jstr(why)},\"type\":\"new_api_error\"}}"
+                    decide(flights, reactor_id, Held { conn, meta, status, headers, head_only, minor, body: std.bytes.of_str(body).clone() }, mut out)
+                    more = true
+                },
+                .Abort { conn } => {
+                    let kept = std.sync.Shared.with_mutex(held, { mut all => all.remove(conn.raw()) })
+                    match move kept {
+                        .Some(h) => {
+                            decide(flights, reactor_id, move h, mut out)
+                            more = true
+                        },
+                        .None => out.push(.Abort { conn }),
+                    }
+                },
+            }
+        }
+        more
+    }
+
+    fn finish_conn(reactor_id: u64, mut poll: std.sys.Poller, conn: http.ConnId, abort: bool, now_ns: u64) {
+        let _ = std.sync.Shared.with_mutex(held, { mut all => all.remove(conn.raw()) })
+        http.PipeLane.finish_conn(reactor_id, mut poll, conn, abort, now_ns)
+    }
+    ..
+}
+
+/// Whether this reply must not go to the caller yet: a test, or a failure another channel may mend.
+priv fn keeps_back(flights: std.sync.Shared<std.sync.Mutex<Map<u64, Flight>>>, id: u64, status: u16) -> bool {
+    std.sync.Shared.with_mutex(flights, { mut all =>
+        let back = false
+        let _ = all.modify(id, { mut f =>
+            back = f.is_test || (f.tries > 0 && !f.rest.is_empty() && code_in(f.retry_on, status))
+            if !back {
+                // This reply is final, so the request is not needed again.
+                f.body = []
+                f.rest = []
+            }
+        })
+        back
+    })
+}
+
+/// Asks for more of a reply that is kept back; false when the upstream is gone.
+priv fn read_on(reactor_id: u64, mut poll: std.sys.Poller, conn: http.ConnId, now_ns: u64, mut more: bool) -> bool needs { http.PipeLane } {
+    let gone: Vec<http.ConnId> = []
+    if http.PipeLane.refill(reactor_id, mut poll, [conn], now_ns, mut gone) { more = true }
+    gone.is_empty()
+}
+
+/// Sends a failed request to its next channel, or gives the caller what was kept back.
+priv fn decide(flights: std.sync.Shared<std.sync.Mutex<Map<u64, Flight>>>, reactor_id: u64, move h: Held, mut out: Vec<http.PipeAction>)
+    needs { http.PipeLane, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let id = h.meta.request_id
+    let flight = std.sync.Shared.with_mutex(flights, { mut all => all.remove(id) })
+    let status = h.status
+    let headers = move h.headers
+    let body = move h.body
+    if move flight is .Some(f) {
+        let text = std.text.from_utf8_lossy(body)
+        if f.is_test {
+            let ms = std.num.max(((std.sys.Clock.now() - f.started_ns) / 1_000_000).to_i64(), 1)
+            body = std.bytes.of_str(judge(f, status, text, ms)).clone()
+            status = 200
+            headers = http.ClientHeaders.new()
+            let _ = try headers.set("Content-Type", "application/json; charset=utf-8")
+        } else if code_in(f.retry_on, status) {
+            let failed = f.channel_id
+            if f.next_call(std.rand.below(1_000_000_007) ?? 0) is .Ok(upstream) {
+                let next = f.channel_id
+                f.channel_id = failed
+                let _ = try f.tried.pop()
+                note_failure(f, status, text) catch { e => std.sys.Stdio.eprintln("a failure of channel $failed was not recorded: $e") }
+                f.channel_id = next
+                f.tried.push(next)
+                std.sync.Shared.with_mutex(flights, { mut all => all.insert(id, move f) })
+                if http.PipeLane.enqueue(reactor_id, h.conn, h.meta, move upstream, http.FlightId.new(id), h.head_only, h.minor) { return }
+                out.push(.Abort { conn: h.conn })
+                return
+            }
+        }
+        std.sync.Shared.with_mutex(flights, { mut all => all.insert(id, move f) })
+    }
+    headers.remove("content-length")
+    out.push(.OpenedHead { conn: h.conn, meta: h.meta, status, headers, head_only: h.head_only, minor: h.minor, has_body: true })
+    out.push(.Chunk { conn: h.conn, meta: h.meta, flight: http.FlightId.new(id), chunk: body, done: true, minor: h.minor })
+}
+
+/// The console's answer to a channel test, after noting how long the channel took.
+priv fn judge(f: Flight, status: u16, reply: str, ms: i64) -> str needs { sql.Db, std.sys.Clock } {
+    let _ = try sql"UPDATE channels SET test_time = ${now_s()}, response_time = $ms WHERE id = ${f.channel_id}".exec()
+    let seconds = jnum(ms.to_f64() / 1000.0)
+    let bytes = std.bytes.of_str(reply)
+    if status == 200 {
+        let fine = std.json.Cursor.new(bytes).opt_field("choices") ?? .None
+        if fine.is_some() { return "{\"success\":true,\"message\":\"\",\"time\":$seconds}" }
+        return "{\"success\":false,\"message\":\"The channel answered, but not with a chat completion\",\"time\":$seconds}"
+    }
+    let why = failure_text(bytes)
+    let message = if why.is_empty() { "The channel answered with status $status" } else { "$why (status $status)" }
+    "{\"success\":false,\"message\":${jstr(message)},\"time\":$seconds}"
+}
+
+/// `error.message` of an OpenAI-style error reply, or "".
+priv fn failure_text(reply: [u8]) -> str {
+    try {
+        let .Some(e) = std.json.Cursor.new(reply).opt_field("error")? else { return "" }
+        e.str_or("message", "")?
+    } catch { std.json.Bad { .. } => "" }
+}

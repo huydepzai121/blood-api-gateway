@@ -48,6 +48,7 @@ priv fn draw_shell(s: State, mut v: web.View<Msg>) {
                             .Models => draw_models(s, mut v),
                             .Vendors => draw_vendors(s, mut v),
                             .Deployments => draw_deployments(s, mut v),
+                            .Settings(n) => draw_settings(s, n, mut v),
                             .Keys => draw_keys(s, mut v),
                             .Logs => draw_logs(s, mut v),
                             .Channels => draw_channels(s, mut v),
@@ -93,6 +94,7 @@ priv fn draw_layers(s: State, mut v: web.View<Msg>) {
         .EndSession(i) => draw_end_session(s, i, mut v),
         .EndOthers => confirm_dialog(s, "Sign out other sessions?", "Every other device will lose access immediately. This device will remain signed in.", "Sign out others", mut v),
         .ChangePassword => draw_change_password(s, mut v),
+        .CleanLogs => confirm_dialog(s, "Clean logs", "This permanently removes every log entry older than the chosen time. The usage dashboards are built from the same entries.", "Clean logs", mut v),
         .DeleteModel(id) => draw_delete_model(s, id, mut v),
         .DeleteVendor(id) => draw_delete_vendor(s, id, mut v),
         .DashFilter => draw_dash_filter(s, mut v),
@@ -127,6 +129,8 @@ priv fn draw_layers(s: State, mut v: web.View<Msg>) {
             .ModelSync => draw_model_syncs(s, mut v),
             .FormVendor => draw_form_vendors(s, mut v),
             .VendorRow(id) => draw_vendor_menu(s, id, mut v),
+            .Bell => draw_bell(s, mut v),
+            .Option(i) => draw_option_menu(s, i, mut v),
             .DashStep | .PrefRange | .PrefStep | .PrefChart | .PrefCalls => draw_dash_menu(s, mut v),
         }
     }
@@ -165,11 +169,9 @@ priv fn draw_header(s: State, mut v: web.View<Msg>) {
                     v.attr("aria-label", "Go to home")
                     v.on_click(.Go(s.home()))
                     box(mut v, BRAND_LOGO) { v =>
-                        v.img("/logo.png", "Logo") { v =>
-                            v.class("size-full rounded-md object-cover")
-                        }
+                        site_logo(s, mut v)
                     }
-                    leaf(mut v, "span", "max-w-[12rem] truncate", "New API")
+                    leaf(mut v, "span", "max-w-[12rem] truncate", s.site.system_name)
                 }
                 v.button { v =>
                     v.class(VERSION_BUTTON)
@@ -186,33 +188,45 @@ priv fn draw_header(s: State, mut v: web.View<Msg>) {
                 box(mut v, "me-1 hidden lg:block") { v =>
                     v.nav { v =>
                         v.class(TOP_NAV)
-                        v.a("/") { v =>
-                            v.class(TOP_LINK)
-                            v.on_click(.Go(s.home()))
-                            v.text("Home")
+                        if !s.hides("nav.home") {
+                            v.a("/") { v =>
+                                v.class(TOP_LINK)
+                                v.on_click(.Go(s.home()))
+                                v.text("Home")
+                            }
                         }
-                        v.a("/dashboard") { v =>
-                            v.class(TOP_LINK)
-                            v.on_click(.Go(s.home()))
-                            v.text("Console")
+                        if !s.hides("nav.console") {
+                            v.a("/dashboard") { v =>
+                                v.class(TOP_LINK)
+                                v.on_click(.Go(s.home()))
+                                v.text("Console")
+                            }
                         }
-                        v.a("/pricing") { v =>
-                            v.class(TOP_LINK)
-                            v.on_click(.Unavailable)
-                            v.text("Model Square")
+                        if !s.hides("nav.pricing") {
+                            v.a("/pricing") { v =>
+                                v.class(TOP_LINK)
+                                v.on_click(.Unavailable)
+                                v.text("Model Square")
+                            }
                         }
-                        v.a("/rankings") { v =>
-                            v.class(TOP_LINK)
-                            v.on_click(.Unavailable)
-                            v.text("Rankings")
+                        if !s.hides("nav.rankings") {
+                            v.a("/rankings") { v =>
+                                v.class(TOP_LINK)
+                                v.on_click(.Unavailable)
+                                v.text("Rankings")
+                            }
                         }
-                        v.a("https://docs.newapi.pro") { v =>
-                            v.class(TOP_LINK)
-                            v.attr("target", "_blank")
-                            v.attr("rel", "noopener noreferrer")
-                            v.text("Docs")
+                        if !s.hides("nav.docs") {
+                            v.a(s.site.docs_link) { v =>
+                                v.class(TOP_LINK)
+                                v.attr("target", "_blank")
+                                v.attr("rel", "noopener noreferrer")
+                                v.text("Docs")
+                            }
                         }
-                        go_link(.About, TOP_LINK, "About", mut v)
+                        if !s.hides("nav.about") {
+                            go_link(.About, TOP_LINK, "About", mut v)
+                        }
                     }
                 }
                 v.button { v =>
@@ -232,10 +246,19 @@ priv fn draw_header(s: State, mut v: web.View<Msg>) {
                 v.button { v =>
                     v.class(BELL_BUTTON)
                     v.attr("type", "button")
+                    v.attr("id", "menu-bell")
                     v.attr("data-slot", "popover-trigger")
                     v.attr("aria-label", "Notifications")
-                    v.on_click(.Unavailable)
+                    v.on_click(.OpenMenu(.Bell))
                     icon(mut v, "bell", "24", "size-[1.2rem]")
+                    if !s.news().is_empty() && s.news() != s.seen {
+                        v.span { v =>
+                            v.class(BELL_COUNT)
+                            v.attr("data-slot", "badge")
+                            v.attr("data-variant", "destructive")
+                            v.text("${s.site.announcements.len() + if s.notice.trim().is_empty() { 0 } else { 1 }}")
+                        }
+                    }
                 }
                 v.button { v =>
                     v.class(LANG_BUTTON)
@@ -315,16 +338,42 @@ priv fn draw_sidebar(s: State, mut v: web.View<Msg>) {
     }
 }
 
+/// The logo an administrator chose, or New API's.
+pub fn site_logo(s: State, mut v: web.View<Msg>) {
+    let src = if s.site.logo.is_empty() { "/logo.png" } else { s.site.logo.clone() }
+    if src.starts_with("https://") || src.starts_with("http://") || src.starts_with("/") {
+        v.el("img") { v =>
+            v.class("size-full rounded-md object-cover")
+            v.attr("src", src)
+            v.attr("alt", "Logo")
+        }
+    }
+}
+
 priv fn draw_nav(s: State, mut v: web.View<Msg>) {
+    if s.route is .Settings(n) {
+        draw_settings_nav(s, n, mut v)
+    } else {
+        draw_main_nav(s, mut v)
+    }
+}
+
+priv fn draw_main_nav(s: State, mut v: web.View<Msg>) {
     v.div { v =>
         v.class(SIDE_SCROLL)
         v.attr("data-slot", "sidebar-content")
         v.attr("data-sidebar", "content")
         box(mut v, "flex flex-col") { v =>
-            draw_nav_group(s, "Chat", mut v)
-            draw_nav_group(s, "General", mut v)
-            draw_nav_group(s, "Personal", mut v)
-            if s.is_admin() {
+            if !s.hides("side.chat") {
+                draw_nav_group(s, "Chat", mut v)
+            }
+            if !s.hides("side.console") {
+                draw_nav_group(s, "General", mut v)
+            }
+            if !s.hides("side.personal") {
+                draw_nav_group(s, "Personal", mut v)
+            }
+            if s.is_admin() && !s.hides("side.admin") {
                 draw_nav_group(s, "Admin", mut v)
             }
         }
@@ -347,7 +396,7 @@ priv fn draw_nav_group(s: State, group: str, mut v: web.View<Msg>) {
             v.attr("data-slot", "sidebar-menu")
             v.attr("data-sidebar", "menu")
             for item in nav_items() {
-                if item.group == group {
+                if item.group == group && s.shows(item) {
                     draw_nav_item(s, item, mut v)
                 }
             }
@@ -462,7 +511,7 @@ priv fn draw_account_menu(s: State, mut v: web.View<Msg>) {
             menu_row(.Go(.Security), "shield-check", "Security & Access", false, mut v)
             menu_row(.Go(.Wallet), "wallet", "Wallet", false, mut v)
             if s.is_admin() {
-                menu_row(.Unavailable, "settings", "System Settings", false, mut v)
+                menu_row(.Go(.Settings(0)), "settings", "System Settings", false, mut v)
             }
             menu_line(mut v)
             menu_row(.SignOut, "log-out", "Sign out", true, mut v)

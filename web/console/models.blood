@@ -809,6 +809,12 @@ priv fn model_info(s: State, mut v: web.View<Msg>) {
         v.class("flex min-h-0 flex-1 flex-col gap-6 overflow-y-auto overscroll-contain px-4 py-4 sm:px-6 sm:py-5")
         v.attr("id", "model-form")
         v.on_submit(.ModelEnter)
+        v.button { v =>
+            v.class("hidden")
+            v.attr("type", "submit")
+            v.attr("tabindex", "-1")
+            v.attr("aria-hidden", "true")
+        }
         v.section { v =>
             v.class(SECTION)
             leaf(mut v, "h3", "text-sm font-semibold", "Basic Information")
@@ -1786,6 +1792,12 @@ pub fn draw_vendor_sheet(s: State, id: i64, mut v: web.View<Msg>) {
                 v.class("flex min-h-0 flex-1 flex-col gap-6 overflow-y-auto overscroll-contain px-4 py-4 sm:px-6 sm:py-5")
                 v.attr("id", "vendor-form")
                 v.on_submit(.SaveVendor)
+                v.button { v =>
+                    v.class("hidden")
+                    v.attr("type", "submit")
+                    v.attr("tabindex", "-1")
+                    v.attr("aria-hidden", "true")
+                }
                 v.div { v =>
                     v.class("grid gap-2")
                     v.attr("data-slot", "form-item")

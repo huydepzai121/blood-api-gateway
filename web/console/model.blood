@@ -12,6 +12,8 @@ pub enum Route {
     Models
     Vendors
     Deployments
+    /// A page of the system settings, by its place in `SECTIONS`.
+    Settings(u32)
     Channels
     Keys
     Logs
@@ -69,6 +71,9 @@ pub enum Menu {
     ModelSync
     FormVendor
     VendorRow(i64)
+    Bell
+    /// A choice on a settings page, by its line.
+    Option(u64)
 }
 
 @derive(Copy, Eq, Show)
@@ -108,6 +113,7 @@ pub enum Dialog {
     DashPrefs
     DeleteModel(i64)
     DeleteVendor(i64)
+    CleanLogs
 }
 
 /// What an administrator can do to an account from its row menu.
@@ -211,6 +217,8 @@ pub enum Field {
     VendorName
     VendorText
     VendorIcon
+    Option(u64)
+    OptionCell(u64, u64)
 }
 
 @derive(Copy, Eq, Show)
@@ -342,6 +350,24 @@ pub enum Msg {
     ResetPrice
     VendorModels(i64)
     SaveVendor
+    TestChannel(i64)
+    ToggleOption(u64)
+    /// Line and place of the choice.
+    PickOption(u64, u64)
+    CopyOption(u64)
+    FormatOption(u64)
+    AddOptionRow(u64)
+    DropOptionRow(u64)
+    ToggleOptionCell(u64, u64)
+    ResetSettings
+    SaveSettings
+    ToggleGroup(u32)
+    CleanDays(i64)
+    AgreeTerms
+    ConfirmTerms
+    BellTab(u32)
+    ToggleFaq(u64)
+    CopyUrl(u64)
 }
 
 /// Where the open menu hangs, in viewport pixels.
@@ -631,6 +657,25 @@ pub struct State {
     pub vendor_word: str = ""
     pub vendor_form: VendorForm = VendorForm {}
 
+    /// The channel being tested, or 0.
+    pub testing: i64 = 0
+    pub max_retries: i64 = 0
+    pub site: Site = Site {}
+    pub notice: str = ""
+    /// The notices this browser has shown already.
+    pub seen: str = ""
+    pub bell_tab: u32 = 0
+    pub open_faq: i64 = -1
+    /// Lines of the open settings page, with the text of each as edited and as stored.
+    pub option_items: Vec<Item> = []
+    pub option_values: Vec<str> = []
+    pub option_saved: Vec<str> = []
+    /// Cells of the page's list, line by line.
+    pub option_rows: Vec<Vec<str>> = []
+    pub open_groups: Vec<u32> = []
+    pub clean_days: i64 = 30
+    pub agree: bool = false
+
     /// `https://host` of this page, for links to it.
     pub origin: str = ""
     pub invite: str = ""
@@ -685,7 +730,7 @@ pub fn nav_items() -> Vec<NavItem> {
         nav("Admin", "/system-info", "System Info", "server-cog"),
         nav("Admin", "/task-plugins", "Plugins", "plug-zap"),
         nav("Admin", "/request-processing", "Request processing", "workflow"),
-        nav("Admin", "/system-settings/site", "System Settings", "settings"),
+        nav("Admin", "/system-settings/site/system-info", "System Settings", "settings"),
     ]
 }
 
@@ -700,6 +745,7 @@ pub fn route_of(target: str) -> Route {
         "/sign-in" | "/login" => return .SignIn,
         "/sign-up" | "/register" => return .SignUp,
         "/channels" => return .Channels,
+        "/system-settings" | "/system-settings/site" => return .Settings(0),
         "/models" | "/models/metadata" => return .Models,
         "/models/vendors" => return .Vendors,
         "/models/deployments" => return .Deployments,
@@ -713,6 +759,7 @@ pub fn route_of(target: str) -> Route {
         "/about" => return .About,
         _ => {},
     }
+    for i in 0..SECTIONS.len() { if path == "/system-settings/${SECTIONS[i].path}" { return .Settings(i.to_u32()) } }
     let items = nav_items()
     for i in 0..items.len() {
         if items[i].path == path { return .Later(i) }
@@ -728,6 +775,7 @@ pub fn route_path(r: Route) -> str {
         .Overview => "/dashboard/overview",
         .Dash => "/dashboard/models",
         .DashUsers => "/dashboard/users",
+        .Settings(n) => "/system-settings/${SECTIONS[n.to_u64()].path}",
         .Models => "/models/metadata",
         .Vendors => "/models/vendors",
         .Deployments => "/models/deployments",
@@ -753,6 +801,7 @@ pub fn route_title(r: Route) -> str {
         .Overview => "Overview",
         .Dash => "Model Call Analytics",
         .DashUsers => "User Analytics",
+        .Settings(n) => SECTIONS[n.to_u64()].title.clone(),
         .Models => "Model management",
         .Vendors => "Vendor management",
         .Deployments => "Deployments",
@@ -785,7 +834,7 @@ pub const ROLE_ROOT: i64 = 100
 /// Pages only administrators can open.
 pub fn is_admin_page(r: Route) -> bool {
     match r {
-        .Channels | .Users | .Codes | .DashUsers | .Models | .Vendors | .Deployments => true,
+        .Channels | .Users | .Codes | .DashUsers | .Models | .Vendors | .Deployments | .Settings(_) => true,
         _ => false,
     }
 }
@@ -793,4 +842,34 @@ pub fn is_admin_page(r: Route) -> bool {
 pub fn State.is_admin(s: State) -> bool { s.user.role >= ROLE_ADMIN }
 
 /// The first page after signing in.
+pub fn State.option_text(s: State, i: u64) -> str { if i < s.option_values.len() { s.option_values[i].clone() } else { "" } }
+
+/// The value line `i` would be saved with.
+pub fn State.option_now(s: State, i: u64) -> str {
+    if s.option_items[i].part is .Table { rows_json(columns(s.option_items[i]), s.option_rows) } else { s.option_text(i) }
+}
+
+pub fn State.settings_changed(s: State) -> bool {
+    for i in 0..s.option_values.len() { if s.option_now(i) != s.option_saved[i] { return true } }
+    false
+}
+
+/// Whether an administrator hid this menu entry or group.
+pub fn State.hides(s: State, name: str) -> bool { s.site.hidden.contains(name) }
+
+/// Whether the sidebar lists this page. One switch covers all dashboard pages, one all settings.
+pub fn State.shows(s: State, item: NavItem) -> bool {
+    let settings = item.path.starts_with("/system-settings")
+    if settings && s.user.role < ROLE_ROOT { return false }
+    let name = if settings { "/system-settings" } else if item.path.starts_with("/dashboard") { "/dashboard" } else { item.path.clone() }
+    !s.hides("side.$name")
+}
+
+/// What the bell has to tell, as one text; "" for nothing.
+pub fn State.news(s: State) -> str {
+    let out = s.notice.trim().clone()
+    for a in s.site.announcements { out.push("|${a.content}") }
+    out
+}
+
 pub fn State.home(s: State) -> Route { .Overview }

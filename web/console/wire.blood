@@ -5,6 +5,88 @@ namespace console
 pub struct Reply { pub success: bool = false, pub message: str = "" }
 
 @derive(std.Json)
+pub struct Announcement {
+    pub content: str = ""
+    @std.Json(rename: "publishDate")
+    pub when: str = ""
+    @std.Json(rename: "type")
+    pub kind: str = ""
+    pub extra: str = ""
+}
+
+@derive(std.Json)
+pub struct ApiInfo { pub url: str = "", pub route: str = "", pub description: str = "", pub color: str = "" }
+
+@derive(std.Json)
+pub struct Faq { pub question: str = "", pub answer: str = "" }
+
+/// What the gateway tells anyone about itself.
+@derive(std.Json)
+pub struct Site {
+    pub system_name: str = "New API"
+    pub version: str = ""
+    pub start_time: i64 = 0
+    pub logo: str = ""
+    pub docs_link: str = "https://docs.newapi.pro"
+    pub register_enabled: bool = true
+    pub default_collapse_sidebar: bool = false
+    pub hidden: Vec<str> = []
+    pub announcements: Vec<Announcement> = []
+    pub api_info: Vec<ApiInfo> = []
+    pub faq: Vec<Faq> = []
+}
+
+@derive(std.Json)
+pub struct SiteReply { pub data: Site = Site {} }
+
+@derive(std.Json)
+pub struct TestReply { pub success: bool = false, pub message: str = "", pub time: f64 = 0.0 }
+
+@derive(std.Json)
+pub struct TextReply { pub success: bool = false, pub data: str = "" }
+
+@derive(std.Json)
+pub struct OptionRow { pub key: str = "", pub value: str = "" }
+
+@derive(std.Json)
+pub struct OptionsReply { pub success: bool = false, pub message: str = "", pub data: Vec<OptionRow> = [] }
+
+/// A list setting as lines of cells in the order of `cols`.
+pub fn rows_of(cols: [(str, str)], text: str) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    try {
+        let list = std.json.Cursor.new(std.bytes.of_str(text))
+        while list.next_elem()? is .Some(one) {
+            let row: Vec<str> = []
+            for (name, _) in cols { row.push(one.str_or(name, "")?) }
+            out.push(row)
+        }
+        out
+    } catch { std.json.Bad { .. } => out }
+}
+
+pub fn rows_json(cols: [(str, str)], rows: [Vec<str>]) -> str {
+    let out = "["
+    for r in 0..rows.len() {
+        out.push(if r == 0 { "{" } else { ",{" })
+        for c in 0..cols.len() {
+            if c > 0 { out.push(",") }
+            out.push("${std.json.encode<str>(cols[c].0)}:${std.json.encode<str>(rows[r][c])}")
+        }
+        out.push("}")
+    }
+    out.push("]")
+    out
+}
+
+test "a list setting survives being shown as a table" {
+    let cols = [("name", "Name"), ("ratio", "Ratio")]
+    let text = "[{\"name\":\"a \\\"b\\\"\",\"ratio\":\"1\"},{\"name\":\"c\",\"ratio\":\"\"}]"
+    assert rows_json(cols, rows_of(cols, text)) == text
+    assert rows_of(cols, "nonsense").is_empty()
+}
+
+@derive(std.Json)
 pub struct User {
     pub id: i64 = 0
     pub username: str = ""
@@ -83,7 +165,7 @@ pub struct ChannelRow {
 }
 
 @derive(std.Json)
-pub struct ChannelPage { pub total: i64 = 0, pub items: Vec<ChannelRow> = [] }
+pub struct ChannelPage { pub total: i64 = 0, pub max_retries: i64 = 0, pub items: Vec<ChannelRow> = [] }
 
 @derive(std.Json)
 pub struct ChannelsReply { pub success: bool = false, pub message: str = "", pub data: Option<ChannelPage> = .None }
@@ -228,9 +310,6 @@ pub struct SavedPrefs {
 
 @derive(std.Json)
 pub struct MeReply { pub data: Option<User> = .None }
-
-@derive(std.Json)
-pub struct TextReply { pub success: bool = false, pub data: str = "" }
 
 @derive(std.Json)
 pub struct TopupInfo { pub enable_redemption: bool = false }

@@ -65,6 +65,14 @@ pub fn list_logs(query: str, owner: Option<i64>) -> http.Response needs { sql.Db
     ok_data(page.json(total, items, ""))
 }
 
+/// `DELETE /api/log?target_timestamp=`: forgets every entry older than that.
+pub fn clean_logs(query: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let before = query_int(query, "target_timestamp", 0)
+    if before <= 0 { return refuse("Invalid parameters") }
+    let n = sql"DELETE FROM logs WHERE created_at < $before".exec()?
+    ok_data("$n")
+}
+
 /// Quota used in the chosen range, and requests and tokens in the last minute.
 pub fn log_stat(query: str, owner: Option<i64>) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let recent = log_filters(query, owner)

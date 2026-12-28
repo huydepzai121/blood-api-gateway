@@ -11,8 +11,10 @@ priv const TIMER_SEARCH: u32 = 7
 priv const TIMER_COPIED: u32 = 8
 priv const SUB_RESIZE: u32 = 9
 priv const STORE_PREFS: u32 = 10
+priv const STORE_SEEN: u32 = 11
 
 /// Name the dashboard preferences are kept under in the browser.
+priv const SEEN_KEY: str = "notices_seen"
 priv const PREFS_KEY: str = "dashboard_models_chart_preferences"
 
 /// Toast timers and calls count up from these, so an old one is never taken for a new one.
@@ -43,6 +45,7 @@ pub enum Ask {
     ChannelStatus(i64)
     ChannelStep
     DropChannel
+    TestChannel
     Users
     Groups
     UserInfo
@@ -73,6 +76,12 @@ pub enum Ask {
     SavePrice(bool)
     SaveVendor(bool)
     DropVendor
+    Site
+    Notice
+    Options
+    SaveOptions
+    CleanLogs
+    ConfirmTerms
 }
 
 /// A request in flight, kept so it can be sent again with a fresh token.
@@ -89,7 +98,7 @@ pub struct Call {
 
 priv fn is_list(ask: Ask) -> bool {
     match ask {
-        .Keys | .Channels | .Logs | .Stat | .Users | .Groups | .Codes | .Me | .Sessions | .Usage | .Models | .Vendors => true,
+        .Keys | .Channels | .Logs | .Stat | .Users | .Groups | .Codes | .Me | .Sessions | .Usage | .Models | .Vendors | .Options => true,
         _ => false,
     }
 }
@@ -136,6 +145,8 @@ pub fn init(mut s: State, mut cmds: web.Cmds<Msg>) {
     cmds.clock(CLOCK_ID)
     cmds.storage_get(STORE_PREFS, PREFS_KEY)
     cmds.set_title("New API")
+    cmds.storage_get(STORE_SEEN, SEEN_KEY)
+    send(mut s, .Site, "GET", "/api/status", "", mut cmds)
     send(mut s, .Setup, "GET", "/api/setup", "", mut cmds)
 }
 
@@ -162,7 +173,7 @@ priv fn visit(mut s: State, to: Route, mut cmds: web.Cmds<Msg>) {
     s.nav_open = false
     s.auth_error = ""
     s.show_password = false
-    cmds.set_title("New API")
+    cmds.set_title(s.site.system_name)
     if s.auth == Auth.In { load(mut s, mut cmds) }
 }
 
@@ -233,6 +244,23 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
             if s.dash.from == 0 { s.default_dash() }
             let who = if s.dash.user.is_empty() { "" } else { "&username=${web.percent_encode(s.dash.user)}" }
             load_usage(mut s, if s.is_admin() { "/api/data/" } else { "/api/data/self" }, s.dash.from, s.dash.until, who, mut cmds)
+        }
+        .Settings(n) => {
+            let items = settings_items(SECTIONS[n.to_u64()].path)
+            let keys = ""
+            for item in items {
+                let key = item.option()
+                if !key.is_empty() { keys.push(if keys.is_empty() { key } else { ",$key" }) }
+            }
+            s.option_items = items
+            s.option_values = []
+            s.option_saved = []
+            s.option_rows = []
+            s.agree = false
+            if !keys.is_empty() {
+                s.loading = true
+                send(mut s, .Options, "GET", "/api/option/?keys=$keys", "", mut cmds)
+            }
         }
         .Models => {
             s.loading = true
@@ -466,6 +494,8 @@ pub fn State.field_text(s: State, field: Field) -> str {
         .VendorName => s.vendor_form.name.clone(),
         .VendorText => s.vendor_form.description.clone(),
         .VendorIcon => s.vendor_form.icon.clone(),
+        .Option(i) => s.option_text(i),
+        .OptionCell(row, col) => s.option_rows[row][col].clone(),
     }
 }
 
@@ -543,6 +573,8 @@ priv fn typed(mut s: State, field: Field, move text: str, mut cmds: web.Cmds<Msg
         }
         .VendorText => s.vendor_form.description = text,
         .VendorIcon => s.vendor_form.icon = text,
+        .Option(i) => if i < s.option_values.len() { s.option_values[i] = text },
+        .OptionCell(row, col) => if row < s.option_rows.len() { s.option_rows[row][col] = text },
         .KeyName => {
             s.key_form.name = text
             s.key_form.name_error = ""
@@ -696,6 +728,7 @@ priv fn signed_in(mut s: State, move got: Session, mut cmds: web.Cmds<Msg>) {
     s.user = got.user
     s.auth = .In
     cmds.timeout(TIMER_REFRESH, REFRESH_MS)
+    send(mut s, .Notice, "GET", "/api/notice", "", mut cmds)
 }
 
 priv fn signed_out(mut s: State, mut cmds: web.Cmds<Msg>) {
@@ -704,10 +737,12 @@ priv fn signed_out(mut s: State, mut cmds: web.Cmds<Msg>) {
     let thin = s.narrow
     let toast_id = s.toast.id
     let last = s.last_call
+    let site = s.site.clone()
+    let seen = s.seen.clone()
     let origin = s.origin.clone()
     let now = s.now
     let tz = s.tz_min
-    s = State { route: here, auth: .Out, mobile: phone, narrow: thin, last_call: last, now, tz_min: tz, origin }
+    s = State { route: here, auth: .Out, mobile: phone, narrow: thin, last_call: last, now, tz_min: tz, origin, site, seen }
     s.toast.id = toast_id
     visit(mut s, here, mut cmds)
     cmds.replace_state(route_path(s.route))
@@ -1068,6 +1103,45 @@ priv fn save_price(mut s: State, mut cmds: web.Cmds<Msg>) {
     send(mut s, .SavePrice(false), "POST", "/api/models/price", body, mut cmds)
 }
 
+/// Sends what changed on the settings page.
+priv fn save_settings(mut s: State, mut cmds: web.Cmds<Msg>) {
+    if s.busy || s.option_values.is_empty() { return }
+    let list = ""
+    for i in 0..s.option_values.len() {
+        let value = s.option_now(i)
+        if value != s.option_saved[i] {
+            if s.option_items[i].part is .Json { if !is_json(value) {
+                toast(mut s, false, "${s.option_items[i].label} is not valid JSON", mut cmds)
+                return
+            } }
+            if !list.is_empty() { list.push(",") }
+            list.push("{\"key\":${json_text(s.option_items[i].option())},\"value\":${json_text(value)}}")
+        }
+    }
+    if list.is_empty() {
+        toast(mut s, true, "No changes to save", mut cmds)
+        return
+    }
+    s.busy = true
+    send(mut s, .SaveOptions, "PUT", "/api/option/batch", "[$list]", mut cmds)
+}
+
+priv fn works(key: str) -> bool {
+    for k in WORKING { if k == key { return true } }
+    false
+}
+
+/// Names of the settings that were just changed and that nothing uses yet.
+priv fn idle_changes(s: State) -> str {
+    let out: Vec<str> = []
+    for i in 0..s.option_values.len() {
+        let key = s.option_items[i].option()
+        let used = key.starts_with("nav.") || key.starts_with("side.") || works(key)
+        if !used && s.option_now(i) != s.option_saved[i] { out.push(s.option_items[i].label.clone()) }
+    }
+    joined(out, ", ")
+}
+
 priv fn save_vendor(mut s: State, mut cmds: web.Cmds<Msg>) {
     if s.busy { return }
     let .Vendor(id) = s.sheet else { return }
@@ -1114,6 +1188,8 @@ priv fn menu_selector(m: Menu) -> str {
         .ModelSync => "#menu-model-sync",
         .FormVendor => "#menu-form-vendor",
         .VendorRow(id) => "#menu-vendor-$id",
+        .Bell => "#menu-bell",
+        .Option(i) => "#menu-opt-$i",
     }
 }
 
@@ -1150,6 +1226,10 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                 s.menu = m
                 s.anchor = Anchor {}
                 cmds.measure(MEASURE_ID, menu_selector(m))
+                if m == Menu.Bell {
+                    s.seen = s.news()
+                    cmds.storage_set(SEEN_KEY, s.seen)
+                }
             }
         }
         .CloseMenu => s.menu = .None,
@@ -1317,6 +1397,7 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                 }
                 .EndOthers => send(mut s, .EndOthers, "POST", "/api/user/sessions/revoke-others", "", mut cmds),
                 .AdjustQuota(_) | .Verify | .ChangePassword | .DashFilter | .DashPrefs | .None => s.busy = false,
+                .CleanLogs => send(mut s, .CleanLogs, "DELETE", "/api/log/?target_timestamp=${s.now - s.clean_days * 86_400}", "", mut cmds),
                 .DeleteModel(id) => {
                     let how = "remove_from_channels=${s.drop_from_channels}&remove_pricing=${s.drop_price}"
                     send(mut s, .DropModel, "DELETE", "/api/models/$id?$how", "", mut cmds)
@@ -1549,6 +1630,59 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             s.busy = true
             send(mut s, .SavePrice(true), "POST", "/api/models/price", "{\"model_name\":${json_text(s.model_form.row_name)},\"reset\":true}", mut cmds)
         }
+        .TestChannel(id) => {
+            s.menu = .None
+            if s.testing > 0 { return false }
+            s.testing = id
+            send(mut s, .TestChannel, "GET", "/api/channel/test/$id", "", mut cmds)
+        }
+        .ToggleOption(i) => if i < s.option_values.len() { s.option_values[i] = if s.option_values[i] == "true" { "false" } else { "true" } },
+        .PickOption(i, n) => {
+            s.menu = .None
+            if i < s.option_values.len() { s.option_values[i] = pairs(s.option_items[i].options)[n].0.clone() }
+        }
+        .CopyOption(i) => {
+            cmds.clipboard_write(s.option_text(i))
+            s.copied = i.to_i64() + 1
+            cmds.timeout(TIMER_COPIED, 2000)
+        }
+        .FormatOption(i) => {
+            if is_json(s.option_text(i)) { s.option_values[i] = pretty_json(s.option_text(i)) } else { toast(mut s, false, "Invalid JSON", mut cmds) }
+        }
+        .AddOptionRow(i) => {
+            let row: Vec<str> = []
+            for (name, _) in columns(s.option_items[i]) { row.push(match name { "ratio" => "1", "selectable" => "true", _ => "" }) }
+            s.option_rows.push(row)
+        }
+        .DropOptionRow(at) => { let _ = try s.option_rows.remove(at) },
+        .ToggleOptionCell(row, col) => s.option_rows[row][col] = if s.option_rows[row][col] == "true" { "false" } else { "true" },
+        .ResetSettings => {
+            for i in 0..s.option_values.len() {
+                let key = s.option_items[i].option()
+                s.option_values[i] = if key.starts_with("nav.") || key.starts_with("side.") {
+                    if key.ends_with(".login") { "false" } else { "true" }
+                } else { s.option_saved[i].clone() }
+            }
+        }
+        .SaveSettings => save_settings(mut s, mut cmds),
+        .ToggleGroup(g) => {
+            let at = (try s.open_groups.index_of(g)).ok()
+            if at is .Some(i) { let _ = try s.open_groups.remove(i) } else { s.open_groups.push(g) }
+        }
+        .CleanDays(n) => s.clean_days = n,
+        .AgreeTerms => s.agree = !s.agree,
+        .ConfirmTerms => {
+            if s.busy || !s.agree { return false }
+            s.busy = true
+            send(mut s, .ConfirmTerms, "POST", "/api/option/payment_compliance", "{\"confirmed\":true}", mut cmds)
+        }
+        .BellTab(n) => s.bell_tab = n,
+        .ToggleFaq(i) => s.open_faq = if s.open_faq == i.to_i64() { -1 } else { i.to_i64() },
+        .CopyUrl(i) => {
+            cmds.clipboard_write(s.site.api_info[i].url)
+            s.copied = i.to_i64() + 1
+            cmds.timeout(TIMER_COPIED, 2000)
+        }
         .VendorModels(id) => {
             s.model_vendor = id
             go(mut s, .Models, mut cmds)
@@ -1654,6 +1788,7 @@ pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool 
             // Browsers count minutes to add to local time to get UTC.
             s.tz_min = 0 - c.tz_offset_min.to_i64()
         }
+        .Storage(STORE_SEEN, text) => s.seen = text.clone(),
         .Storage(STORE_PREFS, text) => read_prefs(mut s, text),
         .Measure(MEASURE_ID, r) => {
             s.anchor = Anchor {
@@ -1802,6 +1937,7 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
             if got.data is .Some(page) {
                 s.paging.total = page.total
                 s.channels = page.items.clone()
+                s.max_retries = page.max_retries
             } else {
                 toast(mut s, false, got.message, mut cmds)
             }
@@ -1891,6 +2027,51 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
             } else {
                 toast(mut s, false, got.message, mut cmds)
             }
+        }
+        .Site => {
+            let first = s.site.version.is_empty()
+            s.site = (std.json.decode<SiteReply>(body) ?? SiteReply {}).data.clone()
+            if first && s.site.default_collapse_sidebar { s.collapsed = true }
+            cmds.set_title(s.site.system_name)
+        }
+        .Notice => s.notice = (std.json.decode<TextReply>(body) ?? TextReply {}).data.clone(),
+        .Options => {
+            s.loading = false
+            let got = std.json.decode<OptionsReply>(body) ?? OptionsReply { message: r.message.clone() }
+            if !got.success {
+                toast(mut s, false, got.message, mut cmds)
+                return
+            }
+            let values: Vec<str> = []
+            for item in s.option_items {
+                let key = item.option()
+                let text = ""
+                for o in got.data { if o.key == key { text = o.value.clone() } }
+                values.push(text)
+            }
+            s.option_values = values
+            for i in 0..s.option_items.len() {
+                if s.option_items[i].part is .Table { s.option_rows = rows_of(columns(s.option_items[i]), s.option_values[i]) }
+            }
+            let saved: Vec<str> = []
+            for i in 0..s.option_items.len() { saved.push(s.option_now(i)) }
+            s.option_saved = saved
+        }
+        .SaveOptions => {
+            let idle = idle_changes(s)
+            let done = if idle.is_empty() { "Settings saved" } else { "Saved, but this version does not use these yet: $idle" }
+            if worked(mut s, r, done, mut cmds) {
+                load(mut s, mut cmds)
+                send(mut s, .Site, "GET", "/api/status", "", mut cmds)
+                send(mut s, .Notice, "GET", "/api/notice", "", mut cmds)
+            }
+        }
+        .CleanLogs => {
+            let _ = worked(mut s, r, "Old log entries removed", mut cmds)
+            s.dialog = .None
+        }
+        .ConfirmTerms => {
+            if worked(mut s, r, "Compliance confirmed successfully", mut cmds) { load(mut s, mut cmds) }
         }
         .SaveModel(is_new) => {
             if worked(mut s, r, if is_new { "Model created successfully" } else { "Model updated successfully" }, mut cmds) {
@@ -2053,6 +2234,18 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
             let ok = worked(mut s, r, "Successfully deleted $n invalid redemption codes", mut cmds)
             s.dialog = .None
             if ok { load(mut s, mut cmds) }
+        }
+        .TestChannel => {
+            let name = "Channel"
+            for c in s.channels { if c.id == s.testing { name = "Channel \"${c.name}\"" } }
+            s.testing = 0
+            let got = std.json.decode<TestReply>(body) ?? TestReply {}
+            if got.success {
+                toast(mut s, true, "$name test succeeded. Response time: ${trim_decimal(got.time, 2)}s", mut cmds)
+            } else {
+                toast(mut s, false, "$name test failed: ${if got.message.is_empty() { "the channel did not answer" } else { got.message.clone() }}", mut cmds)
+            }
+            if s.route == Route.Channels { load(mut s, mut cmds) }
         }
         .DropChannel => {
             let ok = worked(mut s, r, "Channel deleted successfully", mut cmds)

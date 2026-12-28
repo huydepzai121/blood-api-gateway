@@ -84,9 +84,21 @@ pub fn draw_overview(s: State, mut v: web.View<Msg>) {
             box(mut v, "grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1fr)_22rem]") { v =>
                 box(mut v, "grid min-w-0 grid-cols-1 gap-4 lg:grid-cols-2") { v =>
                     health_panel(mut v)
-                    empty_panel(TILE_ICON_BLUE, "route", "API Info", "Configured routes and latency checks", "h-72", "No API routes configured", mut v)
-                    empty_panel(TILE_ICON_AMBER, "megaphone", "Announcements", "Latest platform updates and notices", "h-72", "No announcements at this time", mut v)
-                    empty_panel(TILE_ICON_PURPLE, "circle-question-mark", "FAQ", "Answers for common access and billing questions", "h-80", "No FAQ entries available", mut v)
+                    if s.site.api_info.is_empty() {
+                        empty_panel(TILE_ICON_BLUE, "route", "API Info", "Configured routes and latency checks", "h-72", "No API routes configured", mut v)
+                    } else {
+                        api_panel(s, mut v)
+                    }
+                    if s.site.announcements.is_empty() {
+                        empty_panel(TILE_ICON_AMBER, "megaphone", "Announcements", "Latest platform updates and notices", "h-72", "No announcements at this time", mut v)
+                    } else {
+                        news_panel(s, mut v)
+                    }
+                    if s.site.faq.is_empty() {
+                        empty_panel(TILE_ICON_PURPLE, "circle-question-mark", "FAQ", "Answers for common access and billing questions", "h-80", "No FAQ entries available", mut v)
+                    } else {
+                        faq_panel(s, mut v)
+                    }
                 }
                 empty_panel(TILE_ICON_GREEN, "activity", "Uptime", "Grouped monitor status from Uptime Kuma", "h-80", "No uptime monitoring configured", mut v)
             }
@@ -883,4 +895,133 @@ test "local times turn into unix time" {
     assert unix_of("2026-12-28", "22:30:07", 420) == 1_798_471_807
     assert unix_of("2024-03-01", "", 0) - unix_of("2024-02-28", "", 0) == 172_800
     assert unix_of("", "", 0) == 0
+}
+
+priv fn panel_head(icon_class: str, icon_name: str, title: str, text: str, mut v: web.View<Msg>) {
+    box(mut v, "border-b px-4 py-3 sm:px-5") { v =>
+        box(mut v, "flex flex-col gap-1") { v =>
+            box(mut v, "text-sm font-semibold") { v =>
+                span(mut v, "flex items-center gap-2") { v =>
+                    v.span { v =>
+                        v.class(icon_class)
+                        v.attr("aria-hidden", "true")
+                        icon(mut v, icon_name, "24", "")
+                    }
+                    v.text(title)
+                }
+            }
+            leaf(mut v, "div", "text-muted-foreground text-xs", text)
+        }
+    }
+}
+
+priv fn api_panel(s: State, mut v: web.View<Msg>) {
+    box(mut v, "overflow-hidden rounded-2xl border bg-card shadow-xs") { v =>
+        panel_head(TILE_ICON_BLUE, "route", "API Info", "Configured routes and latency checks", mut v)
+        box(mut v, "p-4 sm:p-5") { v =>
+            box(mut v, "h-72 overflow-y-auto") { v =>
+                for i in 0..s.site.api_info.len() {
+                    let one = s.site.api_info[i]
+                    v.div { v =>
+                        v.class(API_ROW)
+                        v.key("api-$i")
+                        box(mut v, "flex min-w-0 flex-1 items-center gap-2 sm:gap-3") { v =>
+                            leaf(mut v, "span", "inline-block size-2 shrink-0 rounded-full ${dot_colour(one.color)}", "")
+                            box(mut v, "flex min-w-0 flex-1 flex-col gap-0.5") { v =>
+                                box(mut v, "flex items-baseline gap-2") { v =>
+                                    leaf(mut v, "span", "font-mono text-sm font-semibold", one.route)
+                                    leaf(mut v, "span", "text-muted-foreground/60 hidden truncate text-xs md:inline", one.description)
+                                }
+                                leaf(mut v, "span", "text-muted-foreground/40 truncate font-mono text-xs", one.url)
+                            }
+                        }
+                        box(mut v, "flex shrink-0 items-center gap-0.5") { v =>
+                            v.button { v =>
+                                v.class(API_COPY)
+                                v.attr("type", "button")
+                                v.attr("data-slot", "button")
+                                v.attr("aria-label", "Copy URL")
+                                v.on_click(.CopyUrl(i))
+                                icon(mut v, if s.copied == i.to_i64() + 1 { "check" } else { "copy" }, "24", "size-3.5")
+                            }
+                            if one.url.starts_with("https://") || one.url.starts_with("http://") {
+                                v.a(one.url) { v =>
+                                    v.class(API_ICON)
+                                    v.attr("target", "_blank")
+                                    v.attr("rel", "noopener noreferrer")
+                                    v.attr("title", "Open in New Tab")
+                                    icon(mut v, "external-link", "24", "size-3.5")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn news_panel(s: State, mut v: web.View<Msg>) {
+    box(mut v, "overflow-hidden rounded-2xl border bg-card shadow-xs") { v =>
+        panel_head(TILE_ICON_AMBER, "megaphone", "Announcements", "Latest platform updates and notices", mut v)
+        box(mut v, "p-4 sm:p-5") { v =>
+            box(mut v, "h-72 overflow-y-auto") { v =>
+                for i in 0..s.site.announcements.len() {
+                    let a = s.site.announcements[i]
+                    v.div { v =>
+                        v.class("group hover:bg-muted/40 w-full px-3 py-3 text-left transition-colors sm:px-5 sm:py-3.5")
+                        v.key("news-$i")
+                        box(mut v, "flex items-start gap-2.5") { v =>
+                            leaf(mut v, "span", "mt-1.5 inline-block size-2 shrink-0 rounded-full ${kind_colour(a.kind)}", "")
+                            box(mut v, "flex min-w-0 flex-1 flex-col gap-1") { v =>
+                                leaf(mut v, "p", "text-sm font-medium", a.content)
+                                leaf(mut v, "span", "text-muted-foreground/60 text-xs", when_text(a.when))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn faq_panel(s: State, mut v: web.View<Msg>) {
+    box(mut v, "overflow-hidden rounded-2xl border bg-card shadow-xs") { v =>
+        panel_head(TILE_ICON_PURPLE, "circle-question-mark", "FAQ", "Answers for common access and billing questions", mut v)
+        box(mut v, "p-4 sm:p-5") { v =>
+            box(mut v, "h-80 overflow-y-auto") { v =>
+                box(mut v, "flex flex-col w-full") { v =>
+                    for i in 0..s.site.faq.len() {
+                        let shown = s.open_faq == i.to_i64()
+                        v.div { v =>
+                            v.class("not-last:border-b border-border/60")
+                            v.key("faq-$i")
+                            v.attr("data-slot", "accordion-item")
+                            v.h3 { v =>
+                                v.class("flex")
+                                v.button { v =>
+                                    v.class(FAQ_BUTTON)
+                                    v.attr("type", "button")
+                                    v.attr("aria-expanded", if shown { "true" } else { "false" })
+                                    v.attr("data-slot", "accordion-trigger")
+                                    v.on_click(.ToggleFaq(i))
+                                    leaf(mut v, "div", "text-sm leading-relaxed font-semibold", s.site.faq[i].question)
+                                    icon(mut v, if shown { "svg-6c20" } else { "svg-1687" }, "24", "pointer-events-none size-4 shrink-0")
+                                }
+                            }
+                            if shown {
+                                leaf(mut v, "div", "text-muted-foreground pb-3 text-sm leading-6 whitespace-pre-wrap", s.site.faq[i].answer)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `2026-12-28 10:00:00` for a stored `2026-12-28T10:00:00Z`; other text stays as typed.
+pub fn when_text(text: str) -> str {
+    if text.len() < 19 || !text.ends_with("Z") { return text.clone() }
+    "${text[0..10]} ${text[11..19]}"
 }

@@ -1,32 +1,34 @@
 /// Sign in, sign up and first-time setup.
 namespace console
 
-priv fn auth_frame_brand(mut v: web.View<Msg>) {
+priv fn auth_frame_brand(s: State, mut v: web.View<Msg>) {
     v.a("/") { v =>
         v.class(AUTH_BRAND)
         v.on_click(.Go(.SignIn))
         box(mut v, "relative h-8 w-8") { v =>
-            v.img("/logo.png", "Logo") { v =>
-                v.class("h-8 w-8 rounded-full object-cover")
+            box(mut v, "h-8 w-8 overflow-hidden rounded-full") { v =>
+                site_logo(s, mut v)
             }
         }
-        leaf(mut v, "h1", "text-xl font-medium", "New API")
+        leaf(mut v, "h1", "text-xl font-medium", s.site.system_name)
     }
 }
 
 pub fn draw_sign_in(s: State, mut v: web.View<Msg>) {
     box(mut v, "relative grid h-svh max-w-none") { v =>
-        auth_frame_brand(mut v)
+        auth_frame_brand(s, mut v)
         box(mut v, "container flex items-center pt-16 sm:pt-0") { v =>
             box(mut v, AUTH_BOX) { v =>
                 box(mut v, "w-full space-y-8") { v =>
                     box(mut v, "space-y-2") { v =>
                         leaf(mut v, "h2", AUTH_TITLE_TEXT, "Sign in")
-                        v.p { v =>
-                            v.class("text-muted-foreground text-left text-sm sm:text-base")
-                            v.text("Don't have an account? ")
-                            go_link(.SignUp, "hover:text-primary font-medium underline underline-offset-4", "Sign up", mut v)
-                            v.text(".")
+                        if s.site.register_enabled {
+                            v.p { v =>
+                                v.class("text-muted-foreground text-left text-sm sm:text-base")
+                                v.text("Don't have an account? ")
+                                go_link(.SignUp, "hover:text-primary font-medium underline underline-offset-4", "Sign up", mut v)
+                                v.text(".")
+                            }
                         }
                     }
                     v.form { v =>
@@ -73,7 +75,7 @@ pub fn draw_sign_in(s: State, mut v: web.View<Msg>) {
 
 pub fn draw_sign_up(s: State, mut v: web.View<Msg>) {
     box(mut v, "relative grid h-svh max-w-none") { v =>
-        auth_frame_brand(mut v)
+        auth_frame_brand(s, mut v)
         box(mut v, "container flex items-center pt-16 sm:pt-0") { v =>
             box(mut v, AUTH_BOX) { v =>
                 box(mut v, "w-full space-y-8") { v =>
