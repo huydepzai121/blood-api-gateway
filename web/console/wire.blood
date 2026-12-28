@@ -12,6 +12,8 @@ pub struct User {
     pub role: i64 = 0
     pub group: str = ""
     pub quota: i64 = 0
+    pub used_quota: i64 = 0
+    pub request_count: i64 = 0
 }
 
 @derive(std.Json)
@@ -118,6 +120,86 @@ pub struct LogStat { pub quota: i64 = 0, pub rpm: i64 = 0, pub tpm: i64 = 0 }
 
 @derive(std.Json)
 pub struct StatReply { pub data: LogStat = LogStat {} }
+
+@derive(std.Json)
+pub struct UserRow {
+    pub id: i64 = 0
+    pub username: str = ""
+    pub display_name: str = ""
+    pub role: i64 = 0
+    pub status: i64 = 0
+    pub email: str = ""
+    pub quota: i64 = 0
+    pub used_quota: i64 = 0
+    pub group: str = ""
+    pub remark: str = ""
+    pub created_at: i64 = 0
+    pub last_login_at: i64 = 0
+}
+
+@derive(std.Json)
+pub struct MeReply { pub data: Option<User> = .None }
+
+@derive(std.Json)
+pub struct TextReply { pub success: bool = false, pub data: str = "" }
+
+@derive(std.Json)
+pub struct TopupInfo { pub enable_redemption: bool = false }
+
+@derive(std.Json)
+pub struct TopupReply { pub data: TopupInfo = TopupInfo {} }
+
+@derive(std.Json)
+pub struct LoginSession {
+    pub sid: str = ""
+    pub current: bool = false
+    pub ip: str = ""
+    pub user_agent: str = ""
+    pub last_active_at: i64 = 0
+    pub expires_at: i64 = 0
+}
+
+@derive(std.Json)
+pub struct SessionsReply { pub success: bool = false, pub message: str = "", pub data: Vec<LoginSession> = [] }
+
+@derive(std.Json)
+pub struct UserPage { pub total: i64 = 0, pub items: Vec<UserRow> = [] }
+
+@derive(std.Json)
+pub struct UsersReply { pub success: bool = false, pub message: str = "", pub data: Option<UserPage> = .None }
+
+@derive(std.Json)
+pub struct UserReply { pub success: bool = false, pub message: str = "", pub data: Option<UserRow> = .None }
+
+@derive(std.Json)
+pub struct TextsReply { pub success: bool = false, pub message: str = "", pub data: Vec<str> = [] }
+
+@derive(std.Json)
+pub struct CountReply { pub success: bool = false, pub message: str = "", pub data: i64 = 0 }
+
+@derive(std.Json)
+pub struct ProofToken { pub proof_token: str = "" }
+
+@derive(std.Json)
+pub struct ProofReply { pub success: bool = false, pub message: str = "", pub data: Option<ProofToken> = .None }
+
+@derive(std.Json)
+pub struct CodeRow {
+    pub id: i64 = 0
+    pub key: str = ""
+    pub status: i64 = 0
+    pub name: str = ""
+    pub quota: i64 = 0
+    pub created_time: i64 = 0
+    pub used_user_id: i64 = 0
+    pub expired_time: i64 = 0
+}
+
+@derive(std.Json)
+pub struct CodePage { pub total: i64 = 0, pub items: Vec<CodeRow> = [] }
+
+@derive(std.Json)
+pub struct CodesReply { pub success: bool = false, pub message: str = "", pub data: Option<CodePage> = .None }
 
 /// The part of a log's `other` JSON the list shows.
 @derive(std.Json)
@@ -239,7 +321,6 @@ test "lists split and drop repeats" {
 
 test "routes round trip" {
     assert route_of("/keys?x=1") == Route.Keys
-    assert route_of("/wallet") == Route.Later(8)
-    assert route_path(route_of("/wallet")) == "/wallet"
+    for item in nav_items() { assert route_path(route_of(item.path)) == item.path }
     assert route_of("/zzz") == Route.NotFound
 }

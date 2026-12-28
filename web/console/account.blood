@@ -1,0 +1,1083 @@
+/// The signed-in person's own pages: Wallet, Profile, and Security & Access.
+namespace console
+
+/// Scrolling page body of these pages.
+priv const ACCOUNT_BODY: str = "min-h-0 flex-1 overflow-auto px-3 pt-1 pb-3 sm:px-4 sm:pt-1.5 sm:pb-4"
+priv const PANEL_TITLE: str = "font-medium group-data-[size=sm]/card:text-sm text-lg tracking-tight sm:text-xl"
+priv const PANEL_TEXT: str = "text-muted-foreground text-xs sm:text-sm"
+priv const PANEL_BODY: str = "group-data-[size=sm]/card:px-3 p-3 sm:p-5"
+priv const TWO_COLUMNS: str = "grid gap-4 sm:gap-5 xl:grid-cols-[minmax(0,1fr)_minmax(360px,0.46fr)] xl:items-start"
+
+// ── Wallet ───────────────────────────────────────────────────────────────────
+
+pub fn draw_wallet(s: State, mut v: web.View<Msg>) {
+    page_heading("Wallet", mut v)
+    box(mut v, ACCOUNT_BODY) { v =>
+        box(mut v, "mx-auto flex w-full max-w-7xl flex-col gap-4 sm:gap-5") { v =>
+            box(mut v, "grid grid-cols-3 divide-x rounded-lg border") { v =>
+                wallet_stat(STAT_ICON_GREEN, "wallet-cards", "Current Balance", "$$${dollars(s.user.quota, 4)}", "Remaining quota", mut v)
+                wallet_stat(STAT_ICON_BLUE, "chart-column", "Total Usage", "$$${dollars(s.user.used_quota, 4)}", "Total consumed quota", mut v)
+                wallet_stat(STAT_ICON_VIOLET, "activity", "API Requests", grouped(s.user.request_count), "Total requests made", mut v)
+            }
+            box(mut v, "grid gap-4") { v =>
+                box(mut v, "scroll-mt-4") { v =>
+                    v.div { v =>
+                        v.class(PANEL)
+                        v.attr("data-slot", "card")
+                        v.attr("data-size", "default")
+                        v.div { v =>
+                            v.class(PANEL_HEAD)
+                            v.attr("data-slot", "card-header")
+                            box(mut v, "flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between") { v =>
+                                panel_title(PANEL_ICON_GREEN, "wallet-cards", "Add Funds", "Choose an amount and payment method", mut v)
+                                box(mut v, "w-full shrink-0 sm:w-auto") { v =>
+                                    v.button { v =>
+                                        v.class(HISTORY_BUTTON)
+                                        v.attr("type", "button")
+                                        v.attr("data-slot", "button")
+                                        v.on_click(.Unavailable)
+                                        icon(mut v, "receipt", "24", "h-4 w-4")
+                                        v.text("Order History")
+                                    }
+                                }
+                            }
+                        }
+                        v.div { v =>
+                            v.class("group-data-[size=sm]/card:px-3 p-3 sm:p-5 space-y-4 sm:space-y-6")
+                            v.attr("data-slot", "card-content")
+                            v.div { v =>
+                                v.class(ALERT_PLAIN)
+                                v.attr("data-slot", "alert")
+                                v.attr("role", "alert")
+                                v.div { v =>
+                                    v.class(ALERT_TEXT)
+                                    v.attr("data-slot", "alert-description")
+                                    v.text("Online topup is not enabled. Please use redemption code or contact administrator.")
+                                }
+                            }
+                            if s.can_redeem {
+                                box(mut v, "space-y-2.5 border-t pt-4 sm:space-y-3 sm:pt-6") { v =>
+                                    box(mut v, "flex items-center gap-2") { v =>
+                                        v.span { v =>
+                                            v.class(GIFT_ICON)
+                                            v.attr("aria-hidden", "true")
+                                            icon(mut v, "gift", "24", "")
+                                        }
+                                        v.label { v =>
+                                            v.class(REDEEM_LABEL)
+                                            v.attr("data-slot", "label")
+                                            v.attr("for", "redemption-code")
+                                            v.text("Have a Code?")
+                                        }
+                                    }
+                                    v.form { v =>
+                                        v.class("grid grid-cols-[minmax(0,1fr)_auto] gap-2")
+                                        v.on_submit(.Redeem)
+                                        v.input { v =>
+                                            v.class(REDEEM_INPUT)
+                                            v.attr("id", "redemption-code")
+                                            v.attr("type", "text")
+                                            v.attr("autocomplete", "off")
+                                            v.attr("placeholder", "Enter your redemption code")
+                                            v.attr("data-slot", "input")
+                                            v.prop_str("value", s.redeem_text)
+                                            v.on_input(.Type(.RedeemCode))
+                                        }
+                                        v.button { v =>
+                                            v.class(REDEEM_BUTTON)
+                                            v.attr("type", "button")
+                                            v.attr("id", "redeem")
+                                            v.attr("data-slot", "button")
+                                            v.disabled(s.busy)
+                                            v.on_click(.Redeem)
+                                            v.text("Redeem")
+                                        }
+                                    }
+                                }
+                            } else {
+                                v.div { v =>
+                                    v.class(ALERT_PLAIN)
+                                    v.attr("data-slot", "alert")
+                                    v.attr("role", "alert")
+                                    v.div { v =>
+                                        v.class(ALERT_TEXT)
+                                        v.attr("data-slot", "alert-description")
+                                        v.text("Redemption codes are disabled until the administrator confirms compliance terms.")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            v.div { v =>
+                v.class(REFERRAL_CARD)
+                v.attr("data-slot", "card")
+                v.attr("data-size", "default")
+                v.div { v =>
+                    v.class(REFERRAL_BODY)
+                    v.attr("data-slot", "card-content")
+                    box(mut v, "flex min-w-0 items-center gap-2.5") { v =>
+                        v.span { v =>
+                            v.class(REFERRAL_ICON)
+                            v.attr("aria-hidden", "true")
+                            icon(mut v, "share2", "24", "")
+                        }
+                        box(mut v, "min-w-0") { v =>
+                            leaf(mut v, "h3", "truncate text-sm font-semibold", "Referral Program")
+                            leaf(mut v, "p", "text-muted-foreground line-clamp-1 text-xs", "Earn rewards when users join through your referral link. Transfer accumulated rewards to your balance anytime.")
+                        }
+                    }
+                    box(mut v, "grid grid-cols-3 gap-1.5 text-center") { v =>
+                        referral_stat("Pending", "$$0", mut v)
+                        referral_stat("Total Earned", "$$0", mut v)
+                        referral_stat("Invites", "0", mut v)
+                    }
+                    box(mut v, "flex items-center gap-2") { v =>
+                        v.input { v =>
+                            v.class(REFERRAL_LINK)
+                            v.attr("type", "text")
+                            v.attr("readonly", "")
+                            v.attr("aria-label", "Referral link")
+                            v.attr("data-slot", "input")
+                            v.prop_str("value", s.invite_link())
+                        }
+                        v.button { v =>
+                            v.class(REFERRAL_COPY)
+                            v.attr("type", "button")
+                            v.attr("data-slot", "tooltip-trigger")
+                            v.attr("aria-label", "Copy referral link")
+                            v.on_click(.CopyInvite)
+                            icon(mut v, "copy", "24", "size-4")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn State.invite_link(s: State) -> str { if s.invite.is_empty() { "" } else { "${s.origin}/sign-up?aff=${s.invite}" } }
+
+/// `1234567` as `1,234,567`.
+pub fn grouped(n: i64) -> str {
+    let digits = "${std.num.max(n, -n)}"
+    let out = if n < 0 { "-" } else { "" }
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+test "counts are grouped by thousands" {
+    assert grouped(0) == "0"
+    assert grouped(1234567) == "1,234,567"
+    assert grouped(-1000) == "-1,000"
+}
+
+priv fn wallet_stat(icon_class: str, icon_name: str, label: str, value: str, hint: str, mut v: web.View<Msg>) {
+    box(mut v, "min-w-0 px-2.5 py-2.5 sm:px-5 sm:py-4") { v =>
+        box(mut v, "flex items-center gap-1.5 sm:gap-2.5") { v =>
+            v.span { v =>
+                v.class(icon_class)
+                v.attr("aria-hidden", "true")
+                icon(mut v, icon_name, "24", "")
+            }
+            leaf(mut v, "div", "text-muted-foreground truncate text-[11px] font-medium tracking-wider uppercase sm:text-xs", label)
+        }
+        leaf(mut v, "div", STAT_VALUE, value)
+        leaf(mut v, "div", "text-muted-foreground/60 mt-1 hidden text-xs md:block", hint)
+    }
+}
+
+priv fn referral_stat(label: str, value: str, mut v: web.View<Msg>) {
+    box(mut v, "") { v =>
+        leaf(mut v, "div", "text-muted-foreground truncate text-[10px] font-medium tracking-wider uppercase", label)
+        leaf(mut v, "div", "mt-0.5 truncate text-sm font-semibold tabular-nums", value)
+    }
+}
+
+/// Icon, title and explanation at the top of a panel.
+pub fn panel_title(icon_class: str, icon_name: str, title: str, text: str, mut v: web.View<Msg>) {
+    box(mut v, "flex min-w-0 items-center gap-3") { v =>
+        v.span { v =>
+            v.class(icon_class)
+            v.attr("aria-hidden", "true")
+            icon(mut v, icon_name, "24", "h-4 w-4")
+        }
+        box(mut v, "min-w-0") { v =>
+            v.div { v =>
+                v.class(PANEL_TITLE)
+                v.attr("data-slot", "card-title")
+                v.text(title)
+            }
+            v.div { v =>
+                v.class(PANEL_TEXT)
+                v.attr("data-slot", "card-description")
+                v.text(text)
+            }
+        }
+    }
+}
+
+// ── Profile ──────────────────────────────────────────────────────────────────
+
+pub fn draw_profile(s: State, mut v: web.View<Msg>) {
+    let shown = if s.user.display_name.is_empty() { s.user.username.clone() } else { s.user.display_name.clone() }
+    box(mut v, "min-h-0 flex-1 overflow-auto px-3 py-3 sm:px-4 sm:py-6") { v =>
+        box(mut v, "mx-auto flex w-full max-w-7xl flex-col gap-4 sm:gap-6") { v =>
+            box(mut v, "") { v =>
+                v.div { v =>
+                    v.class(PANEL)
+                    v.attr("data-slot", "card")
+                    v.attr("data-size", "default")
+                    v.div { v =>
+                        v.class(PANEL_BODY)
+                        v.attr("data-slot", "card-content")
+                        box(mut v, "flex items-center gap-3 text-left sm:gap-4") { v =>
+                            v.span { v =>
+                                v.class(AVATAR_BIG)
+                                v.attr("data-slot", "avatar")
+                                v.attr("data-size", "default")
+                                v.span { v =>
+                                    v.class(AVATAR_BIG_TEXT)
+                                    v.attr("data-slot", "avatar-fallback")
+                                    v.attr("style", avatar_style(s.user.username))
+                                    v.text(initial(s.user.username))
+                                }
+                            }
+                            box(mut v, "min-w-0 flex-1 space-y-1.5 sm:space-y-3") { v =>
+                                box(mut v, "flex min-w-0 items-center gap-2") { v =>
+                                    leaf(mut v, "h1", "truncate text-xl font-semibold tracking-tight sm:text-2xl", shown)
+                                    badge(CARD_BADGE_OFF, role_name(s.user.role), mut v)
+                                    v.span { v =>
+                                        v.class(ID_BADGE)
+                                        v.attr("title", "Click to copy: ${s.user.id}")
+                                        v.attr("data-slot", "status-badge")
+                                        v.on_click(.CopyUserId)
+                                        leaf(mut v, "span", "min-w-0 truncate leading-normal", "User ID ${s.user.id}")
+                                    }
+                                }
+                                box(mut v, "text-muted-foreground flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs sm:gap-x-4 sm:text-sm") { v =>
+                                    leaf(mut v, "span", "truncate", "@${s.user.username}")
+                                    leaf(mut v, "span", "", "•")
+                                    leaf(mut v, "span", "truncate", s.user.group)
+                                }
+                            }
+                        }
+                    }
+                    box(mut v, "border-t") { v =>
+                        box(mut v, "divide-border/60 grid grid-cols-3 divide-x") { v =>
+                            profile_stat(STAT_ICON_GREEN, "wallet-cards", "Current Balance", "$$${dollars(s.user.quota, 4)}", "Remaining quota", mut v)
+                            profile_stat(STAT_ICON_BLUE, "chart-column", "Total Usage", "$$${dollars(s.user.used_quota, 4)}", "Total consumed quota", mut v)
+                            profile_stat(STAT_ICON_VIOLET, "activity", "API Requests", grouped(s.user.request_count), "Total requests made", mut v)
+                        }
+                    }
+                }
+            }
+            box(mut v, "") { v =>
+                box(mut v, TWO_COLUMNS) { v =>
+                    box(mut v, "space-y-4 sm:space-y-6") { v =>
+                        profile_settings(s, mut v)
+                        profile_language(mut v)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn profile_stat(icon_class: str, icon_name: str, label: str, value: str, hint: str, mut v: web.View<Msg>) {
+    box(mut v, "min-w-0 px-3 py-3 sm:px-5 sm:py-4") { v =>
+        box(mut v, "flex items-center gap-2") { v =>
+            v.span { v =>
+                v.class(icon_class)
+                v.attr("aria-hidden", "true")
+                icon(mut v, icon_name, "24", "")
+            }
+            leaf(mut v, "div", "text-muted-foreground truncate text-xs font-medium tracking-wider uppercase", label)
+        }
+        leaf(mut v, "div", "text-foreground mt-1.5 truncate font-mono text-lg font-bold tracking-tight tabular-nums sm:mt-2 sm:text-2xl", value)
+        leaf(mut v, "div", "text-muted-foreground/60 mt-1 hidden text-xs md:block", hint)
+    }
+}
+
+/// This version sends no notifications, so nothing here can be saved yet.
+priv fn profile_settings(s: State, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class(PANEL)
+        v.attr("data-slot", "card")
+        v.attr("data-size", "default")
+        v.div { v =>
+            v.class(PANEL_HEAD)
+            v.attr("data-slot", "card-header")
+            box(mut v, "flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between") { v =>
+                panel_title(SHEET_CHANNEL_ICON, "settings", "Settings", "Settings & Preferences", mut v)
+            }
+        }
+        v.div { v =>
+            v.class(PANEL_BODY)
+            v.attr("data-slot", "card-content")
+            box(mut v, "space-y-4 sm:space-y-6") { v =>
+                box(mut v, "space-y-2.5") { v =>
+                    v.label { v =>
+                        v.class(LABEL_LINE)
+                        v.attr("data-slot", "label")
+                        v.text("Notification Method")
+                    }
+                    v.div { v =>
+                        v.class(METHOD_GROUP)
+                        v.attr("role", "group")
+                        v.attr("aria-label", "Notification Method")
+                        v.attr("data-slot", "toggle-group")
+                        v.attr("data-variant", "outline")
+                        v.attr("data-size", "lg")
+                        v.attr("data-spacing", "2")
+                        v.attr("style", "--gap: 2;")
+                        method_item("mail", "Email", true, mut v)
+                        method_item("webhook", "Webhook", false, mut v)
+                        method_item("bell", "Bark", false, mut v)
+                        method_item("server", "Gotify", false, mut v)
+                    }
+                }
+                box(mut v, "space-y-1.5") { v =>
+                    v.label { v =>
+                        v.class(LABEL_LINE)
+                        v.attr("data-slot", "label")
+                        v.attr("for", "notifyEmail")
+                        v.text("Notification Email")
+                    }
+                    v.input { v =>
+                        v.class(SETTING_INPUT)
+                        v.attr("id", "notifyEmail")
+                        v.attr("type", "email")
+                        v.attr("readonly", "")
+                        v.attr("placeholder", "Leave empty to use account email")
+                        v.attr("data-slot", "input")
+                    }
+                }
+                box(mut v, "space-y-2.5") { v =>
+                    leaf(mut v, "h4", "text-sm font-medium", "Notifications to receive")
+                    box(mut v, "bg-muted/20 min-w-0 space-y-3 rounded-xl border px-3 py-2.5") { v =>
+                        setting_switch("Low balance reminder", "Remind me once when my balance drops below the threshold", true, mut v)
+                        box(mut v, "border-border/70 ml-2 min-w-0 border-l pl-3 space-y-1.5 pb-1") { v =>
+                            v.label { v =>
+                                v.class(LABEL_LINE)
+                                v.attr("data-slot", "label")
+                                v.attr("for", "threshold")
+                                v.text("Reminder threshold (USD)")
+                            }
+                            v.input { v =>
+                                v.class(SETTING_INPUT)
+                                v.attr("id", "threshold")
+                                v.attr("type", "text")
+                                v.attr("readonly", "")
+                                v.attr("placeholder", "0.002")
+                                v.attr("data-slot", "input")
+                            }
+                            leaf(mut v, "p", "text-muted-foreground text-xs", "Leave empty to use the site default ($$0.002)")
+                        }
+                        if s.is_admin() {
+                            setting_switch("Channel notifications", "When a channel is disabled or re-enabled automatically, or a test of all channels finishes", true, mut v)
+                            setting_switch("Upstream Model Updates", "Only available for admins. When enabled, you will receive a summary notification via your selected method when the scheduled model check detects upstream model changes or check failures.", false, mut v)
+                        }
+                    }
+                }
+                leaf(mut v, "div", "border-t", "")
+                box(mut v, "space-y-3") { v =>
+                    box(mut v, "") { v =>
+                        leaf(mut v, "h4", "text-sm font-medium", "Preferences")
+                        leaf(mut v, "p", "text-muted-foreground mt-1 text-xs", "Configure your account behavior preferences")
+                    }
+                    box(mut v, "flex items-start justify-between gap-3 rounded-lg border p-3 sm:items-center sm:p-4") { v =>
+                        box(mut v, "space-y-0.5") { v =>
+                            v.label { v =>
+                                v.class(LABEL_LINE)
+                                v.attr("data-slot", "label")
+                                v.text("Accept Unpriced Models")
+                            }
+                            leaf(mut v, "p", "text-muted-foreground text-xs sm:text-sm", "Allow using models without price configuration")
+                        }
+                        switch(false, "Accept Unpriced Models", .Unavailable, mut v)
+                    }
+                }
+                box(mut v, "flex justify-end") { v =>
+                    v.button { v =>
+                        v.class(BTN_PRIMARY)
+                        v.attr("type", "button")
+                        v.attr("data-slot", "button")
+                        v.on_click(.Unavailable)
+                        v.text("Save Settings")
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn method_item(icon_name: str, label: str, on: bool, mut v: web.View<Msg>) {
+    v.button { v =>
+        v.class(METHOD_ITEM)
+        v.attr("type", "button")
+        if on { v.attr("data-pressed", "") }
+        v.attr("aria-pressed", if on { "true" } else { "false" })
+        v.attr("data-slot", "toggle-group-item")
+        v.attr("data-variant", "outline")
+        v.attr("data-size", "lg")
+        v.attr("data-spacing", "2")
+        v.on_click(.Unavailable)
+        icon(mut v, icon_name, "24", "h-4 w-4 sm:h-5 sm:w-5")
+        leaf(mut v, "span", "max-w-full truncate text-xs font-medium sm:text-sm", label)
+    }
+}
+
+priv fn setting_switch(label: str, text: str, on: bool, mut v: web.View<Msg>) {
+    box(mut v, "flex min-w-0 flex-row items-center justify-between gap-4 py-2.5") { v =>
+        box(mut v, "min-w-0 space-y-0.5") { v =>
+            v.label { v =>
+                v.class(SETTING_LABEL)
+                v.attr("data-slot", "label")
+                v.text(label)
+            }
+            leaf(mut v, "p", "text-muted-foreground text-xs", text)
+        }
+        switch(on, label, .Unavailable, mut v)
+    }
+}
+
+priv fn profile_language(mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class(PANEL)
+        v.attr("data-slot", "card")
+        v.attr("data-size", "default")
+        v.div { v =>
+            v.class(PANEL_HEAD)
+            v.attr("data-slot", "card-header")
+            box(mut v, "flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between") { v =>
+                panel_title(PANEL_ICON_VIOLET, "languages", "Language Preferences", "Set the language used across the interface", mut v)
+            }
+        }
+        v.div { v =>
+            v.class(PANEL_BODY)
+            v.attr("data-slot", "card-content")
+            box(mut v, "flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4") { v =>
+                box(mut v, "space-y-1") { v =>
+                    leaf(mut v, "div", "text-sm font-medium", "Interface Language")
+                    leaf(mut v, "p", "text-muted-foreground line-clamp-2 text-xs sm:text-sm", "Language preferences sync across your signed-in devices and affect API error messages.")
+                }
+                box(mut v, "flex items-center gap-2 sm:min-w-48") { v =>
+                    box(mut v, "min-w-0 w-full sm:w-48") { v =>
+                        v.div { v =>
+                            v.class(PICK_BOX)
+                            v.attr("data-slot", "input-group")
+                            v.attr("role", "group")
+                            v.on_click(.Unavailable)
+                            v.input { v =>
+                                v.class(PICK_INPUT)
+                                v.attr("type", "text")
+                                v.attr("role", "combobox")
+                                v.attr("readonly", "")
+                                v.attr("aria-label", "Interface Language")
+                                v.attr("data-slot", "input-group-control")
+                                v.prop_str("value", "English")
+                            }
+                            v.div { v =>
+                                v.class(PICK_END)
+                                v.attr("role", "group")
+                                v.attr("data-slot", "input-group-addon")
+                                v.attr("data-align", "inline-end")
+                                v.button { v =>
+                                    v.class(PICK_BUTTON)
+                                    v.attr("type", "button")
+                                    v.attr("data-slot", "input-group-button")
+                                    v.attr("aria-label", "Open")
+                                    v.attr("data-size", "icon-xs")
+                                    icon(mut v, "svg-1687", "24", "text-muted-foreground pointer-events-none size-4")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ── Security ─────────────────────────────────────────────────────────────────
+
+pub fn draw_security(s: State, mut v: web.View<Msg>) {
+    page_heading("Security & Access", mut v)
+    box(mut v, ACCOUNT_BODY) { v =>
+        box(mut v, "mx-auto w-full max-w-7xl") { v =>
+            box(mut v, TWO_COLUMNS) { v =>
+                box(mut v, "min-w-0 space-y-4 sm:space-y-6") { v =>
+                    v.section { v =>
+                        v.class("space-y-3")
+                        leaf(mut v, "h3", "text-sm font-semibold", "Login & Authentication")
+                        v.div { v =>
+                            v.class(PANEL_CUT)
+                            v.attr("data-slot", "card")
+                            v.attr("data-size", "default")
+                            box(mut v, "flex items-center gap-3 px-3 py-2.5 sm:px-4") { v =>
+                                v.span { v =>
+                                    v.class(TILE_ICON)
+                                    v.attr("aria-hidden", "true")
+                                    icon(mut v, "shield", "24", "")
+                                }
+                                box(mut v, "min-w-0 flex-1 space-y-0.5") { v =>
+                                    leaf(mut v, "p", "text-sm font-medium", "Change Password")
+                                    leaf(mut v, "p", "text-muted-foreground text-xs", "Update your password to keep your account secure")
+                                }
+                                v.button { v =>
+                                    v.class(BTN_SMALL)
+                                    v.attr("type", "button")
+                                    v.attr("id", "change-password")
+                                    v.attr("data-slot", "button")
+                                    v.on_click(.OpenPassword)
+                                    v.text("Change Password")
+                                }
+                            }
+                        }
+                        v.div { v =>
+                            v.class(PANEL)
+                            v.attr("data-slot", "card")
+                            v.attr("data-size", "default")
+                            v.div { v =>
+                                v.class(PANEL_HEAD_SLIM)
+                                v.attr("data-slot", "card-header")
+                                box(mut v, "flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between") { v =>
+                                    box(mut v, "flex min-w-0 items-center gap-3") { v =>
+                                        v.span { v =>
+                                            v.class(LINK_ICON)
+                                            v.attr("aria-hidden", "true")
+                                            icon(mut v, "link2", "24", "size-4")
+                                        }
+                                        box(mut v, "min-w-0") { v =>
+                                            v.div { v =>
+                                                v.class("font-medium group-data-[size=sm]/card:text-sm tracking-tight text-sm sm:text-sm")
+                                                v.attr("data-slot", "card-title")
+                                                v.text("Account Bindings")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            v.div { v =>
+                                v.class("group-data-[size=sm]/card:px-3 p-3 sm:p-3")
+                                v.attr("data-slot", "card-content")
+                                v.ul { v =>
+                                    v.class("grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3")
+                                    v.attr("aria-label", "Account Bindings")
+                                    v.li { v =>
+                                        v.class("flex min-w-0 items-center justify-between gap-2 rounded-lg border px-2.5 py-2")
+                                        box(mut v, "flex min-w-0 items-center gap-2") { v =>
+                                            box(mut v, "bg-muted shrink-0 rounded-md p-1.5") { v =>
+                                                icon(mut v, "mail", "24", "h-4 w-4")
+                                            }
+                                            box(mut v, "min-w-0") { v =>
+                                                box(mut v, "flex items-center gap-1.5") { v =>
+                                                    leaf(mut v, "p", "truncate text-sm font-medium", "Email")
+                                                }
+                                                leaf(mut v, "p", "text-muted-foreground truncate text-xs", "Not bound")
+                                            }
+                                        }
+                                        v.button { v =>
+                                            v.class(BIND_BUTTON)
+                                            v.attr("type", "button")
+                                            v.attr("data-slot", "button")
+                                            v.on_click(.Unavailable)
+                                            v.text("Bind")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    v.section { v =>
+                        v.class("space-y-4")
+                        leaf(mut v, "h3", "text-sm font-semibold", "Sessions & Access")
+                        v.div { v =>
+                            v.class(PANEL_GAP)
+                            v.attr("data-slot", "card")
+                            v.attr("data-size", "default")
+                            v.div { v =>
+                                v.class(PANEL_GAP_HEAD)
+                                v.attr("data-slot", "card-header")
+                                v.div { v =>
+                                    v.class("text-base leading-snug font-medium group-data-[size=sm]/card:text-sm")
+                                    v.attr("data-slot", "card-title")
+                                    v.text("Login sessions")
+                                }
+                                v.div { v =>
+                                    v.class("text-muted-foreground text-sm")
+                                    v.attr("data-slot", "card-description")
+                                    v.text("Review and sign out devices currently using your account.")
+                                }
+                                if s.sessions.len() > 1 {
+                                    v.div { v =>
+                                        v.class("col-start-2 row-span-2 row-start-1 self-start justify-self-end")
+                                        v.attr("data-slot", "card-action")
+                                        v.button { v =>
+                                            v.class(BTN_SMALL)
+                                            v.attr("type", "button")
+                                            v.attr("data-slot", "button")
+                                            v.on_click(.AskDelete(.EndOthers))
+                                            icon(mut v, "svg-bb3a", "24", "")
+                                            v.text("Sign out other sessions")
+                                        }
+                                    }
+                                }
+                            }
+                            v.div { v =>
+                                v.class("px-4 group-data-[size=sm]/card:px-3")
+                                v.attr("data-slot", "card-content")
+                                box(mut v, "flex flex-col") { v =>
+                                    for i in 0..s.sessions.len() {
+                                        session_item(s, i, mut v)
+                                    }
+                                }
+                            }
+                        }
+                        v.div { v =>
+                            v.class(PANEL_GAP)
+                            v.attr("data-slot", "card")
+                            v.attr("data-size", "default")
+                            v.div { v =>
+                                v.class(PANEL_GAP_HEAD)
+                                v.attr("data-slot", "card-header")
+                                v.div { v =>
+                                    v.class("text-base leading-snug font-medium group-data-[size=sm]/card:text-sm")
+                                    v.attr("data-slot", "card-title")
+                                    v.text("Access tokens")
+                                }
+                                v.div { v =>
+                                    v.class("text-muted-foreground text-sm")
+                                    v.attr("data-slot", "card-description")
+                                    v.text("Use access tokens to call the dashboard API from scripts. Each token only has the permissions you select.")
+                                }
+                                v.div { v =>
+                                    v.class("col-start-2 row-span-2 row-start-1 self-start justify-self-end flex flex-wrap justify-end gap-2")
+                                    v.attr("data-slot", "card-action")
+                                    v.button { v =>
+                                        v.class(BTN_SMALL)
+                                        v.attr("type", "button")
+                                        v.attr("data-slot", "button")
+                                        v.on_click(.Unavailable)
+                                        v.text("Access records")
+                                    }
+                                    v.button { v =>
+                                        v.class(BTN_SMALL_PRIMARY)
+                                        v.attr("type", "button")
+                                        v.attr("data-slot", "button")
+                                        v.on_click(.Unavailable)
+                                        icon(mut v, "plus", "24", "")
+                                        v.text("Create access token")
+                                    }
+                                }
+                            }
+                            v.div { v =>
+                                v.class("px-4 group-data-[size=sm]/card:px-3 space-y-2")
+                                v.attr("data-slot", "card-content")
+                                v.div { v =>
+                                    v.class(EMPTY_BOX)
+                                    v.attr("data-slot", "empty")
+                                    v.div { v =>
+                                        v.class("flex max-w-sm flex-col items-center gap-2")
+                                        v.attr("data-slot", "empty-header")
+                                        v.div { v =>
+                                            v.class(EMPTY_ICON)
+                                            v.attr("data-slot", "empty-icon")
+                                            v.attr("data-variant", "icon")
+                                            icon(mut v, "key-round", "24", "size-6")
+                                        }
+                                        v.div { v =>
+                                            v.class("text-sm font-medium tracking-tight")
+                                            v.attr("data-slot", "empty-title")
+                                            v.text("No access tokens")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    v.section { v =>
+                        v.class("space-y-4")
+                        leaf(mut v, "h3", "text-sm font-semibold", "Account Actions")
+                        v.div { v =>
+                            v.class(PANEL_DANGER)
+                            v.attr("data-slot", "card")
+                            v.attr("data-size", "default")
+                            box(mut v, "flex items-center gap-3 px-3 py-2.5 sm:px-4") { v =>
+                                v.span { v =>
+                                    v.class(TILE_ICON)
+                                    v.attr("aria-hidden", "true")
+                                    icon(mut v, "trash2", "24", "")
+                                }
+                                box(mut v, "min-w-0 flex-1 space-y-0.5") { v =>
+                                    leaf(mut v, "p", "text-sm font-medium", "Delete Account")
+                                    leaf(mut v, "p", "text-muted-foreground text-xs", "Permanently delete your account and all data")
+                                }
+                                v.button { v =>
+                                    v.class(BTN_SMALL_DANGER)
+                                    v.attr("type", "button")
+                                    v.attr("data-slot", "button")
+                                    v.on_click(.Unavailable)
+                                    v.text("Delete Account")
+                                }
+                            }
+                        }
+                    }
+                }
+                v.aside { v =>
+                    v.class("min-w-0 space-y-4 sm:space-y-6 xl:sticky xl:top-0")
+                    box(mut v, "space-y-3") { v =>
+                        leaf(mut v, "h3", "text-sm font-semibold", "Security verification")
+                        factor_card("Passkey Login", "Use Passkey to sign in without entering your password.", TILE_ICON_BLUE, "key-round", "Passkey Authentication", "Last used: Not used yet", "Enable Passkey", mut v)
+                        factor_card("Two-Factor Authentication", "Add an extra layer of security to your account", TILE_ICON_GREEN, "shield", "Two-Step Verification", "Add an extra layer of security to your account", "Enable", mut v)
+                    }
+                    v.section { v =>
+                        v.class("space-y-4")
+                        leaf(mut v, "h3", "text-sm font-semibold", "Privacy")
+                        v.div { v =>
+                            v.class(PANEL)
+                            v.attr("data-slot", "card")
+                            v.attr("data-size", "default")
+                            v.div { v =>
+                                v.class(PANEL_HEAD)
+                                v.attr("data-slot", "card-header")
+                                box(mut v, "flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between") { v =>
+                                    box(mut v, "flex min-w-0 items-center gap-3") { v =>
+                                        box(mut v, "min-w-0") { v =>
+                                            v.div { v =>
+                                                v.class(PANEL_TITLE)
+                                                v.attr("data-slot", "card-title")
+                                                v.text("Record IP Address")
+                                            }
+                                            v.div { v =>
+                                                v.class(PANEL_TEXT)
+                                                v.attr("data-slot", "card-description")
+                                                v.text("Log IP address for usage and error logs")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            v.div { v =>
+                                v.class(PANEL_BODY)
+                                v.attr("data-slot", "card-content")
+                                box(mut v, "flex items-center justify-between gap-4") { v =>
+                                    v.label { v =>
+                                        v.class(LABEL_LINE)
+                                        v.attr("data-slot", "label")
+                                        v.text("Record IP Address")
+                                    }
+                                    switch(false, "Record IP Address", .Unavailable, mut v)
+                                }
+                                box(mut v, "mt-4 flex justify-end") { v =>
+                                    v.button { v =>
+                                        v.class(BTN_PRIMARY)
+                                        v.attr("type", "button")
+                                        v.attr("data-slot", "button")
+                                        v.on_click(.Unavailable)
+                                        v.text("Save Settings")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn factor_card(title: str, text: str, icon_class: str, icon_name: str, name: str, hint: str, action: str, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class(PANEL)
+        v.attr("data-slot", "card")
+        v.attr("data-size", "default")
+        v.div { v =>
+            v.class(PANEL_HEAD_WIDE)
+            v.attr("data-slot", "card-header")
+            v.div { v =>
+                v.class(PANEL_TITLE)
+                v.attr("data-slot", "card-title")
+                v.text(title)
+            }
+            v.div { v =>
+                v.class(PANEL_TEXT)
+                v.attr("data-slot", "card-description")
+                v.text(text)
+            }
+        }
+        v.div { v =>
+            v.class(PANEL_BODY)
+            v.attr("data-slot", "card-content")
+            box(mut v, "space-y-6") { v =>
+                box(mut v, "flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between xl:flex-col 2xl:flex-row") { v =>
+                    box(mut v, "flex items-start gap-4") { v =>
+                        v.span { v =>
+                            v.class(icon_class)
+                            v.attr("aria-hidden", "true")
+                            icon(mut v, icon_name, "24", "")
+                        }
+                        box(mut v, "space-y-1") { v =>
+                            box(mut v, "flex flex-wrap items-center gap-2") { v =>
+                                leaf(mut v, "p", "font-medium", name)
+                                v.span { v =>
+                                    v.class(CARD_BADGE_OFF)
+                                    v.attr("data-slot", "status-badge")
+                                    v.attr("title", "Disabled")
+                                    v.span { v =>
+                                        v.class("inline-block size-1.5 shrink-0 rounded-full bg-neutral")
+                                        v.attr("aria-hidden", "true")
+                                    }
+                                    leaf(mut v, "span", "min-w-0 truncate leading-normal", "Disabled")
+                                }
+                            }
+                            leaf(mut v, "p", "text-muted-foreground text-sm", hint)
+                        }
+                    }
+                    v.button { v =>
+                        v.class(WIDE_PRIMARY)
+                        v.attr("type", "button")
+                        v.attr("data-slot", "button")
+                        v.on_click(.Unavailable)
+                        v.text(action)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn session_item(s: State, i: u64, mut v: web.View<Msg>) {
+    let one = s.sessions[i]
+    v.div { v =>
+        v.key("session-${one.sid}")
+        if i > 0 {
+            v.div { v =>
+                v.class("bg-border shrink-0 data-horizontal:h-px data-horizontal:w-full data-vertical:w-px data-vertical:self-stretch")
+                if true { v.attr("data-horizontal", "") }
+                v.attr("role", "separator")
+                v.attr("data-orientation", "horizontal")
+                v.attr("data-slot", "separator")
+            }
+        }
+        box(mut v, "flex flex-col gap-3 py-4 sm:flex-row sm:items-center") { v =>
+            box(mut v, "bg-muted flex size-10 shrink-0 items-center justify-center rounded-lg") { v =>
+                icon(mut v, "svg-3524", "24", "size-5")
+            }
+            box(mut v, "min-w-0 flex-1") { v =>
+                box(mut v, "flex flex-wrap items-center gap-2") { v =>
+                    leaf(mut v, "p", "font-medium", device_name(one.user_agent))
+                    if one.current {
+                        v.span { v =>
+                            v.class(CURRENT_BADGE)
+                            v.attr("data-slot", "badge")
+                            v.attr("data-variant", "secondary")
+                            v.text("Current")
+                        }
+                    }
+                }
+                leaf(mut v, "p", "text-muted-foreground mt-1 text-xs", "IP: ${if one.ip.is_empty() { "-" } else { one.ip.clone() }} · Method: Password")
+                leaf(mut v, "p", "text-muted-foreground mt-1 text-xs", "Last active ${long_ago(s.now - one.last_active_at)} · Expires ${clock_text(s, one.expires_at, "%Y-%m-%d %H:%M")}")
+            }
+            if one.current {
+                v.button { v =>
+                    v.class(BTN_SMALL)
+                    v.attr("type", "button")
+                    v.attr("data-slot", "button")
+                    v.on_click(.AskDelete(.EndSession(i)))
+                    v.text("Sign out")
+                }
+            } else {
+                v.button { v =>
+                    v.class(BTN_SMALL_GHOST)
+                    v.attr("type", "button")
+                    v.attr("data-slot", "button")
+                    v.on_click(.AskDelete(.EndSession(i)))
+                    v.text("Revoke")
+                }
+            }
+        }
+    }
+}
+
+/// `Chrome · Android`, from a browser's user agent.
+pub fn device_name(agent: str) -> str {
+    if agent.is_empty() { return "Unknown device" }
+    let browser = if agent.contains("Edg/") { "Edge" } else if agent.contains("Chrome/") { "Chrome" }
+        else if agent.contains("Firefox/") { "Firefox" } else if agent.contains("Safari/") { "Safari" } else { "Browser" }
+    let system = if agent.contains("iPhone") || agent.contains("iPad") { "iOS" } else if agent.contains("Android") { "Android" }
+        else if agent.contains("Windows") { "Windows" } else if agent.contains("Mac OS") { "macOS" }
+        else if agent.contains("Linux") { "Linux" } else { "" }
+    if system.is_empty() { browser } else { "$browser · $system" }
+}
+
+/// `44 minutes ago`.
+pub fn long_ago(gap: i64) -> str {
+    let n = std.num.max(gap, 0)
+    let (count, unit) = if n < 60 { (n, "second") } else if n < 3600 { (n / 60, "minute") }
+        else if n < 86_400 { (n / 3600, "hour") } else { (n / 86_400, "day") }
+    "$count $unit${if count == 1 { "" } else { "s" }} ago"
+}
+
+test "devices and times read like the original" {
+    assert device_name("Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36") == "Chrome · Android"
+    assert device_name("curl/8.5") == "Browser"
+    assert long_ago(1) == "1 second ago"
+    assert long_ago(2700) == "45 minutes ago"
+}
+
+/// A question with its own button text.
+pub fn confirm_dialog(s: State, title: str, text: str, action: str, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class(OVERLAY_DIALOG)
+        if true { v.attr("data-open", "") }
+        v.attr("role", "presentation")
+        v.attr("data-slot", "alert-dialog-overlay")
+        v.on_click(.CloseDialog)
+    }
+    v.div { v =>
+        v.class(DIALOG)
+        if true { v.attr("data-open", "") }
+        v.attr("role", "alertdialog")
+        v.attr("aria-modal", "true")
+        v.attr("aria-label", title)
+        v.attr("tabindex", "-1")
+        v.attr("data-slot", "alert-dialog-content")
+        v.attr("data-size", "default")
+        v.div { v =>
+            v.class(DIALOG_HEAD)
+            v.attr("data-slot", "alert-dialog-header")
+            v.h2 { v =>
+                v.class(DIALOG_TITLE)
+                v.attr("data-slot", "alert-dialog-title")
+                v.text(title)
+            }
+            v.div { v =>
+                v.class(DIALOG_TEXT)
+                v.attr("data-slot", "alert-dialog-description")
+                v.text(text)
+            }
+        }
+        v.div { v =>
+            v.class(DIALOG_FOOT)
+            v.attr("data-slot", "alert-dialog-footer")
+            v.button { v =>
+                v.class(BTN_OUTLINE)
+                v.attr("type", "button")
+                v.attr("data-slot", "alert-dialog-cancel")
+                v.on_click(.CloseDialog)
+                v.text("Cancel")
+            }
+            v.button { v =>
+                v.class(BTN_DANGER)
+                v.attr("type", "button")
+                v.attr("id", "confirm-delete")
+                v.attr("data-slot", "button")
+                v.disabled(s.busy)
+                v.on_click(.ConfirmDelete)
+                v.text(action)
+            }
+        }
+    }
+}
+
+pub fn draw_end_session(s: State, i: u64, mut v: web.View<Msg>) {
+    let text = "This session will lose access immediately and must sign in again."
+    if i < s.sessions.len() && s.sessions[i].current {
+        confirm_dialog(s, "Sign out this device?", text, "Sign out", mut v)
+    } else {
+        confirm_dialog(s, "Revoke session?", text, "Revoke", mut v)
+    }
+}
+
+pub fn draw_change_password(s: State, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class(OVERLAY_DIALOG)
+        if true { v.attr("data-open", "") }
+        v.attr("role", "presentation")
+        v.attr("data-slot", "dialog-overlay")
+        v.on_click(.CloseDialog)
+    }
+    v.div { v =>
+        v.class(DIALOG_FORM)
+        if true { v.attr("data-open", "") }
+        v.attr("role", "dialog")
+        v.attr("aria-modal", "true")
+        v.attr("aria-label", "Change Password")
+        v.attr("tabindex", "-1")
+        v.attr("data-slot", "dialog-content")
+        v.attr("style", "--dialog-content-height: auto;")
+        v.div { v =>
+            v.class("flex flex-col gap-2 flex-shrink-0 text-start")
+            v.attr("data-slot", "dialog-header")
+            v.h2 { v =>
+                v.class("text-base leading-none font-medium")
+                v.attr("data-slot", "dialog-title")
+                v.text("Change Password")
+            }
+            v.p { v =>
+                v.class("text-muted-foreground *:[a]:hover:text-foreground text-sm *:[a]:underline *:[a]:underline-offset-3")
+                v.attr("data-slot", "dialog-description")
+                v.text("Update your password for account: ")
+                leaf(mut v, "strong", "", s.user.username)
+            }
+        }
+        box(mut v, "-mx-1 min-h-0 overflow-x-hidden overflow-y-auto overscroll-contain h-[var(--dialog-content-height)]") { v =>
+            box(mut v, DIALOG_BODY) { v =>
+                v.form { v =>
+                    v.class("space-y-4")
+                    v.on_submit(.SavePassword)
+                    v.div { v =>
+                        v.class("grid gap-2")
+                        v.attr("data-slot", "form-item")
+                        v.label { v =>
+                            v.class(LABEL)
+                            v.attr("data-slot", "form-label")
+                            v.attr("for", "originalPassword")
+                            v.text("Current Password")
+                        }
+                        password_input(s, .OldPassword, "originalPassword", "", "current-password", mut v)
+                        if s.password_part == 0 {
+                            field_error(s.password_error, mut v)
+                        }
+                    }
+                    v.div { v =>
+                        v.class("grid gap-2")
+                        v.attr("data-slot", "form-item")
+                        v.label { v =>
+                            v.class(LABEL)
+                            v.attr("data-slot", "form-label")
+                            v.attr("for", "newPassword")
+                            v.text("New Password")
+                        }
+                        password_input(s, .Password, "newPassword", "", "new-password", mut v)
+                        password_strength(s.password, mut v)
+                        if s.password_part == 1 {
+                            field_error(s.password_error, mut v)
+                        }
+                    }
+                    v.div { v =>
+                        v.class("grid gap-2")
+                        v.attr("data-slot", "form-item")
+                        v.label { v =>
+                            v.class(LABEL)
+                            v.attr("data-slot", "form-label")
+                            v.attr("for", "confirmPassword")
+                            v.text("Confirm New Password")
+                        }
+                        password_input(s, .Password2, "confirmPassword", "", "new-password", mut v)
+                        if s.password_part == 2 {
+                            field_error(s.password_error, mut v)
+                        }
+                    }
+                }
+            }
+        }
+        dialog_bar(.CloseDialog, "Change Password", .SavePassword, s.busy, mut v)
+    }
+}

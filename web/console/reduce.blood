@@ -38,6 +38,27 @@ pub enum Ask {
     ChannelStatus(i64)
     ChannelStep
     DropChannel
+    Users
+    Groups
+    UserInfo
+    SaveUser(i64)
+    Proved
+    Acted(Act)
+    DropUser
+    Quota(i64)
+    Codes
+    SaveCode(i64)
+    CodeStatus(i64)
+    DropCode
+    DropDeadCodes
+    Me
+    Invite
+    TopupInfo
+    Redeem
+    Sessions
+    EndSession(bool)
+    EndOthers
+    NewPassword
 }
 
 /// A request in flight, kept so it can be sent again with a fresh token.
@@ -47,12 +68,14 @@ pub struct Call {
     pub method: str
     pub url: str
     pub body: str
+    /// Token of the identity check, for the few changes that need one.
+    pub proof: str
     pub again: bool
 }
 
 priv fn is_list(ask: Ask) -> bool {
     match ask {
-        .Keys | .Channels | .Logs | .Stat => true,
+        .Keys | .Channels | .Logs | .Stat | .Users | .Groups | .Codes | .Me | .Sessions => true,
         _ => false,
     }
 }
@@ -65,7 +88,9 @@ priv fn send(mut s: State, ask: Ask, method: str, url: str, body: str, mut cmds:
             if s.calls[i].ask == ask { let _ = try s.calls.swap_remove(i) } else { i += 1 }
         }
     }
-    start_call(mut s, Call { id: 0, ask, method: method.clone(), url: url.clone(), body: body.clone(), again: false }, mut cmds)
+    let proof = s.proof_token.clone()
+    s.proof_token = ""
+    start_call(mut s, Call { id: 0, ask, method: method.clone(), url: url.clone(), body: body.clone(), proof, again: false }, mut cmds)
 }
 
 priv fn start_call(mut s: State, move c: Call, mut cmds: web.Cmds<Msg>) {
@@ -77,6 +102,7 @@ priv fn start_call(mut s: State, move c: Call, mut cmds: web.Cmds<Msg>) {
         req.header("Authorization", "Bearer ${s.token}")
         req.header("New-Api-User", "${s.user.id}")
     }
+    if !c.proof.is_empty() { req.header("X-Security-Proof", c.proof) }
     req.body = c.body.clone()
     cmds.fetch(c.id, req)
     s.calls.push(move c)
@@ -105,7 +131,7 @@ priv fn visit(mut s: State, to: Route, mut cmds: web.Cmds<Msg>) {
     let next = to
     if s.auth == Auth.In {
         if to == Route.SignIn || to == Route.SignUp || to == Route.Setup { next = s.home() }
-        if to == Route.Channels && !s.is_admin() { next = .Keys }
+        if is_admin_page(to) && !s.is_admin() { next = .Keys }
     } else if !is_public(to) {
         next = .SignIn
         s.after = to
@@ -126,6 +152,9 @@ priv fn go(mut s: State, to: Route, mut cmds: web.Cmds<Msg>) {
     visit(mut s, to, mut cmds)
     cmds.push_state(route_path(s.route))
 }
+
+/// Sort names of the user list, by column number.
+priv const USER_SORT_KEYS: [str; 5] = ["id", "username", "quota", "group", "created_at"]
 
 priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
     cmds.clock(CLOCK_ID)
@@ -162,6 +191,39 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
             let base = if s.is_admin() && !s.log.mine { "/api/log" } else { "/api/log/self" }
             send(mut s, .Logs, "GET", "$base/?$page&$query", "", mut cmds)
             send(mut s, .Stat, "GET", "$base/stat?$query", "", mut cmds)
+        }
+        .Users => {
+            s.loading = true
+            let out = "/api/user/?$page"
+            let word = s.user_word.trim()
+            if !word.is_empty() || !s.user_group.is_empty() || s.user_role >= 0 || s.user_status != 0 {
+                out = "/api/user/search?$page&keyword=${web.percent_encode(word)}&group=${web.percent_encode(s.user_group)}"
+                if s.user_role >= 0 { out.push("&role=${s.user_role}") }
+                if s.user_status != 0 { out.push("&status=${s.user_status}") }
+            }
+            if s.user_sort is .Some(n) {
+                out.push("&sort_by=${USER_SORT_KEYS[n.to_u64()]}&sort_order=${if s.user_sort_up { "asc" } else { "desc" }}")
+            }
+            send(mut s, .Users, "GET", out, "", mut cmds)
+            if s.groups.len() < 2 { send(mut s, .Groups, "GET", "/api/group/", "", mut cmds) }
+        }
+        .Profile => send(mut s, .Me, "GET", "/api/user/self", "", mut cmds),
+        .Wallet => {
+            send(mut s, .Me, "GET", "/api/user/self", "", mut cmds)
+            send(mut s, .Invite, "GET", "/api/user/aff", "", mut cmds)
+            send(mut s, .TopupInfo, "GET", "/api/user/topup/info", "", mut cmds)
+        }
+        .Security => send(mut s, .Sessions, "GET", "/api/user/sessions", "", mut cmds),
+        .Codes => {
+            s.loading = true
+            let word = web.percent_encode(s.code_word.trim())
+            let status = match s.code_status {
+                0 => "",
+                4 => "&status=expired",
+                n => "&status=$n",
+            }
+            let path = if word.is_empty() && status.is_empty() { "/api/redemption/" } else { "/api/redemption/search" }
+            send(mut s, .Codes, "GET", "$path?$page&keyword=$word$status", "", mut cmds)
         }
         _ => {},
     }
@@ -226,14 +288,38 @@ pub fn State.field_text(s: State, field: Field) -> str {
         .LogUser => s.log.user.clone(),
         .LogChannel => s.log.channel.clone(),
         .LogRequest => s.log.request.clone(),
+        .FilterUser => s.user_word.clone(),
+        .UserName => s.user_form.name.clone(),
+        .UserShown => s.user_form.shown.clone(),
+        .UserPassword => s.user_form.password.clone(),
+        .UserRemark => s.user_form.remark.clone(),
+        .ProofPassword => s.proof_password.clone(),
+        .QuotaAmount => s.quota_form.amount.clone(),
+        .FilterCode => s.code_word.clone(),
+        .CodeName => s.code_form.name.clone(),
+        .CodeQuota => s.code_form.quota.clone(),
+        .CodeCount => s.code_form.count.clone(),
+        .RedeemCode => s.redeem_text.clone(),
+        .OldPassword => s.old_password.clone(),
     }
 }
 
 priv fn typed(mut s: State, field: Field, move text: str, mut cmds: web.Cmds<Msg>) {
     match field {
         .Username => s.username = text,
-        .Password => s.password = text,
-        .Password2 => s.password2 = text,
+        .Password => {
+            s.password = text
+            s.password_error = ""
+        }
+        .Password2 => {
+            s.password2 = text
+            s.password_error = ""
+        }
+        .OldPassword => {
+            s.old_password = text
+            s.password_error = ""
+        }
+        .RedeemCode => s.redeem_text = text,
         .KeyName => {
             s.key_form.name = text
             s.key_form.name_error = ""
@@ -290,6 +376,38 @@ priv fn typed(mut s: State, field: Field, move text: str, mut cmds: web.Cmds<Msg
         .LogUser => s.log.user = text,
         .LogChannel => s.log.channel = text,
         .LogRequest => s.log.request = text,
+        .FilterUser => {
+            s.user_word = text
+            cmds.timeout(TIMER_SEARCH, 350)
+        }
+        .UserName => {
+            s.user_form.name = text
+            s.user_form.name_error = ""
+        }
+        .UserShown => s.user_form.shown = text,
+        .UserPassword => {
+            s.user_form.password = text
+            s.user_form.password_error = ""
+        }
+        .UserRemark => s.user_form.remark = text,
+        .ProofPassword => s.proof_password = text,
+        .QuotaAmount => s.quota_form.amount = text,
+        .FilterCode => {
+            s.code_word = text
+            cmds.timeout(TIMER_SEARCH, 350)
+        }
+        .CodeName => {
+            s.code_form.name = text
+            s.code_form.name_error = ""
+        }
+        .CodeQuota => {
+            s.code_form.quota = text
+            s.code_form.quota_error = ""
+        }
+        .CodeCount => {
+            s.code_form.count = text
+            s.code_form.count_error = ""
+        }
     }
 }
 
@@ -356,9 +474,10 @@ priv fn signed_out(mut s: State, mut cmds: web.Cmds<Msg>) {
     let thin = s.narrow
     let toast_id = s.toast.id
     let last = s.last_call
+    let origin = s.origin.clone()
     let now = s.now
     let tz = s.tz_min
-    s = State { route: here, auth: .Out, mobile: phone, narrow: thin, last_call: last, now, tz_min: tz }
+    s = State { route: here, auth: .Out, mobile: phone, narrow: thin, last_call: last, now, tz_min: tz, origin }
     s.toast.id = toast_id
     visit(mut s, here, mut cmds)
     cmds.replace_state(route_path(s.route))
@@ -499,6 +618,156 @@ priv fn save_channel(mut s: State, mut cmds: web.Cmds<Msg>) {
     }
 }
 
+// ── Own account ──────────────────────────────────────────────────────────────
+
+priv fn save_password(mut s: State, mut cmds: web.Cmds<Msg>) {
+    if s.busy { return }
+    let n = strength(s.password).count
+    let (part, problem) = if s.old_password.is_empty() { (0u32, "Please enter your current password") }
+        else if n < 8 || n > 128 { (1u32, "Password must contain between 8 and 128 characters.") }
+        else if s.password == s.old_password { (1u32, "New password must be different from current password") }
+        else if s.password != s.password2 { (2u32, "Passwords do not match") }
+        else { (0u32, "") }
+    s.password_part = part
+    if !problem.is_empty() {
+        s.password_error = problem
+        return
+    }
+    s.busy = true
+    let body = json_object([("password", json_text(s.password)), ("original_password", json_text(s.old_password))])
+    send(mut s, .NewPassword, "PUT", "/api/user/self", body, mut cmds)
+}
+
+priv fn forget_passwords(mut s: State) {
+    s.password = ""
+    s.password2 = ""
+    s.old_password = ""
+    s.password_error = ""
+}
+
+// ── Users ────────────────────────────────────────────────────────────────────
+
+/// Opens the identity check; `submit_proof` then makes the change.
+priv fn ask_proof(mut s: State, p: Proof, mut cmds: web.Cmds<Msg>) {
+    s.menu = .None
+    s.busy = false
+    s.proof = p
+    s.proof_password = ""
+    s.dialog = .Verify
+    cmds.focus_sel("#proof")
+}
+
+priv fn submit_proof(mut s: State, mut cmds: web.Cmds<Msg>) {
+    if s.busy || s.proof_password.is_empty() { return }
+    let (scope, context) = match s.proof {
+        .None => return,
+        .Manage(id, act) => ("admin.user.manage", "{\"user_id\":$id,\"action\":\"${act.word()}\"}"),
+        .DeleteUser(id) => ("admin.user.delete", "{\"user_id\":$id}"),
+        .SaveUser(id) => ("admin.user.update", "{\"user_id\":$id}"),
+        .AddAdmin => ("admin.user.create", "{\"role\":$ROLE_ADMIN}"),
+    }
+    s.busy = true
+    let body = json_object([
+        ("method", "\"password\""), ("scope", json_text(scope)), ("context", context), ("password", json_text(s.proof_password)),
+    ])
+    send(mut s, .Proved, "POST", "/api/verify", body, mut cmds)
+}
+
+/// The change the identity check was for.
+priv fn proved(mut s: State, mut cmds: web.Cmds<Msg>) {
+    match s.proof {
+        .None => s.busy = false,
+        .Manage(id, act) => send(mut s, .Acted(act), "POST", "/api/user/manage", "{\"id\":$id,\"action\":\"${act.word()}\"}", mut cmds),
+        .DeleteUser(id) => send(mut s, .DropUser, "POST", "/api/user/$id/delete", "", mut cmds),
+        .SaveUser(id) => send_user(mut s, id, mut cmds),
+        .AddAdmin => send_user(mut s, 0, mut cmds),
+    }
+}
+
+priv fn save_user(mut s: State, mut cmds: web.Cmds<Msg>) {
+    let .User(id) = s.sheet else { return }
+    if s.busy { return }
+    let ok = true
+    if s.user_form.name.trim().is_empty() {
+        s.user_form.name_error = "Username is required"
+        ok = false
+    }
+    let n = strength(s.user_form.password).count
+    if (id == 0 || n > 0) && (n < 8 || n > 128) {
+        s.user_form.password_error = "Password must contain between 8 and 128 characters."
+        ok = false
+    }
+    if !ok { return }
+    if id != 0 && n > 0 {
+        ask_proof(mut s, .SaveUser(id), mut cmds)
+    } else if id == 0 && s.user_form.role >= ROLE_ADMIN {
+        ask_proof(mut s, .AddAdmin, mut cmds)
+    } else {
+        s.busy = true
+        send_user(mut s, id, mut cmds)
+    }
+}
+
+priv fn send_user(mut s: State, id: i64, mut cmds: web.Cmds<Msg>) {
+    let f = s.user_form
+    let name = f.name.trim()
+    let shown = if f.shown.trim().is_empty() { name } else { f.shown.trim() }
+    let fields: Vec<(str, str)> = [("username", json_text(name)), ("display_name", json_text(shown))]
+    if !f.password.is_empty() { fields.push(("password", json_text(f.password))) }
+    if id == 0 {
+        fields.push(("role", "${f.role}"))
+    } else {
+        fields.push(("id", "$id"))
+        fields.push(("group", json_text(f.group)))
+        fields.push(("remark", json_text(f.remark)))
+    }
+    send(mut s, .SaveUser(id), if id == 0 { "POST" } else { "PUT" }, "/api/user/", json_object(fields), mut cmds)
+}
+
+priv fn submit_quota(mut s: State, mut cmds: web.Cmds<Msg>) {
+    let .AdjustQuota(id) = s.dialog else { return }
+    if s.busy { return }
+    let amount = s.quota_form.amount.trim()
+    let value = if amount.is_empty() && s.quota_form.mode == 2 { 0 } else { parse_dollars(amount) ?? return }
+    if value == 0 && s.quota_form.mode != 2 { return }
+    let mode = match s.quota_form.mode {
+        0 => "add",
+        1 => "subtract",
+        _ => "override",
+    }
+    s.busy = true
+    send(mut s, .Quota(id), "POST", "/api/user/manage", "{\"id\":$id,\"action\":\"add_quota\",\"mode\":\"$mode\",\"value\":$value}", mut cmds)
+}
+
+// ── Redemption codes ─────────────────────────────────────────────────────────
+
+priv fn save_code(mut s: State, mut cmds: web.Cmds<Msg>) {
+    let .Code(id) = s.sheet else { return }
+    if s.busy { return }
+    let ok = true
+    let name = s.code_form.name.trim()
+    if name.is_empty() || name.char_count() > 20 {
+        s.code_form.name_error = "Name must be between 1 and 20 characters"
+        ok = false
+    }
+    let quota = parse_dollars(s.code_form.quota) ?? 0
+    if quota <= 0 {
+        s.code_form.quota_error = "Please enter a valid amount"
+        ok = false
+    }
+    let count = std.num.parse_i64(s.code_form.count.trim()) ?? 0
+    if id == 0 && (count < 1 || count > 100) {
+        s.code_form.count_error = "Count must be between 1 and 100"
+        ok = false
+    }
+    if !ok { return }
+    s.busy = true
+    let body = json_object([
+        ("id", "$id"), ("name", json_text(name)), ("quota", "$quota"), ("count", "$count"), ("expired_time", "${s.code_form.expires_at}"),
+    ])
+    send(mut s, .SaveCode(id), if id == 0 { "POST" } else { "PUT" }, "/api/redemption/", body, mut cmds)
+}
+
 // ── Events ───────────────────────────────────────────────────────────────────
 
 priv fn menu_selector(m: Menu) -> str {
@@ -512,6 +781,15 @@ priv fn menu_selector(m: Menu) -> str {
         .ChannelStatus => "#menu-channel-status",
         .ChannelSort => "#menu-sort",
         .LogType => "#menu-log-type",
+        .UserRow(id) => "#menu-user-$id",
+        .UserStatus => "#menu-user-status",
+        .UserRole => "#menu-user-role",
+        .UserGroup => "#menu-user-group",
+        .UserSort(n) => "#menu-user-sort-$n",
+        .FormRole => "#menu-form-role",
+        .FormGroup => "#menu-form-group",
+        .CodeRow(id) => "#menu-code-$id",
+        .CodeStatus => "#menu-code-status",
     }
 }
 
@@ -692,14 +970,27 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             s.dialog = d
             cmds.focus_sel("#confirm-delete")
         }
-        .CloseDialog => s.dialog = .None,
+        .CloseDialog => {
+            forget_passwords(mut s)
+            s.dialog = .None
+            s.busy = false
+        }
         .ConfirmDelete => {
             if s.busy { return false }
             s.busy = true
             match s.dialog {
                 .DeleteKey(id) => send(mut s, .DropKey, "DELETE", "/api/token/$id/", "", mut cmds),
                 .DeleteChannel(id) => send(mut s, .DropChannel, "DELETE", "/api/channel/$id/", "", mut cmds),
-                .None => s.busy = false,
+                .DeleteUser(id) => ask_proof(mut s, .DeleteUser(id), mut cmds),
+                .DeleteCode(id) => send(mut s, .DropCode, "POST", "/api/redemption/$id/delete", "", mut cmds),
+                .ClearCodes => send(mut s, .DropDeadCodes, "POST", "/api/redemption/invalid/clear", "", mut cmds),
+                .EndSession(i) => {
+                    let sid = s.sessions[i].sid.clone()
+                    let mine = s.sessions[i].current
+                    send(mut s, .EndSession(mine), "POST", "/api/user/sessions/$sid/revoke", "", mut cmds)
+                }
+                .EndOthers => send(mut s, .EndOthers, "POST", "/api/user/sessions/revoke-others", "", mut cmds),
+                .AdjustQuota(_) | .Verify | .ChangePassword | .None => s.busy = false,
             }
         }
         .LogMine(on) => {
@@ -725,8 +1016,110 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
         }
         .ToggleFilters => s.filters_open = !s.filters_open,
         .HideNames => s.hide_names = !s.hide_names,
+        .PickUserStatus(n) => {
+            s.user_status = if s.user_status == n { 0 } else { n }
+            reload_first(mut s, mut cmds)
+        }
+        .PickUserRole(n) => {
+            s.user_role = if s.user_role == n { -1 } else { n }
+            reload_first(mut s, mut cmds)
+        }
+        .PickUserGroup(i) => {
+            let name = s.groups[i].clone()
+            s.user_group = if s.user_group == name { "" } else { name }
+            reload_first(mut s, mut cmds)
+        }
+        .SortUsers(n, up) => {
+            s.user_sort = .Some(n)
+            s.user_sort_up = up
+            reload_first(mut s, mut cmds)
+        }
+        .UserFormRole(n) => {
+            s.menu = .None
+            s.user_form.role = n
+        }
+        .UserFormGroup(i) => {
+            s.menu = .None
+            s.user_form.group = s.groups[i].clone()
+        }
+        .SaveUser => {
+            cmds.prevent_default()
+            save_user(mut s, mut cmds)
+        }
+        .AskProof(p) => ask_proof(mut s, p, mut cmds),
+        .SubmitProof => {
+            cmds.prevent_default()
+            submit_proof(mut s, mut cmds)
+        }
+        .OpenQuota(id) => {
+            s.quota_form = QuotaForm {}
+            s.dialog = .AdjustQuota(id)
+            cmds.focus_sel("#amount")
+        }
+        .QuotaMode(n) => s.quota_form = QuotaForm { mode: n },
+        .SubmitQuota => submit_quota(mut s, mut cmds),
+        .PickCodeStatus(n) => {
+            s.code_status = if s.code_status == n { 0 } else { n }
+            reload_first(mut s, mut cmds)
+        }
+        .CodeCopy(id) => {
+            for c in s.codes { if c.id == id { cmds.clipboard_write(c.key) } }
+            s.copied = id
+            cmds.timeout(TIMER_COPIED, 2000)
+            toast(mut s, true, "Copied to clipboard", mut cmds)
+        }
+        .CodeStatus(id) => {
+            s.menu = .None
+            let to: i64 = 1
+            for c in s.codes { if c.id == id && c.status == 1 { to = 2 } }
+            send(mut s, .CodeStatus(to), "PUT", "/api/redemption/?status_only=true", "{\"id\":$id,\"status\":$to}", mut cmds)
+        }
+        .CodeExpiry(days) => s.code_form.expires_at = if days == 0 { 0 } else { s.now + days * 86_400 },
+        .Redeem => {
+            cmds.prevent_default()
+            if s.busy { return false }
+            let key = s.redeem_text.trim()
+            if key.is_empty() {
+                toast(mut s, false, "Please enter a redemption code", mut cmds)
+                return true
+            }
+            s.busy = true
+            send(mut s, .Redeem, "POST", "/api/user/topup", json_object([("key", json_text(key))]), mut cmds)
+        }
+        .CopyInvite => {
+            cmds.clipboard_write(s.invite_link())
+            toast(mut s, true, "Copied to clipboard", mut cmds)
+        }
+        .CopyUserId => {
+            cmds.clipboard_write("${s.user.id}")
+            toast(mut s, true, "Copied to clipboard", mut cmds)
+        }
+        .OpenPassword => {
+            forget_passwords(mut s)
+            s.show_password = false
+            s.dialog = .ChangePassword
+            cmds.focus_sel("#originalPassword")
+        }
+        .SavePassword => {
+            cmds.prevent_default()
+            save_password(mut s, mut cmds)
+        }
+        .SaveCode => {
+            cmds.prevent_default()
+            save_code(mut s, mut cmds)
+        }
     }
     true
+}
+
+priv fn fill_user(mut f: UserForm, u: UserRow) {
+    f.name = u.username.clone()
+    f.shown = u.display_name.clone()
+    f.remark = u.remark.clone()
+    f.email = u.email.clone()
+    f.group = u.group.clone()
+    f.role = u.role
+    f.quota = u.quota
 }
 
 priv fn open_sheet(mut s: State, sheet: Sheet, mut cmds: web.Cmds<Msg>) {
@@ -751,6 +1144,24 @@ priv fn open_sheet(mut s: State, sheet: Sheet, mut cmds: web.Cmds<Msg>) {
                 s.channel_form = ChannelForm {}
             }
             cmds.focus_sel("[role=dialog]")
+        }
+        .User(id) => {
+            s.user_form = UserForm {}
+            s.show_password = false
+            for u in s.users { if u.id == id { fill_user(mut s.user_form, u) } }
+            // The list leaves the remark out, and its balance may be old.
+            if id != 0 { send(mut s, .UserInfo, "GET", "/api/user/$id", "", mut cmds) }
+            cmds.focus_sel(if id == 0 { "#username" } else { "#display_name" })
+        }
+        .Code(id) => {
+            s.code_form = CodeForm {}
+            for c in s.codes {
+                if c.id == id {
+                    let quota = trim_decimal(c.quota.to_f64() / QUOTA_PER_UNIT.to_f64(), 6)
+                    s.code_form = CodeForm { name: c.name.clone(), quota, expires_at: c.expired_time }
+                }
+            }
+            cmds.focus_sel("#name")
         }
         .None => {},
     }
@@ -790,6 +1201,7 @@ pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool 
                 s.menu = .None
             } else if s.dialog != Dialog.None {
                 s.dialog = .None
+                s.busy = false
             } else if s.sheet != Sheet.None {
                 s.sheet = .None
                 s.busy = false
@@ -984,6 +1396,135 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
         }
         .ChannelStep => {
             if worked(mut s, r, "Channel updated successfully", mut cmds) { load(mut s, mut cmds) }
+        }
+        .Me => {
+            if (std.json.decode<MeReply>(body) ?? MeReply {}).data is .Some(me) { s.user = me.clone() }
+        }
+        .Invite => s.invite = (std.json.decode<TextReply>(body) ?? TextReply {}).data,
+        .TopupInfo => s.can_redeem = (std.json.decode<TopupReply>(body) ?? TopupReply {}).data.enable_redemption,
+        .Redeem => {
+            let added = (std.json.decode<CountReply>(body) ?? CountReply {}).data
+            if worked(mut s, r, "Redemption successful! Added: $$${dollars(added, 4)}", mut cmds) {
+                s.redeem_text = ""
+                send(mut s, .Me, "GET", "/api/user/self", "", mut cmds)
+            }
+        }
+        .Sessions => {
+            let got = std.json.decode<SessionsReply>(body) ?? SessionsReply { message: r.message.clone() }
+            if got.success { s.sessions = got.data.clone() } else { toast(mut s, false, got.message, mut cmds) }
+        }
+        .EndSession(mine) => {
+            let ok = worked(mut s, r, "Session signed out", mut cmds)
+            s.dialog = .None
+            if ok && mine {
+                signed_out(mut s, mut cmds)
+            } else if ok {
+                load(mut s, mut cmds)
+            }
+        }
+        .EndOthers => {
+            let ok = worked(mut s, r, "Other sessions signed out", mut cmds)
+            s.dialog = .None
+            if ok { load(mut s, mut cmds) }
+        }
+        .NewPassword => {
+            if worked(mut s, r, "Password changed successfully", mut cmds) {
+                s.dialog = .None
+                forget_passwords(mut s)
+                load(mut s, mut cmds)
+            }
+        }
+        .Users => {
+            s.loading = false
+            let got = std.json.decode<UsersReply>(body) ?? UsersReply { message: r.message.clone() }
+            if got.data is .Some(page) {
+                s.paging.total = page.total
+                s.users = page.items.clone()
+            } else {
+                toast(mut s, false, got.message, mut cmds)
+            }
+        }
+        .Groups => {
+            let got = std.json.decode<TextsReply>(body) ?? TextsReply {}
+            if got.success { s.groups = got.data.clone() }
+        }
+        .UserInfo => {
+            let got = (std.json.decode<UserReply>(body) ?? UserReply {}).data
+            if got is .Some(u) && s.sheet == Sheet.User(u.id) { fill_user(mut s.user_form, u) }
+        }
+        .SaveUser(id) => {
+            if worked(mut s, r, if id == 0 { "User created successfully" } else { "User updated successfully" }, mut cmds) {
+                s.sheet = .None
+                load(mut s, mut cmds)
+            }
+        }
+        .Proved => {
+            let got = (std.json.decode<ProofReply>(body) ?? ProofReply {}).data
+            if s.dialog != Dialog.Verify { return }
+            if got is .Some(proof) {
+                s.proof_token = proof.proof_token.clone()
+                s.proof_password = ""
+                s.dialog = .None
+                proved(mut s, mut cmds)
+            } else {
+                s.busy = false
+                toast(mut s, false, r.message, mut cmds)
+            }
+        }
+        .Acted(act) => {
+            let done = match act {
+                .Enable => "User enabled successfully",
+                .Disable => "User disabled successfully",
+                .Promote => "User promoted to admin successfully",
+                .Demote => "User demoted to regular user successfully",
+            }
+            if worked(mut s, r, done, mut cmds) { load(mut s, mut cmds) }
+        }
+        .DropUser => {
+            if worked(mut s, r, "User deleted successfully", mut cmds) { load(mut s, mut cmds) }
+        }
+        .Quota(id) => {
+            if worked(mut s, r, "Quota adjusted successfully", mut cmds) {
+                s.dialog = .None
+                send(mut s, .UserInfo, "GET", "/api/user/$id", "", mut cmds)
+                load(mut s, mut cmds)
+            }
+        }
+        .Codes => {
+            s.loading = false
+            let got = std.json.decode<CodesReply>(body) ?? CodesReply { message: r.message.clone() }
+            if got.data is .Some(page) {
+                s.paging.total = page.total
+                s.codes = page.items.clone()
+            } else {
+                toast(mut s, false, got.message, mut cmds)
+            }
+        }
+        .SaveCode(id) => {
+            let made = (std.json.decode<TextsReply>(body) ?? TextsReply {}).data.len()
+            let done = if id != 0 { "Redemption code updated successfully" }
+                else if made > 1 { "Successfully created $made redemption codes" }
+                else { "Redemption code(s) created successfully" }
+            if worked(mut s, r, done, mut cmds) {
+                s.sheet = .None
+                load(mut s, mut cmds)
+            }
+        }
+        .CodeStatus(to) => {
+            if worked(mut s, r, if to == 1 { "Redemption code enabled successfully" } else { "Redemption code disabled successfully" }, mut cmds) {
+                load(mut s, mut cmds)
+            }
+        }
+        .DropCode => {
+            let ok = worked(mut s, r, "Redemption code deleted successfully", mut cmds)
+            s.dialog = .None
+            if ok { load(mut s, mut cmds) }
+        }
+        .DropDeadCodes => {
+            let n = (std.json.decode<CountReply>(body) ?? CountReply {}).data
+            let ok = worked(mut s, r, "Successfully deleted $n invalid redemption codes", mut cmds)
+            s.dialog = .None
+            if ok { load(mut s, mut cmds) }
         }
         .DropChannel => {
             let ok = worked(mut s, r, "Channel deleted successfully", mut cmds)

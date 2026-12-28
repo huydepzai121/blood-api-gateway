@@ -669,7 +669,7 @@ priv fn channel_table(s: State, mut v: web.View<Msg>) {
     }
 }
 
-priv fn plain_th(name: str, mut v: web.View<Msg>) {
+pub fn plain_th(name: str, mut v: web.View<Msg>) {
     v.th { v =>
         v.class(TH)
         v.attr("data-slot", "table-head")

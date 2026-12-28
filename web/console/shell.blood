@@ -45,6 +45,11 @@ priv fn draw_shell(s: State, mut v: web.View<Msg>) {
                             .Keys => draw_keys(s, mut v),
                             .Logs => draw_logs(s, mut v),
                             .Channels => draw_channels(s, mut v),
+                            .Users => draw_users(s, mut v),
+                            .Codes => draw_codes(s, mut v),
+                            .Wallet => draw_wallet(s, mut v),
+                            .Profile => draw_profile(s, mut v),
+                            .Security => draw_security(s, mut v),
                             .About => draw_about(mut v),
                             _ => draw_later(s, mut v),
                         }
@@ -65,11 +70,21 @@ priv fn draw_layers(s: State, mut v: web.View<Msg>) {
         .Key(id) => draw_key_sheet(s, id, mut v),
         .PickProvider => draw_picker(s, mut v),
         .Channel(id) => draw_channel_sheet(s, id, mut v),
+        .User(id) => draw_user_sheet(s, id, mut v),
+        .Code(id) => draw_code_sheet(s, id, mut v),
     }
     match s.dialog {
         .None => {},
         .DeleteKey(id) => draw_delete_key(s, id, mut v),
         .DeleteChannel(id) => draw_delete_channel(s, id, mut v),
+        .DeleteUser(id) => draw_delete_user(s, id, mut v),
+        .DeleteCode(id) => draw_delete_code(s, id, mut v),
+        .ClearCodes => draw_clear_codes(s, mut v),
+        .AdjustQuota(_) => draw_quota(s, mut v),
+        .Verify => draw_verify(s, mut v),
+        .EndSession(i) => draw_end_session(s, i, mut v),
+        .EndOthers => confirm_dialog(s, "Sign out other sessions?", "Every other device will lose access immediately. This device will remain signed in.", "Sign out others", mut v),
+        .ChangePassword => draw_change_password(s, mut v),
     }
     if s.menu != Menu.None {
         menu_backdrop(mut v)
@@ -83,6 +98,15 @@ priv fn draw_layers(s: State, mut v: web.View<Msg>) {
             .ChannelStatus => draw_channel_statuses(s, mut v),
             .ChannelSort => draw_channel_sorts(s, mut v),
             .LogType => draw_log_types(s, mut v),
+            .UserRow(id) => draw_user_menu(s, id, mut v),
+            .UserStatus => draw_user_statuses(s, mut v),
+            .UserRole => draw_user_roles(s, mut v),
+            .UserGroup => draw_user_groups(s, mut v),
+            .UserSort(n) => draw_user_sorts(s, n, mut v),
+            .FormRole => draw_form_roles(s, mut v),
+            .FormGroup => draw_form_groups(s, mut v),
+            .CodeRow(id) => draw_code_menu(s, id, mut v),
+            .CodeStatus => draw_code_statuses(s, mut v),
         }
     }
 }
@@ -413,9 +437,9 @@ priv fn draw_account_menu(s: State, mut v: web.View<Msg>) {
                 }
             }
             menu_line(mut v)
-            menu_row(.Unavailable, "user", "Profile", false, mut v)
-            menu_row(.Unavailable, "shield-check", "Security & Access", false, mut v)
-            menu_row(.Unavailable, "wallet", "Wallet", false, mut v)
+            menu_row(.Go(.Profile), "user", "Profile", false, mut v)
+            menu_row(.Go(.Security), "shield-check", "Security & Access", false, mut v)
+            menu_row(.Go(.Wallet), "wallet", "Wallet", false, mut v)
             if s.is_admin() {
                 menu_row(.Unavailable, "settings", "System Settings", false, mut v)
             }
@@ -449,7 +473,7 @@ priv fn draw_page_sizes(s: State, mut v: web.View<Msg>) {
 
 priv const PAGE_SIZES: [i64; 6] = [10, 20, 30, 40, 50, 100]
 
-priv fn role_name(role: i64) -> str {
+pub fn role_name(role: i64) -> str {
     if role >= 100 { "Super Admin" } else if role >= ROLE_ADMIN { "Admin" } else { "User" }
 }
 
@@ -465,7 +489,7 @@ priv fn draw_later(s: State, mut v: web.View<Msg>) {
     }
 }
 
-priv fn page_heading(title: str, mut v: web.View<Msg>) {
+pub fn page_heading(title: str, mut v: web.View<Msg>) {
     box(mut v, "shrink-0 px-3 pt-3 pb-2.5 sm:px-4 sm:pt-5 sm:pb-3") { v =>
         box(mut v, TITLE_ROW) { v =>
             box(mut v, "min-w-0 flex-1") { v =>

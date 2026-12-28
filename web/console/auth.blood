@@ -152,7 +152,7 @@ priv fn text_field(s: State, field: Field, name: str, label: str, hint: str, com
     }
 }
 
-priv fn password_input(s: State, field: Field, name: str, hint: str, complete: str, mut v: web.View<Msg>) {
+pub fn password_input(s: State, field: Field, name: str, hint: str, complete: str, mut v: web.View<Msg>) {
     box(mut v, "relative rounded-md") { v =>
         v.input { v =>
             v.class(INPUT)
@@ -307,7 +307,7 @@ priv fn meter_text(score: u32) -> (str, str) {
     }
 }
 
-priv fn password_strength(text: str, mut v: web.View<Msg>) {
+pub fn password_strength(text: str, mut v: web.View<Msg>) {
     let p = strength(text)
     let ok = p.count >= 8 && p.count <= 128
     let (label, label_class) = meter_text(p.score)

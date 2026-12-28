@@ -54,7 +54,7 @@ pub fn list_users(query: str) -> http.Response needs { sql.Db } fails { sql.Erro
     let total = sql"SELECT count(*) FROM users $filter".scalar<i64>()?
     let rows = sql"SELECT ${sql.unsafe_raw(USER_COLUMNS)} FROM users $filter ORDER BY ${sql.unsafe_raw(order)} LIMIT ${page.size} OFFSET ${page.offset()}".query_as<User>()?
     let items: Vec<str> = []
-    for u in rows { items.push(u.admin_json("")) }
+    for u in rows { items.push(u.admin_json(remark_of(u.id))) }
     ok_data(page.json(total, items, ""))
 }
 
