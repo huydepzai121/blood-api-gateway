@@ -1,0 +1,252 @@
+/// Accounts as administrators see them, and what people change about their own account.
+namespace server
+
+/// New API's ceiling for a balance.
+priv const MAX_WALLET: i64 = 500_000_000_000_000
+
+priv fn User.admin_json(u: User, remark: str) -> str {
+    let out = "{\"id\":${u.id},\"username\":${jstr(u.username)},\"password\":\"\",\"original_password\":\"\",\"display_name\":${jstr(u.display_name)},"
+    out.push("\"role\":${u.role},\"status\":${u.status},\"email\":${jstr(u.email)},\"github_id\":\"\",\"discord_id\":\"\",\"oidc_id\":\"\",")
+    out.push("\"wechat_id\":\"\",\"telegram_id\":\"\",\"verification_code\":\"\",\"quota\":${u.quota},\"used_quota\":${u.used_quota},")
+    out.push("\"request_count\":${u.request_count},\"group\":${jstr(u.grp)},\"aff_code\":${jstr(u.aff_code)},\"aff_count\":0,\"aff_quota\":0,")
+    out.push("\"aff_history_quota\":0,\"inviter_id\":0,\"DeletedAt\":null,\"linux_do_id\":\"\",\"setting\":${jstr(u.setting)},")
+    if !remark.is_empty() { out.push("\"remark\":${jstr(remark)},") }
+    out.push("\"stripe_customer\":\"\",\"created_at\":${u.created_at},\"last_login_at\":${u.last_login_at}}")
+    out
+}
+
+priv fn remark_of(id: i64) -> str needs { sql.Db } {
+    let found: Option<str> = sql"SELECT remark FROM users WHERE id = $id".scalar_opt<str>() ?? .None
+    found ?? ""
+}
+
+/// The root account manages everyone; others only accounts below their own level.
+priv fn User.manages(me: User, role: i64) -> bool { me.role == ROLE_ROOT || me.role > role }
+
+pub fn list_users(query: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let page = Page.of(query)
+    let word = query_value(query, "keyword")
+    let group = query_value(query, "group")
+    let role = query_int(query, "role", -1)
+    let status = query_int(query, "status", 0)
+    let parts: Vec<sql.Query> = []
+    if !word.is_empty() {
+        let near = like_any(word)
+        let id = std.num.parse_i64(word) ?? -1
+        parts.push(sql"(id = $id OR username LIKE $near ESCAPE '!' OR email LIKE $near ESCAPE '!' OR display_name LIKE $near ESCAPE '!')")
+    }
+    if !group.is_empty() { parts.push(sql"\"group\" = $group") }
+    if role >= 0 { parts.push(sql"role = $role") }
+    if status > 0 { parts.push(sql"status = $status") }
+    // Deleted accounts are removed, so there are never any to list.
+    if status < 0 { parts.push(sql"0") }
+    let column = match query_value(query, "sort_by") {
+        "username" => "username",
+        "quota" => "quota",
+        "group" => "\"group\"",
+        "created_at" => "created_at",
+        "last_login_at" => "last_login_at",
+        _ => "id",
+    }
+    let way = if query_value(query, "sort_order") == "asc" { "ASC" } else { "DESC" }
+    let order = "$column $way, id DESC"
+    let filter = sql.where_all(parts)
+    let total = sql"SELECT count(*) FROM users $filter".scalar<i64>()?
+    let rows = sql"SELECT ${sql.unsafe_raw(USER_COLUMNS)} FROM users $filter ORDER BY ${sql.unsafe_raw(order)} LIMIT ${page.size} OFFSET ${page.offset()}".query_as<User>()?
+    let items: Vec<str> = []
+    for u in rows { items.push(u.admin_json("")) }
+    ok_data(page.json(total, items, ""))
+}
+
+pub fn show_user(me: User, id: i64) -> http.Response needs { sql.Db } {
+    let .Some(u) = User.find(id) else { return refuse("User does not exist") }
+    if !me.manages(u.role) { return refuse("No permission to access users of same or higher level") }
+    ok_data(u.admin_json(remark_of(id)))
+}
+
+@derive(std.Json)
+priv struct UserForm {
+    id: i64 = 0,
+    username: str = "",
+    password: str = "",
+    original_password: str = "",
+    display_name: str = "",
+    role: i64 = 0,
+    @std.Json(rename: "group") grp: str = "",
+    remark: str = "",
+}
+
+priv fn user_problem(name: str, shown: str, password: str) -> Option<str> {
+    if name.is_empty() { return .Some("Invalid parameters") }
+    if name.len() > 20 { return .Some("Username must be 1 to 20 characters") }
+    if shown.len() > 60 { return .Some("Display name is too long") }
+    if !password.is_empty() && (password.len() < 8 || password.len() > 128) { return .Some("Password must be 8 to 128 characters") }
+    .None
+}
+
+pub fn add_user(me: User, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let f = std.json.decode_bytes<UserForm>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    let name = f.username.trim().clone()
+    if f.password.is_empty() { return refuse("Invalid parameters") }
+    if user_problem(name, f.display_name, f.password) is .Some(why) { return refuse(why) }
+    if f.role != ROLE_USER && f.role != ROLE_ADMIN && f.role != ROLE_ROOT { return refuse("Invalid parameters") }
+    if f.role >= me.role { return refuse("Cannot create users with permission level equal to or higher than yourself") }
+    if f.role >= ROLE_ADMIN && missing_proof(req, "admin.user.create", ProofContext { role: f.role })? is .Some(no) { return no }
+    let taken = sql"SELECT count(*) FROM users WHERE username = $name".scalar<i64>()?
+    if taken > 0 { return refuse("Username already exists or has been deleted") }
+    let shown = if f.display_name.is_empty() { name.clone() } else { f.display_name.clone() }
+    let hash = hash_password(f.password)?
+    let _ = sql"INSERT INTO users(username, password, display_name, role, aff_code, created_at) VALUES($name, $hash, $shown, ${f.role}, ${random_text(4)}, ${now_s()})".exec()?
+    ok_empty()
+}
+
+pub fn update_user(me: User, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let f = std.json.decode_bytes<UserForm>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    let name = f.username.trim().clone()
+    let .Some(old) = User.find(f.id) else { return refuse("User does not exist") }
+    if user_problem(name, f.display_name, f.password) is .Some(why) { return refuse(why) }
+    if f.role != 0 && f.role != old.role { return refuse("Invalid parameters") }
+    if !me.manages(old.role) { return refuse("No permission to update users of same or higher permission level") }
+    let taken = sql"SELECT count(*) FROM users WHERE username = $name AND id <> ${old.id}".scalar<i64>()?
+    if taken > 0 { return refuse("Username already exists or has been deleted") }
+    if !f.password.is_empty() {
+        if missing_proof(req, "admin.user.update", ProofContext { user_id: old.id })? is .Some(no) { return no }
+        let hash = hash_password(f.password)?
+        let _ = sql"UPDATE users SET password = $hash WHERE id = ${old.id}".exec()?
+        let _ = sql"DELETE FROM auth_sessions WHERE user_id = ${old.id} AND access_hash <> ${session_hash(req)}".exec()?
+    }
+    let group = if f.grp.is_empty() { old.grp.clone() } else { f.grp.clone() }
+    let _ = sql"UPDATE users SET username = $name, display_name = ${f.display_name}, \"group\" = $group, remark = ${f.remark} WHERE id = ${old.id}".exec()?
+    ok_empty()
+}
+
+@derive(std.Json)
+priv struct ManageForm {
+    id: i64 = 0,
+    action: str = "",
+    value: i64 = 0,
+    mode: str = "",
+}
+
+pub fn manage_user(me: User, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let f = std.json.decode_bytes<ManageForm>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    let .Some(u) = User.find(f.id) else { return refuse("User does not exist") }
+    if !me.manages(u.role) { return refuse("No permission to update users of same or higher permission level") }
+    if f.action == "add_quota" { return adjust_quota(me, u, f.mode, f.value)? }
+    if f.action == "delete" { return delete_user(me, u.id, req)? }
+    let role = u.role
+    let status = u.status
+    match f.action {
+        "disable" => {
+            if u.role == ROLE_ROOT { return refuse("Cannot disable super administrator user") }
+            status = 2
+        }
+        "enable" => status = 1,
+        "promote" => {
+            if me.role != ROLE_ROOT { return refuse("Regular administrators cannot promote other users to administrator") }
+            if u.role >= ROLE_ADMIN { return refuse("This user is already an administrator") }
+            role = ROLE_ADMIN
+        }
+        "demote" => {
+            if u.role == ROLE_ROOT { return refuse("Cannot demote super administrator user") }
+            if u.role == ROLE_USER { return refuse("This user is already a common user") }
+            role = ROLE_USER
+        }
+        _ => return refuse("Invalid parameters"),
+    }
+    if missing_proof(req, "admin.user.manage", ProofContext { user_id: u.id, action: f.action.clone() })? is .Some(no) { return no }
+    let _ = sql"UPDATE users SET role = $role, status = $status WHERE id = ${u.id}".exec()?
+    if status != 1 || role < u.role {
+        let _ = sql"DELETE FROM auth_sessions WHERE user_id = ${u.id}".exec()?
+    }
+    ok_data("{\"role\":$role,\"status\":$status}")
+}
+
+priv fn adjust_quota(me: User, u: User, mode: str, value: i64) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if mode != "add" && mode != "subtract" && mode != "override" { return refuse("Invalid parameters") }
+    if mode != "override" && value <= 0 { return refuse("Quota change amount cannot be zero") }
+    if value > MAX_WALLET || value < -MAX_WALLET { return refuse("Quota value exceeds valid range") }
+    // The database does the sum, so a chat billed at the same moment is not lost.
+    let change = if mode == "subtract" { -value } else { value }
+    let fixed = mode == "override"
+    let changed = sql"UPDATE users SET quota = CASE WHEN $fixed THEN $change ELSE quota + $change END WHERE id = ${u.id} AND ($fixed OR abs(quota + $change) <= $MAX_WALLET)".exec()?
+    if changed != 1 { return refuse("Quota value exceeds valid range") }
+    let what = match mode {
+        "add" => "Increased user quota by $value",
+        "subtract" => "Decreased user quota by $value",
+        _ => "Set user quota to $value",
+    }
+    let other = "{\"admin_info\":{\"admin_id\":${me.id},\"admin_username\":${jstr(me.username)}}}"
+    note(u, LOG_TOPUP, what, other)?
+    ok_empty()
+}
+
+/// Adds a log line that is not about a model call.
+pub fn note(u: User, kind: i64, content: str, other: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = sql"INSERT INTO logs(user_id, created_at, type, content, username, other) VALUES(${u.id}, ${now_s()}, $kind, $content, ${u.username}, $other)".exec()?
+}
+
+/// Removes the account with its keys and sessions. Its log lines stay.
+pub fn delete_user(me: User, id: i64, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(u) = User.find(id) else { return refuse("User does not exist") }
+    if me.role <= u.role { return refuse("No permission to update users of same or higher permission level") }
+    if missing_proof(req, "admin.user.delete", ProofContext { user_id: id })? is .Some(no) { return no }
+    let _ = sql.tx_write<i64>({ mut tx: sql.Tx =>
+        let _ = tx.exec(sql"DELETE FROM auth_sessions WHERE user_id = $id")?
+        let _ = tx.exec(sql"DELETE FROM tokens WHERE user_id = $id")?
+        let _ = tx.exec(sql"DELETE FROM users WHERE id = $id")?
+        0
+    })?
+    ok_empty()
+}
+
+// ── Own account ──────────────────────────────────────────────────────────────
+
+/// `PUT /api/user/self`: a new password when one is given, otherwise the display name.
+pub fn update_self(me: User, req: http.Request) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let f = std.json.decode_bytes<UserForm>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    if user_problem(me.username, f.display_name, f.password) is .Some(why) { return refuse(why) }
+    if f.password.is_empty() {
+        if f.display_name.trim().is_empty() { return refuse("Invalid input") }
+        let _ = sql"UPDATE users SET display_name = ${f.display_name.trim()} WHERE id = ${me.id}".exec()?
+        return ok_empty()
+    }
+    if !password_matches(f.original_password, me.password) { return refuse("Current password is incorrect") }
+    if f.password == f.original_password { return refuse("The new password must differ from the current one") }
+    let hash = hash_password(f.password)?
+    let _ = sql"UPDATE users SET password = $hash WHERE id = ${me.id}".exec()?
+    let _ = sql"DELETE FROM auth_sessions WHERE user_id = ${me.id} AND access_hash <> ${session_hash(req)}".exec()?
+    ok_empty()
+}
+
+@derive(sql.Row)
+priv struct LoginRow { sid: str, access_hash: str, user_agent: str, created_at: i64, last_active_at: i64, expires_at: i64 }
+
+pub fn list_sessions(me: User, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let mine = session_hash(req)
+    let rows = sql"SELECT sid, access_hash, user_agent, created_at, last_active_at, expires_at FROM auth_sessions WHERE user_id = ${me.id} AND expires_at > ${now_s()} ORDER BY access_hash = $mine DESC, last_active_at DESC".query_as<LoginRow>()?
+    let items: Vec<str> = []
+    for s in rows {
+        let out = "{\"sid\":${jstr(s.sid)},\"current\":${s.access_hash == mine},\"login_method\":\"password\",\"ip\":\"\","
+        out.push("\"user_agent\":${jstr(s.user_agent)},\"created_at\":${s.created_at},\"last_active_at\":${s.last_active_at},\"expires_at\":${s.expires_at}}")
+        items.push(out)
+    }
+    ok_data(jlist(items))
+}
+
+pub fn end_session(me: User, sid: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let n = sql"DELETE FROM auth_sessions WHERE sid = $sid AND user_id = ${me.id}".exec()?
+    if n == 0 { refuse("Session not found") } else { ok_empty() }
+}
+
+pub fn end_other_sessions(me: User, req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let n = sql"DELETE FROM auth_sessions WHERE user_id = ${me.id} AND access_hash <> ${session_hash(req)}".exec()?
+    ok_data("{\"revoked\":$n}")
+}
+
+pub fn invite_code(me: User) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    if !me.aff_code.is_empty() { return ok_data(jstr(me.aff_code)) }
+    let code = random_text(4)
+    let _ = sql"UPDATE users SET aff_code = $code WHERE id = ${me.id}".exec()?
+    ok_data(jstr(code))
+}

@@ -51,6 +51,15 @@ pub fn answer(req: http.Request, path: str, web_dir: str, started: i64, rid: str
         "POST /api/token" => return add_token(user, req)?,
         "PUT /api/token" => return update_token(user, req, !query_value(query, "status_only").is_empty())?,
         "GET /api/log/self" => return list_logs(query, .Some(user.id))?,
+        "PUT /api/user/self" => return update_self(user, req)?,
+        "GET /api/user/aff" => return invite_code(user)?,
+        "GET /api/user/topup/info" => return topup_info(),
+        "POST /api/user/topup" => return redeem(user, req)?,
+        "GET /api/user/sessions" => return list_sessions(user, req)?,
+        "POST /api/user/sessions/revoke-others" => return end_other_sessions(user, req)?,
+        "GET /api/verify/methods" => return proof_methods(query),
+        "POST /api/verify" => return verify_person(user, req)?,
+        "GET /api/data/self" => return hourly(query, .Some(user.id), false)?,
         "GET /api/log/self/stat" => return log_stat(query, .Some(user.id))?,
         _ => {},
     }
@@ -64,19 +73,48 @@ pub fn answer(req: http.Request, path: str, web_dir: str, started: i64, rid: str
             return ok_data(t.json())
         }
     }
-    let admin_only = parts.len() >= 3 && (parts[2] == "channel" || parts[2] == "log" || parts[2] == "group")
+    if parts.len() >= 5 && parts[2] == "user" && parts[3] == "sessions" {
+        let sid = parts[4]
+        if route == "DELETE /api/user/sessions/$sid" || route == "POST /api/user/sessions/$sid/revoke" { return end_session(user, sid)? }
+    }
+    let admin_only = parts.len() >= 3 && match parts[2] {
+        "channel" | "log" | "group" | "user" | "redemption" | "data" | "option" => true,
+        _ => false,
+    }
     if admin_only && user.role < ROLE_ADMIN { return forbidden() }
     match route {
         "GET /api/group" => return ok_data("[\"default\",\"vip\",\"svip\"]"),
         "GET /api/log" => return list_logs(query, .None)?,
         "GET /api/log/stat" => return log_stat(query, .None)?,
         "GET /api/channel" | "GET /api/channel/search" => return list_channels(query)?,
+        "GET /api/user" | "GET /api/user/search" => return list_users(query)?,
+        "POST /api/user" => return add_user(user, req)?,
+        "PUT /api/user" => return update_user(user, req)?,
+        "POST /api/user/manage" => return manage_user(user, req)?,
+        "GET /api/redemption" | "GET /api/redemption/search" => return list_codes(query)?,
+        "POST /api/redemption" => return add_codes(user, req)?,
+        "PUT /api/redemption" => return update_code(req, !query_value(query, "status_only").is_empty())?,
+        "POST /api/redemption/batch" => return delete_codes(req)?,
+        "DELETE /api/redemption/invalid" | "POST /api/redemption/invalid/clear" => return delete_dead_codes()?,
+        "GET /api/data" => return hourly(query, .None, false)?,
+        "GET /api/data/users" => return hourly(query, .None, true)?,
+        "POST /api/option/payment_compliance" => return if user.role == ROLE_ROOT { confirm_terms(user, req)? } else { forbidden() },
         "POST /api/channel" => return add_channel(req)?,
         "PUT /api/channel" => return update_channel(req)?,
         _ => {},
     }
     if parts.len() == 5 && parts[2] == "channel" && route == "POST /api/channel/${parts[3]}/status" {
         return set_channel_status(id_of(parts[3]), req)?
+    }
+    if parts.len() >= 4 && (parts[2] == "user" || parts[2] == "redemption") {
+        let id = id_of(parts[3])
+        if route == "GET /api/user/$id" { return show_user(user, id) }
+        if route == "DELETE /api/user/$id" || route == "POST /api/user/$id/delete" { return delete_user(user, id, req)? }
+        if route == "DELETE /api/redemption/$id" || route == "POST /api/redemption/$id/delete" { return delete_code(id)? }
+        if route == "GET /api/redemption/$id" {
+            let .Some(c) = Code.find(id) else { return refuse("Redemption code not found") }
+            return ok_data(c.json())
+        }
     }
     if parts.len() == 4 && parts[2] == "channel" {
         let id = id_of(parts[3])

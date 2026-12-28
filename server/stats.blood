@@ -1,0 +1,32 @@
+/// Hourly usage for the dashboard, added up from the usage log.
+namespace server
+
+@derive(sql.Row)
+priv struct HourRow { username: str, model_name: str, hour: i64, count: i64, quota: i64, tokens: i64 }
+
+priv fn HourRow.json(h: HourRow, user_id: i64) -> str {
+    let out = "{\"id\":0,\"user_id\":$user_id,\"username\":${jstr(h.username)},\"model_name\":${jstr(h.model_name)},\"created_at\":${h.hour},"
+    out.push("\"use_group\":\"\",\"token_id\":0,\"channel_id\":0,\"node_name\":\"\",\"token_used\":${h.tokens},\"count\":${h.count},\"quota\":${h.quota},")
+    out.push("\"cache_read_tokens\":0,\"cache_creation_tokens\":0}")
+    out
+}
+
+priv const HOUR: str = "created_at - created_at % 3600"
+priv const SUMS: str = "count(*) AS count, coalesce(sum(quota), 0) AS quota, coalesce(sum(prompt_tokens + completion_tokens), 0) AS tokens"
+
+/// Usage per hour and model, of everyone or of `owner`; or per hour and user with `by_user`.
+pub fn hourly(query: str, owner: Option<i64>, by_user: bool) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let from = query_int(query, "start_timestamp", 0)
+    let to = query_int(query, "end_timestamp", 0)
+    let parts: Vec<sql.Query> = [sql"type = $LOG_CONSUME AND ${sql.unsafe_raw(HOUR)} >= $from AND ${sql.unsafe_raw(HOUR)} <= $to"]
+    if owner is .Some(id) { parts.push(sql"user_id = $id") }
+    let name = query_value(query, "username")
+    if !name.is_empty() && owner.is_none() { parts.push(sql"username = $name") }
+    let who = if by_user || owner.is_some() { "username" } else { "''" }
+    let what = if by_user { "''" } else { "model_name" }
+    let head = "$who AS username, $what AS model_name, $HOUR AS hour, $SUMS"
+    let rows = sql"SELECT ${sql.unsafe_raw(head)} FROM logs ${sql.where_all(parts)} GROUP BY 1, 2, 3 ORDER BY 3, 2, 1".query_as<HourRow>()?
+    let items: Vec<str> = []
+    for h in rows { items.push(h.json(owner ?? 0)) }
+    ok_data(jlist(items))
+}

@@ -1,0 +1,179 @@
+/// Redemption codes: administrators make them, people turn them into balance.
+namespace server
+
+pub const LOG_TOPUP: i64 = 1
+
+priv const CODE_COLUMNS: str = "id, user_id, key, status, name, quota, created_time, redeemed_time, used_user_id, expired_time"
+priv const CODE_UNUSED: i64 = 1
+priv const CODE_DISABLED: i64 = 2
+priv const CODE_USED: i64 = 3
+priv const NOT_AGREED: str = "Payment, redemption, subscription, and invitation reward features are disabled. The administrator must confirm compliance terms before enabling them."
+
+@derive(sql.Row)
+pub struct Code {
+    id: i64, user_id: i64, key: str, status: i64, name: str, quota: i64, created_time: i64, redeemed_time: i64,
+    used_user_id: i64, expired_time: i64,
+}
+
+@derive(std.Json)
+priv struct CodeForm {
+    id: i64 = 0,
+    name: str = "",
+    quota: i64 = 0,
+    count: i64 = 0,
+    status: i64 = 0,
+    expired_time: i64 = 0,
+}
+
+@derive(std.Json)
+priv struct RedeemForm { key: str = "" }
+
+@derive(std.Json)
+priv struct AgreeForm { confirmed: bool = false }
+
+@derive(std.Json)
+priv struct IdsForm { ids: Vec<i64> = [] }
+
+pub fn Code.json(c: Code) -> str {
+    let out = "{\"id\":${c.id},\"user_id\":${c.user_id},\"key\":${jstr(c.key)},\"status\":${c.status},\"name\":${jstr(c.name)},\"quota\":${c.quota},"
+    out.push("\"created_time\":${c.created_time},\"redeemed_time\":${c.redeemed_time},\"count\":0,\"used_user_id\":${c.used_user_id},")
+    out.push("\"DeletedAt\":null,\"expired_time\":${c.expired_time}}")
+    out
+}
+
+pub fn Code.find(id: i64) -> Option<Code> needs { sql.Db } {
+    sql"SELECT ${sql.unsafe_raw(CODE_COLUMNS)} FROM redemptions WHERE id = $id".query_opt<Code>() ?? .None
+}
+
+priv fn agreed() -> bool needs { sql.Db } { option_value("payment_setting.compliance_confirmed", "false") == "true" }
+
+/// The root user takes responsibility for the payment features, once for the whole system.
+pub fn confirm_terms(me: User, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let f = std.json.decode_bytes<AgreeForm>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    if !f.confirmed { return refuse("Please confirm the compliance statement") }
+    let now = now_s()
+    set_option("payment_setting.compliance_confirmed", "true")?
+    set_option("payment_setting.compliance_terms_version", "v1")?
+    set_option("payment_setting.compliance_confirmed_at", "$now")?
+    set_option("payment_setting.compliance_confirmed_by", "${me.id}")?
+    ok_data("{\"confirmed\":true,\"terms_version\":\"v1\",\"confirmed_at\":$now,\"confirmed_by\":${me.id}}")
+}
+
+pub fn topup_info() -> http.Response needs { sql.Db } {
+    let on = agreed()
+    ok_data("{\"amount_options\":[10,20,50,100,200,500],\"creem_products\":\"[]\",\"discount\":{},\"enable_creem_topup\":false,\"enable_online_topup\":false,\"enable_redemption\":$on,\"enable_stripe_topup\":false,\"enable_waffo_pancake_topup\":false,\"enable_waffo_topup\":false,\"min_topup\":1,\"pay_methods\":[],\"payment_compliance_confirmed\":$on,\"payment_compliance_terms_version\":\"v1\",\"stripe_min_topup\":1,\"topup_link\":\"\",\"waffo_min_topup\":1,\"waffo_pancake_min_topup\":1,\"waffo_pay_methods\":null}")
+}
+
+pub fn list_codes(query: str) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let page = Page.of(query)
+    let word = query_value(query, "keyword")
+    let now = now_s()
+    let parts: Vec<sql.Query> = []
+    if !word.is_empty() {
+        let id = std.num.parse_i64(word) ?? -1
+        parts.push(sql"(id = $id OR name LIKE ${like_any(word)} ESCAPE '!')")
+    }
+    match query_value(query, "status") {
+        "expired" => parts.push(sql"status = $CODE_UNUSED AND expired_time <> 0 AND expired_time < $now"),
+        "1" => parts.push(sql"status = $CODE_UNUSED AND (expired_time = 0 OR expired_time >= $now)"),
+        "2" => parts.push(sql"status = $CODE_DISABLED"),
+        "3" => parts.push(sql"status = $CODE_USED"),
+        _ => {},
+    }
+    let filter = sql.where_all(parts)
+    let total = sql"SELECT count(*) FROM redemptions $filter".scalar<i64>()?
+    let rows = sql"SELECT ${sql.unsafe_raw(CODE_COLUMNS)} FROM redemptions $filter ORDER BY id DESC LIMIT ${page.size} OFFSET ${page.offset()}".query_as<Code>()?
+    let items: Vec<str> = []
+    for c in rows { items.push(c.json()) }
+    ok_data(page.json(total, items, ""))
+}
+
+priv fn code_problem(f: CodeForm, now: i64) -> Option<str> {
+    let n = f.name.char_count()
+    if n == 0 || n > 20 { return .Some("Redemption code name length must be between 1-20") }
+    if f.quota <= 0 { return .Some("Redemption quota must be positive") }
+    if f.quota > MAX_WALLET { return .Some("Quota value exceeds valid range") }
+    if f.expired_time != 0 && f.expired_time < now { return .Some("Expiration time cannot be earlier than current time") }
+    .None
+}
+
+pub fn add_codes(me: User, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if !agreed() { return refuse(NOT_AGREED) }
+    let f = std.json.decode_bytes<CodeForm>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    let now = now_s()
+    if code_problem(f, now) is .Some(why) { return refuse(why) }
+    if f.count <= 0 { return refuse("Redemption code count must be greater than 0") }
+    if f.count > 100 { return refuse("Maximum 100 redemption codes can be generated at once") }
+    let keys: Vec<str> = []
+    for _ in 0..f.count { keys.push(std.enc.hex_str(secure_bytes(16))) }
+    let _ = sql.tx_write<i64>({ mut tx: sql.Tx =>
+        for key in keys {
+            let _ = tx.exec(sql"INSERT INTO redemptions(user_id, key, name, quota, created_time, expired_time) VALUES(${me.id}, $key, ${f.name}, ${f.quota}, $now, ${f.expired_time})")?
+        }
+        0
+    })?
+    ok_data(names(keys))
+}
+
+pub fn update_code(req: http.Request, status_only: bool) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let f = std.json.decode_bytes<CodeForm>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    let .Some(old) = Code.find(f.id) else { return refuse("Redemption code not found") }
+    // A used code stays used: giving it another life would credit someone twice.
+    if old.status == CODE_USED { return refuse("Redemption code already used") }
+    if status_only {
+        if f.status != CODE_UNUSED && f.status != CODE_DISABLED { return refuse("Invalid parameters") }
+        let _ = sql"UPDATE redemptions SET status = ${f.status} WHERE id = ${old.id} AND status <> $CODE_USED".exec()?
+    } else {
+        if code_problem(f, now_s()) is .Some(why) { return refuse(why) }
+        let _ = sql"UPDATE redemptions SET name = ${f.name}, quota = ${f.quota}, expired_time = ${f.expired_time} WHERE id = ${old.id} AND status <> $CODE_USED".exec()?
+    }
+    let .Some(now) = Code.find(old.id) else { return refuse("Redemption code not found") }
+    ok_data(now.json())
+}
+
+pub fn delete_code(id: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM redemptions WHERE id = $id".exec()?
+    ok_empty()
+}
+
+pub fn delete_dead_codes() -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let n = sql"DELETE FROM redemptions WHERE status IN ($CODE_USED, $CODE_DISABLED) OR (status = $CODE_UNUSED AND expired_time <> 0 AND expired_time < ${now_s()})".exec()?
+    ok_data("$n")
+}
+
+pub fn delete_codes(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let f = std.json.decode_bytes<IdsForm>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    if f.ids.is_empty() || f.ids.len() > 1000 { return refuse("Invalid parameters") }
+    let n: i64 = 0
+    for id in f.ids { n += sql"DELETE FROM redemptions WHERE id = $id".exec()? }
+    ok_data("$n")
+}
+
+/// Millionths as a decimal number: `10000000` is `10.000000`.
+priv fn six_places(millionths: i64) -> str {
+    let rest = "${millionths % 1_000_000}"
+    while rest.len() < 6 { rest = "0$rest" }
+    "${millionths / 1_000_000}.$rest"
+}
+
+/// Adds the code's value to the caller's balance. Every failure reads the same, so nobody can probe codes.
+pub fn redeem(me: User, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if !agreed() { return refuse(NOT_AGREED) }
+    let f = std.json.decode_bytes<RedeemForm>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    let now = now_s()
+    let key = f.key.trim().clone()
+    // Only the request that turns the code from unused to used credits the balance.
+    let (id, quota) = sql.tx_write<(i64, i64)>({ mut tx: sql.Tx =>
+        let won = tx.exec(sql"UPDATE redemptions SET status = $CODE_USED, redeemed_time = $now, used_user_id = ${me.id} WHERE key = $key AND status = $CODE_UNUSED AND (expired_time = 0 OR expired_time >= $now)")?
+        if won == 1 {
+            let c = tx.query_one<Code>(sql"SELECT ${sql.unsafe_raw(CODE_COLUMNS)} FROM redemptions WHERE key = $key")?
+            let _ = tx.exec(sql"UPDATE users SET quota = quota + ${c.quota} WHERE id = ${me.id}")?
+            (c.id, c.quota)
+        } else {
+            (0, 0)
+        }
+    })?
+    if id == 0 { return refuse("Redemption failed, please try again later") }
+    note(me, LOG_TOPUP, "Topped up ＄${six_places(quota * 2)} with a redemption code, code ID $id", "")?
+    ok_data("$quota")
+}

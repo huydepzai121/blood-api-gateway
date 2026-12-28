@@ -32,6 +32,7 @@ pub fn main() -> u8 {
             0
         } catch {
             std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("could not serve: $kind $path"); 1 },
+            sql.Error.Busy => { std.sys.Stdio.eprintln("could not start: another process holds the database"); 1 },
             _ => { std.sys.Stdio.eprintln("could not start: check that PORT is a number and SQLITE_PATH can be opened"); 1 },
         }
     }

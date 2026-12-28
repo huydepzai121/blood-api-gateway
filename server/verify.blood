@@ -1,0 +1,63 @@
+/// Step-up checks: before a sensitive change the signed-in person enters their password again and
+/// gets a proof that works once, for five minutes, for that change only.
+namespace server
+
+priv const PROOF_SECONDS: i64 = 300
+
+@derive(std.Json)
+pub struct ProofContext {
+    pub user_id: i64 = 0,
+    pub action: str = "",
+    pub role: i64 = 0,
+}
+
+@derive(std.Json)
+priv struct ProofForm {
+    method: str = "",
+    scope: str = "",
+    password: str = "",
+    context: ProofContext = ProofContext {},
+}
+
+/// One spelling for each change a proof can cover.
+priv fn ProofContext.text(c: ProofContext) -> str { "user=${c.user_id} action=${c.action} role=${c.role}" }
+
+priv fn is_scope(scope: str) -> bool {
+    match scope {
+        "admin.user.create" | "admin.user.update" | "admin.user.delete" | "admin.user.manage" => true,
+        _ => false,
+    }
+}
+
+pub fn proof_methods(query: str) -> http.Response {
+    let scope = query_value(query, "scope")
+    if !is_scope(scope) { return refuse("Invalid parameters") }
+    ok_data("{\"scope\":${jstr(scope)},\"methods\":[{\"method\":\"password\",\"available\":true}],\"oauth_providers\":[],\"password_encryption_enabled\":false}")
+}
+
+pub fn session_hash(req: http.Request) -> str { digest(req.bearer() ?? "") }
+
+/// `POST /api/verify`: checks the password and hands out the proof.
+pub fn verify_person(user: User, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let f = std.json.decode_bytes<ProofForm>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    if f.method != "password" || !is_scope(f.scope) { return refuse("Invalid parameters") }
+    if !password_matches(f.password, user.password) {
+        return json_reply(200, "{\"code\":\"SECURITY_VERIFICATION_FAILED\",\"message\":\"Verification failed. Please try again.\",\"message_key\":\"Verification failed. Please try again.\",\"success\":false}")
+    }
+    let proof = random_text(48)
+    let now = now_s()
+    let ends = now + PROOF_SECONDS
+    let _ = sql"DELETE FROM security_proofs WHERE expires_at <= $now".exec()?
+    let _ = sql"INSERT INTO security_proofs(hash, session_hash, scope, context, expires_at) VALUES(${digest(proof)}, ${session_hash(req)}, ${f.scope}, ${f.context.text()}, $ends)".exec()?
+    ok_data("{\"proof_token\":${jstr(proof)},\"expires_at\":$ends,\"method\":\"password\",\"scope\":${jstr(f.scope)}}")
+}
+
+/// Uses up the request's proof. `Some` holds the refusal when there is no proof for this very change.
+pub fn missing_proof(req: http.Request, scope: str, context: ProofContext) -> Option<http.Response> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let proof = req.header("X-Security-Proof") ?? ""
+    if !proof.is_empty() {
+        let used = sql"DELETE FROM security_proofs WHERE hash = ${digest(proof)} AND session_hash = ${session_hash(req)} AND scope = $scope AND context = ${context.text()} AND expires_at > ${now_s()}".exec()?
+        if used == 1 { return .None }
+    }
+    .Some(json_reply(403, "{\"code\":\"SECURITY_PROOF_REQUIRED\",\"message\":\"Additional verification required\",\"success\":false}"))
+}
