@@ -6,6 +6,9 @@ pub enum Route {
     Setup
     SignIn
     SignUp
+    Overview
+    Dash
+    DashUsers
     Channels
     Keys
     Logs
@@ -50,6 +53,11 @@ pub enum Menu {
     FormGroup
     CodeRow(i64)
     CodeStatus
+    DashStep
+    PrefRange
+    PrefStep
+    PrefChart
+    PrefCalls
 }
 
 @derive(Copy, Eq, Show)
@@ -81,6 +89,8 @@ pub enum Dialog {
     EndSession(u64)
     EndOthers
     ChangePassword
+    DashFilter
+    DashPrefs
 }
 
 /// What an administrator can do to an account from its row menu.
@@ -165,6 +175,11 @@ pub enum Field {
     CodeCount
     RedeemCode
     OldPassword
+    DashFromDay
+    DashFromTime
+    DashToDay
+    DashToTime
+    DashUser
 }
 
 @derive(Copy, Eq, Show)
@@ -254,6 +269,21 @@ pub enum Msg {
     CopyUserId
     OpenPassword
     SavePassword
+    DashArea(bool)
+    DashCalls(u32)
+    OpenDashFilter
+    DashQuick(i64)
+    DashStep(u32)
+    /// Empties the start (true) or the end of the custom range.
+    DashClear(bool)
+    ApplyDash
+    ResetDash
+    OpenPrefs
+    Pref(u32, i64)
+    SavePrefs
+    RankDays(i64)
+    RankStep(u32)
+    RankTop(u64)
 }
 
 /// Where the open menu hangs, in viewport pixels.
@@ -344,6 +374,42 @@ pub struct CodeForm {
     pub count_error: str = ""
 }
 
+/// What the dashboard opens with, kept in the browser under the original's name.
+@derive(Copy)
+pub struct Prefs {
+    pub days: i64 = 1
+    /// Width of one point in time: 0 hour, 1 day, 2 week.
+    pub step: u32 = 0
+    pub area: bool = false
+    /// 0 trend, 1 distribution, 2 ranking.
+    pub calls: u32 = 0
+}
+
+/// What the dashboard shows now. `from` is 0 until a range is chosen.
+pub struct Dash {
+    pub from: i64 = 0
+    pub until: i64 = 0
+    pub step: u32 = 0
+    pub user: str = ""
+    pub area: bool = false
+    pub calls: u32 = 0
+    pub rank_days: i64 = 1
+    pub rank_step: u32 = 0
+    pub rank_top: u64 = 10
+}
+
+/// The filter dialog before it is applied.
+pub struct DashForm {
+    /// Days of the pressed quick range, or 0 for a custom one.
+    pub quick: i64 = 1
+    pub from_day: str = ""
+    pub from_time: str = ""
+    pub to_day: str = ""
+    pub to_time: str = ""
+    pub step: u32 = 0
+    pub user: str = ""
+}
+
 pub struct LogFilter {
     pub model: str = ""
     pub group: str = ""
@@ -386,7 +452,7 @@ pub struct State {
     pub waiting: Vec<Call> = []
     pub last_call: u32 = 0
     /// Where to go after signing in.
-    pub after: Route = .Channels
+    pub after: Route = .Overview
     pub loading: bool = true
     /// Unix seconds, refreshed with every list, and minutes to add to UTC for local time.
     pub now: i64 = 0
@@ -448,6 +514,16 @@ pub struct State {
     pub code_word: str = ""
     pub code_status: i64 = 0
     pub code_form: CodeForm = CodeForm {}
+
+    /// Usage rows of the open dashboard page, oldest first, and the time they cover.
+    pub usage: Vec<UsageRow> = []
+    pub usage_from: i64 = 0
+    pub usage_until: i64 = 0
+    pub dash: Dash = Dash {}
+    pub dash_form: DashForm = DashForm {}
+    pub prefs: Prefs = Prefs {}
+    /// The preferences being edited.
+    pub prefs_form: Prefs = Prefs {}
 
     /// `https://host` of this page, for links to it.
     pub origin: str = ""
@@ -511,7 +587,9 @@ pub fn route_of(target: str) -> Route {
     let cut = (try target.find("?")).ok() ?? target.len()
     let path = target[0..cut].clone()
     match path {
-        "/" => return .Channels,
+        "/" | "/dashboard" | "/dashboard/overview" => return .Overview,
+        "/dashboard/models" => return .Dash,
+        "/dashboard/users" => return .DashUsers,
         "/setup" => return .Setup,
         "/sign-in" | "/login" => return .SignIn,
         "/sign-up" | "/register" => return .SignUp,
@@ -524,7 +602,6 @@ pub fn route_of(target: str) -> Route {
         "/profile" => return .Profile,
         "/security" => return .Security,
         "/about" => return .About,
-        "/dashboard" => return .Later(3),
         _ => {},
     }
     let items = nav_items()
@@ -539,6 +616,9 @@ pub fn route_path(r: Route) -> str {
         .Setup => "/setup",
         .SignIn => "/sign-in",
         .SignUp => "/sign-up",
+        .Overview => "/dashboard/overview",
+        .Dash => "/dashboard/models",
+        .DashUsers => "/dashboard/users",
         .Channels => "/channels",
         .Keys => "/keys",
         .Logs => "/usage-logs/common",
@@ -558,6 +638,9 @@ pub fn route_title(r: Route) -> str {
         .Setup => "Setup",
         .SignIn => "Sign in",
         .SignUp => "Create an account",
+        .Overview => "Overview",
+        .Dash => "Model Call Analytics",
+        .DashUsers => "User Analytics",
         .Channels => "Channels",
         .Keys => "API Keys",
         .Logs => "Common Logs",
@@ -587,7 +670,7 @@ pub const ROLE_ROOT: i64 = 100
 /// Pages only administrators can open.
 pub fn is_admin_page(r: Route) -> bool {
     match r {
-        .Channels | .Users | .Codes => true,
+        .Channels | .Users | .Codes | .DashUsers => true,
         _ => false,
     }
 }
@@ -595,4 +678,4 @@ pub fn is_admin_page(r: Route) -> bool {
 pub fn State.is_admin(s: State) -> bool { s.user.role >= ROLE_ADMIN }
 
 /// The first page after signing in.
-pub fn State.home(s: State) -> Route { if s.is_admin() { .Channels } else { .Keys } }
+pub fn State.home(s: State) -> Route { .Overview }

@@ -137,6 +137,35 @@ pub struct UserRow {
     pub last_login_at: i64 = 0
 }
 
+/// Usage of one model, or of one user, in one hour.
+@derive(std.Json)
+pub struct UsageRow {
+    pub username: str = ""
+    pub model_name: str = ""
+    pub created_at: i64 = 0
+    pub count: i64 = 0
+    pub quota: i64 = 0
+    pub token_used: i64 = 0
+    pub cache_read_tokens: i64 = 0
+    pub cache_creation_tokens: i64 = 0
+}
+
+@derive(std.Json)
+pub struct UsageReply { pub success: bool = false, pub message: str = "", pub data: Vec<UsageRow> = [] }
+
+/// The dashboard preferences as the original keeps them in the browser.
+@derive(std.Json)
+pub struct SavedPrefs {
+    @std.Json(rename: "consumptionDistributionChart")
+    pub chart: str = "bar"
+    @std.Json(rename: "modelAnalyticsChart")
+    pub calls: str = "trend"
+    @std.Json(rename: "defaultTimeRangeDays")
+    pub days: i64 = 1
+    @std.Json(rename: "defaultTimeGranularity")
+    pub step: str = "hour"
+}
+
 @derive(std.Json)
 pub struct MeReply { pub data: Option<User> = .None }
 

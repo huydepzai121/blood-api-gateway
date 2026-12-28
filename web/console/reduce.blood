@@ -10,6 +10,11 @@ priv const TIMER_REFRESH: u32 = 6
 priv const TIMER_SEARCH: u32 = 7
 priv const TIMER_COPIED: u32 = 8
 priv const SUB_RESIZE: u32 = 9
+priv const STORE_PREFS: u32 = 10
+
+/// Name the dashboard preferences are kept under in the browser.
+priv const PREFS_KEY: str = "dashboard_models_chart_preferences"
+
 /// Toast timers and calls count up from these, so an old one is never taken for a new one.
 priv const TOAST_BASE: u32 = 1_000_000
 priv const CALL_BASE: u32 = 2_000_000
@@ -59,6 +64,7 @@ pub enum Ask {
     EndSession(bool)
     EndOthers
     NewPassword
+    Usage
 }
 
 /// A request in flight, kept so it can be sent again with a fresh token.
@@ -75,7 +81,7 @@ pub struct Call {
 
 priv fn is_list(ask: Ask) -> bool {
     match ask {
-        .Keys | .Channels | .Logs | .Stat | .Users | .Groups | .Codes | .Me | .Sessions => true,
+        .Keys | .Channels | .Logs | .Stat | .Users | .Groups | .Codes | .Me | .Sessions | .Usage => true,
         _ => false,
     }
 }
@@ -120,6 +126,7 @@ pub fn init(mut s: State, mut cmds: web.Cmds<Msg>) {
     cmds.subscribe(SUB_RESIZE, "resize")
     cmds.match_media(MEDIA_PHONE, "(max-width: 767px)")
     cmds.clock(CLOCK_ID)
+    cmds.storage_get(STORE_PREFS, PREFS_KEY)
     cmds.set_title("New API")
     send(mut s, .Setup, "GET", "/api/setup", "", mut cmds)
 }
@@ -136,7 +143,10 @@ priv fn visit(mut s: State, to: Route, mut cmds: web.Cmds<Msg>) {
         next = .SignIn
         s.after = to
     }
-    if next != s.route { s.paging = first_page(next, s.narrow) }
+    if next != s.route {
+        s.paging = first_page(next, s.narrow)
+        s.usage = []
+    }
     s.route = next
     s.menu = .None
     s.sheet = .None
@@ -207,6 +217,16 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
             send(mut s, .Users, "GET", out, "", mut cmds)
             if s.groups.len() < 2 { send(mut s, .Groups, "GET", "/api/group/", "", mut cmds) }
         }
+        .Overview => {
+            send(mut s, .Me, "GET", "/api/user/self", "", mut cmds)
+            load_usage(mut s, "/api/data/self", s.now + 3600 - DAY, s.now + 3600, "", mut cmds)
+        }
+        .Dash => {
+            if s.dash.from == 0 { s.default_dash() }
+            let who = if s.dash.user.is_empty() { "" } else { "&username=${web.percent_encode(s.dash.user)}" }
+            load_usage(mut s, if s.is_admin() { "/api/data/" } else { "/api/data/self" }, s.dash.from, s.dash.until, who, mut cmds)
+        }
+        .DashUsers => load_usage(mut s, "/api/data/users", s.now - s.dash.rank_days * DAY, s.now, "", mut cmds),
         .Profile => send(mut s, .Me, "GET", "/api/user/self", "", mut cmds),
         .Wallet => {
             send(mut s, .Me, "GET", "/api/user/self", "", mut cmds)
@@ -227,6 +247,111 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
         }
         _ => {},
     }
+}
+
+priv const DAY: i64 = 86_400
+
+priv fn load_usage(mut s: State, path: str, from: i64, until: i64, more: str, mut cmds: web.Cmds<Msg>) {
+    s.loading = true
+    s.usage_from = from
+    s.usage_until = until
+    send(mut s, .Usage, "GET", "$path?start_timestamp=$from&end_timestamp=$until$more", "", mut cmds)
+}
+
+/// The dashboard range and step from the saved preferences.
+priv fn State.default_dash(mut s: State) {
+    s.dash.from = s.now - s.prefs.days * DAY
+    s.dash.until = s.now
+    s.dash.step = s.prefs.step
+    s.dash.user = ""
+}
+
+/// Shows the time between two moments in the boxes of the filter dialog.
+priv fn State.fill_range(mut s: State, from: i64, until: i64) {
+    s.dash_form.from_day = clock_text(s, from, "%Y-%m-%d")
+    s.dash_form.from_time = clock_text(s, from, "%H:%M:%S")
+    s.dash_form.to_day = clock_text(s, until, "%Y-%m-%d")
+    s.dash_form.to_time = clock_text(s, until, "%H:%M:%S")
+    s.dash_form.quick = 0
+    let days = (until - from + DAY / 2) / DAY
+    for d in [1i64, 7i64, 14i64, 29i64] { if d == days { s.dash_form.quick = days } }
+}
+
+/// Unix seconds for a local date and time, or 0 when the date is not complete.
+pub fn unix_of(day: str, time: str, tz_min: i64) -> i64 {
+    let d = numbers(day, "-")
+    if d.len() != 3 { return 0 }
+    let t = numbers(time, ":")
+    // Counts days from 1 March, so that a leap day comes last.
+    let year = if d[1] <= 2 { d[0] - 1 } else { d[0] }
+    let month = (d[1] + 9) % 12
+    let days = year * 365 + year / 4 - year / 100 + year / 400 + (month * 153 + 2) / 5 + d[2] - 1 - 719_468
+    let secs: i64 = 0
+    for i in 0u64..3u64 { secs = secs * 60 + if i < t.len() { t[i] } else { 0i64 } }
+    days * DAY + secs - tz_min * 60
+}
+
+priv fn numbers(text: str, by: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for part in text.split(by) { out.push(std.num.parse_i64(part) ?? return []) }
+    out
+}
+
+priv fn apply_dash(mut s: State, mut cmds: web.Cmds<Msg>) {
+    let f = s.dash_form.clone()
+    let until = unix_of(f.to_day, f.to_time, s.tz_min)
+    let from = unix_of(f.from_day, f.from_time, s.tz_min)
+    s.dash.until = if until == 0 { s.now + 3600 } else { until }
+    s.dash.from = if from == 0 { s.dash.until - step_days(f.step) * DAY } else { from }
+    s.dash.step = f.step
+    s.dash.user = f.user.trim()
+    s.dialog = .None
+    s.menu = .None
+    load(mut s, mut cmds)
+}
+
+/// Days shown by default for a step.
+priv fn step_days(step: u32) -> i64 {
+    match step {
+        0 => 1,
+        1 => 7,
+        _ => 29,
+    }
+}
+
+priv const STEP_NAMES: [str; 3] = ["hour", "day", "week"]
+priv const CALL_NAMES: [str; 3] = ["trend", "proportion", "top"]
+
+priv fn save_prefs(mut s: State, mut cmds: web.Cmds<Msg>) {
+    s.prefs = s.prefs_form
+    s.use_prefs()
+    s.default_dash()
+    s.dialog = .None
+    let p = SavedPrefs {
+        chart: if s.prefs.area { "area" } else { "bar" }, calls: CALL_NAMES[s.prefs.calls.to_u64()].clone(),
+        days: s.prefs.days, step: STEP_NAMES[s.prefs.step.to_u64()].clone(),
+    }
+    cmds.storage_set(PREFS_KEY, std.json.encode(p))
+    load(mut s, mut cmds)
+}
+
+priv fn State.use_prefs(mut s: State) {
+    s.dash.area = s.prefs.area
+    s.dash.calls = s.prefs.calls
+    s.dash.rank_step = s.prefs.step
+    s.dash.rank_days = step_days(s.prefs.step)
+}
+
+/// Takes the stored preferences, leaving out what this version cannot read.
+priv fn read_prefs(mut s: State, text: str) {
+    let p = std.json.decode<SavedPrefs>(text) ?? return
+    for d in [1i64, 7i64, 14i64, 29i64] { if d == p.days { s.prefs.days = d } }
+    for i in 0u32..3u32 {
+        if STEP_NAMES[i.to_u64()] == p.step { s.prefs.step = i }
+        if CALL_NAMES[i.to_u64()] == p.calls { s.prefs.calls = i }
+    }
+    s.prefs.area = p.chart == "area"
+    s.use_prefs()
 }
 
 /// Today from local midnight to an hour from now, like the original.
@@ -301,6 +426,11 @@ pub fn State.field_text(s: State, field: Field) -> str {
         .CodeCount => s.code_form.count.clone(),
         .RedeemCode => s.redeem_text.clone(),
         .OldPassword => s.old_password.clone(),
+        .DashFromDay => s.dash_form.from_day.clone(),
+        .DashFromTime => s.dash_form.from_time.clone(),
+        .DashToDay => s.dash_form.to_day.clone(),
+        .DashToTime => s.dash_form.to_time.clone(),
+        .DashUser => s.dash_form.user.clone(),
     }
 }
 
@@ -320,6 +450,23 @@ priv fn typed(mut s: State, field: Field, move text: str, mut cmds: web.Cmds<Msg
             s.password_error = ""
         }
         .RedeemCode => s.redeem_text = text,
+        .DashFromDay => {
+            s.dash_form.from_day = text
+            s.dash_form.quick = 0
+        }
+        .DashFromTime => {
+            s.dash_form.from_time = text
+            s.dash_form.quick = 0
+        }
+        .DashToDay => {
+            s.dash_form.to_day = text
+            s.dash_form.quick = 0
+        }
+        .DashToTime => {
+            s.dash_form.to_time = text
+            s.dash_form.quick = 0
+        }
+        .DashUser => s.dash_form.user = text,
         .KeyName => {
             s.key_form.name = text
             s.key_form.name_error = ""
@@ -790,6 +937,11 @@ priv fn menu_selector(m: Menu) -> str {
         .FormGroup => "#menu-form-group",
         .CodeRow(id) => "#menu-code-$id",
         .CodeStatus => "#menu-code-status",
+        .DashStep => "#menu-dash-step",
+        .PrefRange => "#menu-pref-range",
+        .PrefStep => "#menu-pref-step",
+        .PrefChart => "#menu-pref-chart",
+        .PrefCalls => "#menu-pref-calls",
     }
 }
 
@@ -990,7 +1142,7 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                     send(mut s, .EndSession(mine), "POST", "/api/user/sessions/$sid/revoke", "", mut cmds)
                 }
                 .EndOthers => send(mut s, .EndOthers, "POST", "/api/user/sessions/revoke-others", "", mut cmds),
-                .AdjustQuota(_) | .Verify | .ChangePassword | .None => s.busy = false,
+                .AdjustQuota(_) | .Verify | .ChangePassword | .DashFilter | .DashPrefs | .None => s.busy = false,
             }
         }
         .LogMine(on) => {
@@ -1094,6 +1246,66 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             cmds.clipboard_write("${s.user.id}")
             toast(mut s, true, "Copied to clipboard", mut cmds)
         }
+        .DashArea(on) => s.dash.area = on,
+        .DashCalls(n) => s.dash.calls = n,
+        .OpenDashFilter => {
+            s.dash_form = DashForm { step: s.dash.step, user: s.dash.user.clone() }
+            s.fill_range(s.dash.from, s.dash.until)
+            s.dialog = .DashFilter
+            cmds.focus_sel("[role=dialog]")
+        }
+        .DashQuick(days) => {
+            s.fill_range(s.now - days * DAY, s.now)
+            s.dash_form.step = if days <= 1 { 0 } else if days >= 29 { 2 } else { 1 }
+        }
+        .DashStep(n) => {
+            s.dash_form.step = n
+            s.menu = .None
+        }
+        .DashClear(start) => {
+            s.dash_form.quick = 0
+            if start {
+                s.dash_form.from_day = ""
+                s.dash_form.from_time = ""
+            } else {
+                s.dash_form.to_day = ""
+                s.dash_form.to_time = ""
+            }
+        }
+        .ApplyDash => {
+            cmds.prevent_default()
+            apply_dash(mut s, mut cmds)
+        }
+        .ResetDash => {
+            s.default_dash()
+            s.dialog = .None
+            load(mut s, mut cmds)
+        }
+        .OpenPrefs => {
+            s.prefs_form = s.prefs
+            s.dialog = .DashPrefs
+            cmds.focus_sel("[role=dialog]")
+        }
+        .Pref(which, n) => {
+            s.menu = .None
+            match which {
+                0 => s.prefs_form.days = n,
+                1 => s.prefs_form.step = n.to_u32(),
+                2 => s.prefs_form.area = n == 1,
+                _ => s.prefs_form.calls = n.to_u32(),
+            }
+        }
+        .SavePrefs => save_prefs(mut s, mut cmds),
+        .RankDays(n) => {
+            s.dash.rank_days = n
+            load(mut s, mut cmds)
+        }
+        .RankStep(n) => {
+            s.dash.rank_step = n
+            s.dash.rank_days = step_days(n)
+            load(mut s, mut cmds)
+        }
+        .RankTop(n) => s.dash.rank_top = n,
         .OpenPassword => {
             forget_passwords(mut s)
             s.show_password = false
@@ -1184,6 +1396,7 @@ pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool 
             // Browsers count minutes to add to local time to get UTC.
             s.tz_min = 0 - c.tz_offset_min.to_i64()
         }
+        .Storage(STORE_PREFS, text) => read_prefs(mut s, text),
         .Measure(MEASURE_ID, r) => {
             s.anchor = Anchor {
                 left: r.left.to_i64(), top: r.top.to_i64(), right: (r.left + r.width).to_i64(),
@@ -1396,6 +1609,11 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
         }
         .ChannelStep => {
             if worked(mut s, r, "Channel updated successfully", mut cmds) { load(mut s, mut cmds) }
+        }
+        .Usage => {
+            s.loading = false
+            let got = std.json.decode<UsageReply>(body) ?? UsageReply {}
+            if got.success { s.usage = got.data.clone() } else { toast(mut s, false, r.message, mut cmds) }
         }
         .Me => {
             if (std.json.decode<MeReply>(body) ?? MeReply {}).data is .Some(me) { s.user = me.clone() }

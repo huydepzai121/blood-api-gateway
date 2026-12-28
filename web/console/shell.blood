@@ -42,6 +42,9 @@ priv fn draw_shell(s: State, mut v: web.View<Msg>) {
                         v.class("flex min-h-0 flex-1 flex-col overflow-hidden")
                         v.key(route_path(s.route))
                         match s.route {
+                            .Overview => draw_overview(s, mut v),
+                            .Dash => draw_dash(s, mut v),
+                            .DashUsers => draw_dash_users(s, mut v),
                             .Keys => draw_keys(s, mut v),
                             .Logs => draw_logs(s, mut v),
                             .Channels => draw_channels(s, mut v),
@@ -85,6 +88,8 @@ priv fn draw_layers(s: State, mut v: web.View<Msg>) {
         .EndSession(i) => draw_end_session(s, i, mut v),
         .EndOthers => confirm_dialog(s, "Sign out other sessions?", "Every other device will lose access immediately. This device will remain signed in.", "Sign out others", mut v),
         .ChangePassword => draw_change_password(s, mut v),
+        .DashFilter => draw_dash_filter(s, mut v),
+        .DashPrefs => draw_dash_prefs(s, mut v),
     }
     if s.menu != Menu.None {
         menu_backdrop(mut v)
@@ -107,6 +112,7 @@ priv fn draw_layers(s: State, mut v: web.View<Msg>) {
             .FormGroup => draw_form_groups(s, mut v),
             .CodeRow(id) => draw_code_menu(s, id, mut v),
             .CodeStatus => draw_code_statuses(s, mut v),
+            .DashStep | .PrefRange | .PrefStep | .PrefChart | .PrefCalls => draw_dash_menu(s, mut v),
         }
     }
 }
