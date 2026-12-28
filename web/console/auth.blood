@@ -1,0 +1,686 @@
+/// Sign in, sign up and first-time setup.
+namespace console
+
+priv fn auth_frame_brand(mut v: web.View<Msg>) {
+    v.a("/") { v =>
+        v.class(AUTH_BRAND)
+        v.on_click(.Go(.SignIn))
+        box(mut v, "relative h-8 w-8") { v =>
+            v.img("/logo.png", "Logo") { v =>
+                v.class("h-8 w-8 rounded-full object-cover")
+            }
+        }
+        leaf(mut v, "h1", "text-xl font-medium", "New API")
+    }
+}
+
+pub fn draw_sign_in(s: State, mut v: web.View<Msg>) {
+    box(mut v, "relative grid h-svh max-w-none") { v =>
+        auth_frame_brand(mut v)
+        box(mut v, "container flex items-center pt-16 sm:pt-0") { v =>
+            box(mut v, AUTH_BOX) { v =>
+                box(mut v, "w-full space-y-8") { v =>
+                    box(mut v, "space-y-2") { v =>
+                        leaf(mut v, "h2", AUTH_TITLE_TEXT, "Sign in")
+                        v.p { v =>
+                            v.class("text-muted-foreground text-left text-sm sm:text-base")
+                            v.text("Don't have an account? ")
+                            go_link(.SignUp, "hover:text-primary font-medium underline underline-offset-4", "Sign up", mut v)
+                            v.text(".")
+                        }
+                    }
+                    v.form { v =>
+                        v.class("grid gap-4")
+                        v.on_submit(.SubmitSignIn)
+                        text_field(s, .Username, "username", "Username or Email", "Enter your username or email", "username", mut v)
+                        v.div { v =>
+                            v.class("grid gap-2 relative")
+                            v.attr("data-slot", "form-item")
+                            v.label { v =>
+                                v.class(LABEL)
+                                v.attr("data-slot", "form-label")
+                                v.attr("for", "password")
+                                v.text("Password")
+                            }
+                            password_input(s, .Password, "password", "Enter password", "current-password", mut v)
+                            v.a("/forgot-password") { v =>
+                                v.class(FORGOT_LINK)
+                                v.on_click(.Unavailable)
+                                v.text("Forgot password?")
+                            }
+                        }
+                        if !s.auth_error.is_empty() {
+                            v.p { v =>
+                                v.class("sr-only")
+                                v.attr("role", "alert")
+                                v.text(s.auth_error)
+                            }
+                        }
+                        v.button { v =>
+                            v.class(AUTH_SUBMIT)
+                            v.attr("type", "submit")
+                            v.attr("data-slot", "button")
+                            v.disabled(s.busy)
+                            icon(mut v, if s.busy { "loader-circle" } else { "log-in" }, "24", if s.busy { "animate-spin" } else { "" })
+                            v.text("Sign in")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_sign_up(s: State, mut v: web.View<Msg>) {
+    box(mut v, "relative grid h-svh max-w-none") { v =>
+        auth_frame_brand(mut v)
+        box(mut v, "container flex items-center pt-16 sm:pt-0") { v =>
+            box(mut v, AUTH_BOX) { v =>
+                box(mut v, "w-full space-y-8") { v =>
+                    box(mut v, "space-y-2") { v =>
+                        leaf(mut v, "h2", AUTH_TITLE_TEXT, "Create an account")
+                        v.p { v =>
+                            v.class("text-muted-foreground text-left text-sm sm:text-base")
+                            v.text("Already have an account? ")
+                            go_link(.SignIn, "hover:text-primary font-medium underline underline-offset-4", "Sign in", mut v)
+                            v.text(".")
+                        }
+                    }
+                    v.form { v =>
+                        v.class("grid gap-4")
+                        v.on_submit(.SubmitSignUp)
+                        text_field(s, .Username, "username", "Username", "Enter your username", "username", mut v)
+                        v.div { v =>
+                            v.class("grid gap-2")
+                            v.attr("data-slot", "form-item")
+                            v.label { v =>
+                                v.class(LABEL)
+                                v.attr("data-slot", "form-label")
+                                v.attr("for", "password")
+                                v.text("Password")
+                            }
+                            password_input(s, .Password, "password", "Enter password (8–128 characters)", "new-password", mut v)
+                            password_strength(s.password, mut v)
+                        }
+                        v.div { v =>
+                            v.class("grid gap-2")
+                            v.attr("data-slot", "form-item")
+                            v.label { v =>
+                                v.class(LABEL)
+                                v.attr("data-slot", "form-label")
+                                v.attr("for", "confirmPassword")
+                                v.text("Confirm password")
+                            }
+                            password_input(s, .Password2, "confirmPassword", "Confirm password", "new-password", mut v)
+                            password_match(s.password, s.password2, mut v)
+                        }
+                        v.button { v =>
+                            v.class(AUTH_SUBMIT)
+                            v.attr("type", "submit")
+                            v.attr("data-slot", "button")
+                            v.disabled(s.busy)
+                            v.text("Create account")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn text_field(s: State, field: Field, name: str, label: str, hint: str, complete: str, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("grid gap-2")
+        v.attr("data-slot", "form-item")
+        v.label { v =>
+            v.class(LABEL)
+            v.attr("data-slot", "form-label")
+            v.attr("for", name)
+            v.text(label)
+        }
+        v.input { v =>
+            v.class(INPUT)
+            v.attr("id", name)
+            v.attr("name", name)
+            v.attr("type", "text")
+            v.attr("placeholder", hint)
+            v.attr("autocomplete", complete)
+            v.attr("data-slot", "form-control")
+            v.prop_str("value", s.field_text(field))
+            v.on_input(.Type(field))
+        }
+    }
+}
+
+priv fn password_input(s: State, field: Field, name: str, hint: str, complete: str, mut v: web.View<Msg>) {
+    box(mut v, "relative rounded-md") { v =>
+        v.input { v =>
+            v.class(INPUT)
+            v.attr("id", name)
+            v.attr("name", name)
+            v.attr("type", if s.show_password { "text" } else { "password" })
+            v.attr("placeholder", hint)
+            v.attr("autocomplete", complete)
+            v.attr("data-slot", "form-control")
+            v.prop_str("value", s.field_text(field))
+            v.on_input(.Type(field))
+        }
+        v.button { v =>
+            v.class(PASSWORD_EYE)
+            v.attr("type", "button")
+            v.attr("data-slot", "button")
+            v.attr("aria-label", if s.show_password { "Hide password" } else { "Show password" })
+            v.on_click(.ShowPassword)
+            icon(mut v, if s.show_password { "eye" } else { "eye-off" }, "18", "")
+        }
+    }
+}
+
+/// How the original scores a password: 0 empty to 4 strong. Hints only; length alone decides.
+pub struct Strength {
+    pub score: u32
+    pub count: u64
+    pub long: bool
+    pub mixed: bool
+    pub digit: bool
+    pub symbol: bool
+    pub easy: bool
+}
+
+priv const COMMON_PASSWORDS: [str; 13] = [
+    "password", "passw0rd", "qwerty", "letmein", "welcome", "admin", "iloveyou", "monkey", "dragon", "abc123", "111111",
+    "123123", "123456",
+]
+
+priv const STRAIGHT_RUNS: [str; 5] = ["0123456789", "abcdefghijklmnopqrstuvwxyz", "qwertyuiop", "asdfghjkl", "zxcvbnm"]
+
+/// A common password plus digits or symbols, one repeated character, or a straight keyboard run.
+priv fn easy_to_guess(text: str) -> bool {
+    let low = std.text.ascii_lower_str(text)
+    for common in COMMON_PASSWORDS {
+        if low.starts_with(common) {
+            let plain = true
+            for i in common.len()..low.len() {
+                let b = low.byte(i)
+                if (b >= 97u8 && b <= 122u8) || b >= 128u8 { plain = false }
+            }
+            if plain { return true }
+        }
+    }
+    if low.len() < 4 { return false }
+    let same = true
+    for i in 1..low.len() { if low.byte(i) != low.byte(0) { same = false } }
+    if same { return true }
+    for run in STRAIGHT_RUNS {
+        let up = true
+        let down = true
+        for i in 0..low.len() {
+            let at = run.find(low[i..i + 1]) catch { _ => run.len() }
+            if at == run.len() {
+                up = false
+                down = false
+                break
+            }
+            if i > 0 {
+                let before = run.find(low[i - 1..i]) catch { _ => 0 }
+                if at != (before + 1) % run.len() { up = false }
+                if before != (at + 1) % run.len() { down = false }
+            }
+        }
+        if up || down { return true }
+    }
+    false
+}
+
+pub fn strength(text: str) -> Strength {
+    let lower = false
+    let upper = false
+    let digit = false
+    let symbol = false
+    let count: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        // Count characters, not the continuation bytes of UTF-8.
+        if b < 128u8 || b >= 192u8 { count += 1 }
+        if b >= 97u8 && b <= 122u8 {
+            lower = true
+        } else if b >= 65u8 && b <= 90u8 {
+            upper = true
+        } else if b >= 48u8 && b <= 57u8 {
+            digit = true
+        } else if b > 32u8 && b < 127u8 {
+            symbol = true
+        }
+    }
+    let kinds: u32 = 0
+    for has in [lower, upper, digit, symbol] { if has { kinds += 1 } }
+    let easy = easy_to_guess_ascii(text)
+    let score: u32 = if count == 0 {
+        0
+    } else if count < 8 || count > 128 || easy {
+        1
+    } else if count < 12 {
+        if kinds >= 2 { 2 } else { 1 }
+    } else if count < 15 {
+        if kinds >= 3 { 3 } else { 2 }
+    } else if count >= 20 || kinds >= 2 {
+        4
+    } else {
+        3
+    }
+    Strength { score, count, long: count >= 15, mixed: lower && upper, digit, symbol, easy }
+}
+
+/// The run check slices single bytes, so it only looks at plain ASCII passwords.
+priv fn easy_to_guess_ascii(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) >= 128u8 { return false } }
+    !text.is_empty() && easy_to_guess(text)
+}
+
+test "password scores follow the original" {
+    assert strength("").score == 0
+    assert strength("abc").score == 1
+    assert strength("password123").score == 1
+    assert strength("12345678").score == 1
+    assert strength("tr0mbone").score == 2
+    assert strength("Tr0mbone-xyz").score == 3
+    assert strength("correct horse battery staple").score == 4
+}
+
+priv fn meter_colour(score: u32) -> str {
+    match score {
+        1 => "bg-destructive",
+        2 => "bg-amber-500",
+        3 => "bg-sky-500",
+        4 => "bg-emerald-500",
+        _ => "bg-muted-foreground/30",
+    }
+}
+
+priv fn meter_text(score: u32) -> (str, str) {
+    match score {
+        1 => ("Weak", "font-medium text-destructive"),
+        2 => ("Fair", "font-medium text-amber-700 dark:text-amber-400"),
+        3 => ("Good", "font-medium text-sky-700 dark:text-sky-400"),
+        4 => ("Strong", "font-medium text-emerald-700 dark:text-emerald-400"),
+        _ => ("Empty", "font-medium text-muted-foreground"),
+    }
+}
+
+priv fn password_strength(text: str, mut v: web.View<Msg>) {
+    let p = strength(text)
+    let ok = p.count >= 8 && p.count <= 128
+    let (label, label_class) = meter_text(p.score)
+    box(mut v, "w-full") { v =>
+        v.div { v =>
+            v.class("grid grid-cols-4 gap-1.5")
+            v.attr("role", "meter")
+            v.attr("aria-label", "Password strength")
+            v.attr("aria-valuemin", "0")
+            v.attr("aria-valuemax", "4")
+            v.attr("aria-valuenow", "${p.score}")
+            v.attr("aria-valuetext", label)
+            for i in 1u32..5u32 {
+                box(mut v, "bg-muted relative h-1.5 overflow-hidden rounded-full") { v =>
+                    v.span { v =>
+                        v.class("absolute inset-0 origin-left rounded-full ${meter_colour(p.score)}")
+                        v.attr("aria-hidden", "true")
+                        v.attr("style", if i <= p.score { "transform: none;" } else { "transform: scaleX(0);" })
+                    }
+                }
+            }
+        }
+        box(mut v, METER_ROW) { v =>
+            leaf(mut v, "span", label_class, label)
+            if p.count == 0 {
+                leaf(mut v, "span", "text-muted-foreground", "8–128 characters")
+            } else if ok {
+                leaf(mut v, "span", "text-emerald-700 dark:text-emerald-400", "Password requirements met")
+            } else {
+                leaf(mut v, "span", "text-destructive", "Password requirements not met")
+            }
+        }
+        if p.easy {
+            leaf(mut v, "p", "mt-1 text-xs text-amber-700 dark:text-amber-400", "Easy to guess")
+        }
+        box(mut v, "mt-2") { v =>
+            leaf(mut v, "p", "text-foreground mb-1.5 text-xs font-medium", "Password requirement")
+            v.ul { v =>
+                rule_line(ok, length_text(p.count), mut v)
+            }
+        }
+        box(mut v, "mt-3") { v =>
+            leaf(mut v, "p", "text-muted-foreground mb-1.5 text-xs font-medium", "For a stronger password")
+            v.ul { v =>
+                v.class("grid gap-1.5 sm:grid-cols-2")
+                rule_line(p.long, "15 or more characters", mut v)
+                rule_line(p.mixed, "Uppercase and lowercase letters", mut v)
+                rule_line(p.digit, "A number", mut v)
+                rule_line(p.symbol, "A symbol", mut v)
+            }
+        }
+    }
+}
+
+priv fn length_text(count: u64) -> str {
+    if count > 0 && count < 8 { return "Characters needed: ${8 - count}" }
+    if count > 128 { return "Characters over limit: ${count - 128}" }
+    "8–128 characters"
+}
+
+priv const RULE_BOX_MET: str = "grid size-3.5 shrink-0 place-items-center rounded-sm border transition-colors border-emerald-500 bg-emerald-500 text-white"
+
+priv fn rule_line(met: bool, label: str, mut v: web.View<Msg>) {
+    v.li { v =>
+        v.class("text-muted-foreground flex items-center gap-2 text-xs")
+        v.span { v =>
+            v.class(if met { RULE_BOX_MET } else { RULE_BOX })
+            v.attr("aria-hidden", "true")
+            v.span { v =>
+                v.attr("style", if met { "opacity: 1; transform: none;" } else { "opacity: 0; transform: scale(0.65);" })
+                icon(mut v, "check", "24", "size-2.5")
+            }
+        }
+        v.span { v =>
+            v.class(if met { "text-foreground" } else { "" })
+            v.attr("data-rule", "")
+            v.text(label)
+        }
+        leaf(mut v, "span", "sr-only", if met { "Met" } else { "Not met" })
+    }
+}
+
+priv fn password_match(first: str, second: str, mut v: web.View<Msg>) {
+    let same = first == second
+    let colour = if same { "text-emerald-700 dark:text-emerald-400" } else { "text-destructive" }
+    let empty = second.is_empty()
+    v.p { v =>
+        v.class(if empty { "text-destructive" } else { "flex items-center gap-1.5 text-xs $colour" })
+        v.attr("role", "status")
+        v.attr("aria-live", "polite")
+        v.attr("aria-atomic", "true")
+        if !empty {
+            icon(mut v, if same { "check" } else { "x" }, "24", "size-3.5")
+            v.text({if same { "Passwords match" } else { "Passwords do not match" }})
+        }
+    }
+}
+
+// ── Setup ────────────────────────────────────────────────────────────────────
+
+pub fn draw_setup(s: State, mut v: web.View<Msg>) {
+    box(mut v, "bg-muted/40 relative min-h-svh py-10") { v =>
+        box(mut v, "absolute top-4 right-4 sm:top-6 sm:right-6") { v =>
+            v.button { v =>
+                v.class(LANG_BUTTON)
+                v.attr("type", "button")
+                v.attr("data-slot", "dropdown-menu-trigger")
+                v.on_click(.Unavailable)
+                icon(mut v, "languages", "24", "size-[1.2rem]")
+                leaf(mut v, "span", "sr-only", "Change language")
+            }
+        }
+        box(mut v, SETUP_COLUMN) { v =>
+            box(mut v, "flex flex-col items-center gap-3") { v =>
+                box(mut v, "relative h-12 w-12") { v =>
+                    v.img("/logo.png", "System logo") { v =>
+                        v.class("h-12 w-12 rounded-full object-cover shadow-sm")
+                    }
+                }
+                leaf(mut v, "h1", "text-2xl font-semibold tracking-tight", "Initialize New API")
+                leaf(mut v, "p", "text-muted-foreground text-center text-sm sm:text-base", "Follow the guided steps to prepare your workspace before the first login.")
+            }
+            v.div { v =>
+                v.class(CARD)
+                v.attr("data-slot", "card")
+                v.attr("data-size", "default")
+                v.div { v =>
+                    v.class(CARD_HEAD)
+                    v.attr("data-slot", "card-header")
+                    v.div { v =>
+                        v.class("group-data-[size=sm]/card:text-sm text-xl font-semibold")
+                        v.attr("data-slot", "card-title")
+                        v.text("System setup wizard")
+                    }
+                    v.div { v =>
+                        v.class("text-muted-foreground text-sm")
+                        v.attr("data-slot", "card-description")
+                        v.text("Complete these steps to finish the initial installation.")
+                    }
+                }
+                v.div { v =>
+                    v.class("px-4 group-data-[size=sm]/card:px-3 space-y-6")
+                    v.attr("data-slot", "card-content")
+                    v.ol { v =>
+                        v.class("grid gap-3 sm:grid-cols-4")
+                        setup_step(s, 0, "Database check", "Verify your database connection", mut v)
+                        setup_step(s, 1, "Administrator account", "Create credentials for the root user", mut v)
+                        setup_step(s, 2, "Usage mode", "Choose how the platform will operate", mut v)
+                        setup_step(s, 3, "Review & initialize", "Confirm settings and finish setup", mut v)
+                    }
+                    v.form { v =>
+                        v.class("space-y-6")
+                        v.on_submit(.SetupNext)
+                        match s.setup_step {
+                            0 => setup_database(mut v),
+                            1 => setup_admin(s, mut v),
+                            2 => setup_mode(s, mut v),
+                            _ => setup_review(s, mut v),
+                        }
+                        v.button { v =>
+                            v.class("hidden")
+                            v.attr("type", "submit")
+                            v.attr("tabindex", "-1")
+                            v.attr("aria-hidden", "true")
+                        }
+                    }
+                }
+                v.div { v =>
+                    v.class(CARD_FOOT)
+                    v.attr("data-slot", "card-footer")
+                    box(mut v, "flex w-full flex-col gap-3 sm:flex-row sm:items-center") { v =>
+                        box(mut v, "flex justify-end gap-2 sm:justify-start") { v =>
+                            if s.setup_step > 0 {
+                                v.button { v =>
+                                    v.class(BTN_OUTLINE)
+                                    v.attr("type", "button")
+                                    v.attr("data-slot", "button")
+                                    v.on_click(.SetupBack)
+                                    v.text("Back")
+                                }
+                            }
+                        }
+                        box(mut v, "flex flex-1 justify-end gap-2") { v =>
+                            v.button { v =>
+                                v.class(BTN_PRIMARY)
+                                v.attr("type", "button")
+                                v.attr("data-slot", "button")
+                                v.disabled(s.busy)
+                                v.on_click(.SetupNext)
+                                if s.setup_step < 3 {
+                                    v.text("Next")
+                                } else if s.busy {
+                                    icon(mut v, "loader-circle", "24", "mr-2 size-4 animate-spin")
+                                    v.text("Initializing…")
+                                } else {
+                                    icon(mut v, "circle-check-big", "24", "mr-2 size-4")
+                                    v.text("Initialize system")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn setup_step(s: State, at: u32, title: str, text: str, mut v: web.View<Msg>) {
+    let edge = if s.setup_step == at { "border-primary ring-primary/20 ring-2" } else if s.setup_step > at { "border-primary/40 bg-primary/5" } else { "border-muted bg-card" }
+    v.li { v =>
+        v.class("rounded-xl border p-3 $edge")
+        box(mut v, "flex items-start gap-3") { v =>
+            leaf(mut v, "span", if s.setup_step >= at { STEP_ON } else { STEP_OFF }, "${at + 1}")
+            box(mut v, "space-y-1") { v =>
+                leaf(mut v, "p", "text-sm font-semibold", title)
+                leaf(mut v, "p", "text-muted-foreground text-xs", text)
+            }
+        }
+    }
+}
+
+priv fn setup_database(mut v: web.View<Msg>) {
+    box(mut v, "space-y-4") { v =>
+        box(mut v, SETUP_DB) { v =>
+            box(mut v, "space-y-1") { v =>
+                leaf(mut v, "p", "text-muted-foreground text-sm font-medium", "Detected database")
+                leaf(mut v, "p", "text-foreground text-base font-semibold", "SQLite")
+                leaf(mut v, "p", "text-muted-foreground text-sm", "SQLite stores all data in a single file. Make sure that file is persisted when running in containers.")
+            }
+            v.span { v =>
+                v.class(SETUP_DB_BADGE)
+                v.attr("data-slot", "status-badge")
+                icon(mut v, "database", "24", "size-3.5 shrink-0")
+                leaf(mut v, "span", "min-w-0 truncate leading-normal", "SQLite")
+            }
+        }
+        v.div { v =>
+            v.class(ALERT)
+            v.attr("role", "alert")
+            v.attr("data-slot", "alert")
+            v.div { v =>
+                v.class(ALERT_TITLE)
+                v.attr("data-slot", "alert-title")
+                icon(mut v, "hard-drive", "24", "size-4 text-amber-500")
+                v.text("Persist your data file")
+            }
+            v.div { v =>
+                v.class(ALERT_TEXT)
+                v.attr("data-slot", "alert-description")
+                leaf(mut v, "p", "", "When running in containers or ephemeral environments, ensure the SQLite file is mapped to persistent storage to avoid data loss on restart.")
+            }
+        }
+    }
+}
+
+priv fn setup_admin(s: State, mut v: web.View<Msg>) {
+    box(mut v, "grid gap-4 sm:grid-cols-2") { v =>
+        text_field(s, .Username, "username", "Administrator username", "Choose a username", "username", mut v)
+        v.div { v =>
+            v.class("grid gap-2")
+            v.attr("data-slot", "form-item")
+            v.label { v =>
+                v.class(LABEL)
+                v.attr("data-slot", "form-label")
+                v.attr("for", "password")
+                v.text("Password")
+            }
+            password_input(s, .Password, "password", "Set a secure password (min. 8 characters)", "new-password", mut v)
+            password_strength(s.password, mut v)
+        }
+        v.div { v =>
+            v.class("grid gap-2 sm:col-span-2")
+            v.attr("data-slot", "form-item")
+            v.label { v =>
+                v.class(LABEL)
+                v.attr("data-slot", "form-label")
+                v.attr("for", "confirmPassword")
+                v.text("Confirm password")
+            }
+            password_input(s, .Password2, "confirmPassword", "Repeat the administrator password", "new-password", mut v)
+            password_match(s.password, s.password2, mut v)
+        }
+    }
+}
+
+priv fn setup_mode(s: State, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("grid gap-2")
+        v.attr("data-slot", "form-item")
+        v.div { v =>
+            v.class(LABEL)
+            v.attr("data-slot", "form-label")
+            v.text("How will you use the platform?")
+        }
+        v.div { v =>
+            v.class("grid w-full gap-3 sm:grid-cols-3")
+            v.attr("role", "radiogroup")
+            v.attr("data-slot", "radio-group")
+            mode_card(s.setup_mode == 0, .SetupMode(0), "External operations", "Serve multiple users or teams with billing and quota control.", "building-2", mut v)
+            mode_card(s.setup_mode == 1, .SetupMode(1), "Personal use", "Best for single-tenant deployments. Pricing and billing options stay hidden.", "house", mut v)
+            mode_card(s.setup_mode == 2, .SetupMode(2), "Demo site", "Showcase core capabilities with demo credentials and limited access.", "presentation", mut v)
+        }
+    }
+}
+
+priv fn mode_card(on: bool, msg: Msg, title: str, text: str, icon_name: str, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class(MODE_CARD)
+        v.attr("role", "radio")
+        v.attr("aria-checked", if on { "true" } else { "false" })
+        v.attr("aria-label", title)
+        v.attr("tabindex", "0")
+        v.attr("data-slot", "label")
+        v.on_click(msg)
+        v.on_keydown(msg)
+        box(mut v, "flex items-center gap-3") { v =>
+            v.span { v =>
+                v.class(RADIO)
+                v.attr("data-slot", "radio-group-item")
+                if on { v.attr("data-checked", "") }
+                if !on { v.attr("data-unchecked", "") }
+                if on {
+                    v.span { v =>
+                        v.class("flex size-4 items-center justify-center")
+                        v.attr("data-slot", "radio-group-indicator")
+                        leaf(mut v, "span", "bg-primary-foreground absolute top-1/2 left-1/2 size-2 -translate-x-1/2 -translate-y-1/2 rounded-full", "")
+                    }
+                }
+            }
+            box(mut v, "") { v =>
+                leaf(mut v, "span", "text-base leading-none font-semibold", title)
+                leaf(mut v, "p", "text-muted-foreground mt-2 text-sm", text)
+            }
+            icon(mut v, icon_name, "24", "text-muted-foreground/70 group-hover:text-primary group-focus-within:text-primary group-has-data-[checked]:text-primary ml-auto size-5 shrink-0 transition")
+        }
+    }
+}
+
+priv const MODE_CARD: str = "text-sm leading-none hover:border-primary/40 focus-within:border-primary/50 has-data-[checked]:border-primary has-data-[checked]:ring-primary/20 group bg-card border-muted flex cursor-pointer flex-col gap-3 rounded-xl border p-4 font-normal transition-all has-data-[checked]:ring-2"
+
+priv const RADIO: str = "group/radio-group-item peer border-input data-checked:border-primary data-checked:bg-primary data-checked:text-primary-foreground relative flex aspect-square size-4 shrink-0 rounded-full border outline-none mt-1"
+
+priv fn setup_review(s: State, mut v: web.View<Msg>) {
+    box(mut v, "flex flex-col items-center gap-6 text-center") { v =>
+        box(mut v, "rounded-2xl bg-emerald-500/10 p-4 text-emerald-600 dark:bg-emerald-500/20 dark:text-emerald-300") { v =>
+            icon(mut v, "circle-check-big", "24", "size-8")
+        }
+        box(mut v, "space-y-2") { v =>
+            leaf(mut v, "h2", "text-2xl font-semibold tracking-tight", "Ready to initialize")
+            leaf(mut v, "p", "text-muted-foreground max-w-lg text-sm sm:text-base", "Double check the configuration below. Your system will be locked until initialization is complete.")
+        }
+        box(mut v, "bg-card w-full rounded-xl border p-6 text-left shadow-sm sm:p-8") { v =>
+            v.el("dl") { v =>
+                v.class("grid gap-6")
+                review_line("Database", "sqlite", mut v)
+                v.div { v =>
+                    v.class("bg-border shrink-0 h-px w-full")
+                    v.attr("role", "separator")
+                }
+                review_line("Administrator account", s.username, mut v)
+                v.div { v =>
+                    v.class("bg-border shrink-0 h-px w-full")
+                    v.attr("role", "separator")
+                }
+                review_line("Usage mode", match s.setup_mode { 1 => "Personal use mode", 2 => "Demo site mode", _ => "External operations mode" }, mut v)
+            }
+        }
+    }
+}
+
+priv fn review_line(name: str, text: str, mut v: web.View<Msg>) {
+    box(mut v, "space-y-1.5") { v =>
+        leaf(mut v, "dt", "text-muted-foreground text-xs font-medium tracking-wide uppercase", name)
+        leaf(mut v, "dd", "text-sm font-semibold", text)
+    }
+}

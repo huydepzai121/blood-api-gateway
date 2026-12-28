@@ -1,0 +1,985 @@
+/// Turns messages and replies into new state and new requests.
+namespace console
+
+priv const SUB_POPSTATE: u32 = 1
+priv const SUB_KEYS: u32 = 2
+priv const MEDIA_PHONE: u32 = 3
+priv const CLOCK_ID: u32 = 4
+priv const MEASURE_ID: u32 = 5
+priv const TIMER_REFRESH: u32 = 6
+priv const TIMER_SEARCH: u32 = 7
+priv const TIMER_COPIED: u32 = 8
+priv const SUB_RESIZE: u32 = 9
+/// Toast timers and calls count up from these, so an old one is never taken for a new one.
+priv const TOAST_BASE: u32 = 1_000_000
+priv const CALL_BASE: u32 = 2_000_000
+
+/// The access token lives 15 minutes; it is renewed well before.
+priv const REFRESH_MS: u32 = 600_000
+
+@derive(Copy, Eq, Show)
+pub enum Ask {
+    Setup
+    Refresh
+    SignIn
+    SignUp
+    SetUp
+    SignOut
+    Keys
+    Channels
+    Logs
+    Stat
+    SaveKey(i64)
+    MoreKeys(i64)
+    KeyStatus(i64, i64)
+    Secret(i64)
+    DropKey
+    SaveChannel(i64)
+    ChannelStatus(i64)
+    ChannelStep
+    DropChannel
+}
+
+/// A request in flight, kept so it can be sent again with a fresh token.
+pub struct Call {
+    pub id: u32
+    pub ask: Ask
+    pub method: str
+    pub url: str
+    pub body: str
+    pub again: bool
+}
+
+priv fn is_list(ask: Ask) -> bool {
+    match ask {
+        .Keys | .Channels | .Logs | .Stat => true,
+        _ => false,
+    }
+}
+
+priv fn send(mut s: State, ask: Ask, method: str, url: str, body: str, mut cmds: web.Cmds<Msg>) {
+    // A newer list request replaces the older one; its reply is then ignored.
+    if is_list(ask) {
+        let i: u64 = 0
+        while i < s.calls.len() {
+            if s.calls[i].ask == ask { let _ = try s.calls.swap_remove(i) } else { i += 1 }
+        }
+    }
+    start_call(mut s, Call { id: 0, ask, method: method.clone(), url: url.clone(), body: body.clone(), again: false }, mut cmds)
+}
+
+priv fn start_call(mut s: State, move c: Call, mut cmds: web.Cmds<Msg>) {
+    s.last_call += 1
+    c.id = CALL_BASE + s.last_call
+    let req = web.FetchReq.new(c.method, c.url)
+    if !c.body.is_empty() { req.header("Content-Type", "application/json") }
+    if !s.token.is_empty() && c.ask != Ask.Refresh {
+        req.header("Authorization", "Bearer ${s.token}")
+        req.header("New-Api-User", "${s.user.id}")
+    }
+    req.body = c.body.clone()
+    cmds.fetch(c.id, req)
+    s.calls.push(move c)
+}
+
+priv fn toast(mut s: State, ok: bool, text: str, mut cmds: web.Cmds<Msg>) {
+    let id = s.toast.id + 1
+    s.toast = Toast { id, ok, text: text.clone() }
+    cmds.timeout(TOAST_BASE + id, 4000)
+}
+
+pub fn init(mut s: State, mut cmds: web.Cmds<Msg>) {
+    cmds.subscribe(SUB_POPSTATE, "popstate")
+    cmds.subscribe(SUB_KEYS, "keydown")
+    cmds.subscribe(SUB_RESIZE, "resize")
+    cmds.match_media(MEDIA_PHONE, "(max-width: 767px)")
+    cmds.clock(CLOCK_ID)
+    cmds.set_title("New API")
+    send(mut s, .Setup, "GET", "/api/setup", "", mut cmds)
+}
+
+// ── Moving around ────────────────────────────────────────────────────────────
+
+/// Shows `to`, or the page the visitor is allowed to see instead, and loads its rows.
+priv fn visit(mut s: State, to: Route, mut cmds: web.Cmds<Msg>) {
+    let next = to
+    if s.auth == Auth.In {
+        if to == Route.SignIn || to == Route.SignUp || to == Route.Setup { next = s.home() }
+        if to == Route.Channels && !s.is_admin() { next = .Keys }
+    } else if !is_public(to) {
+        next = .SignIn
+        s.after = to
+    }
+    if next != s.route { s.paging = first_page(next) }
+    s.route = next
+    s.menu = .None
+    s.sheet = .None
+    s.dialog = .None
+    s.nav_open = false
+    s.auth_error = ""
+    s.show_password = false
+    cmds.set_title("New API")
+    if s.auth == Auth.In { load(mut s, mut cmds) }
+}
+
+priv fn go(mut s: State, to: Route, mut cmds: web.Cmds<Msg>) {
+    visit(mut s, to, mut cmds)
+    cmds.push_state(route_path(s.route))
+}
+
+priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
+    cmds.clock(CLOCK_ID)
+    let page = "p=${s.paging.page}&page_size=${s.paging.size}"
+    match s.route {
+        .Keys => {
+            s.loading = true
+            let name = web.percent_encode(s.key_name.trim())
+            let key = web.percent_encode(s.key_text.trim())
+            let status = if s.key_status > 0 { "&status=${s.key_status}" } else { "" }
+            let path = if name.is_empty() && key.is_empty() && status.is_empty() { "/api/token/" } else { "/api/token/search" }
+            send(mut s, .Keys, "GET", "$path?$page&keyword=$name&token=$key$status", "", mut cmds)
+        }
+        .Channels => {
+            s.loading = true
+            let word = web.percent_encode(s.channel_word.trim())
+            let model = web.percent_encode(s.channel_model.trim())
+            let status = match s.channel_status {
+                1 => "&status=enabled",
+                2 => "&status=disabled",
+                _ => "",
+            }
+            let dir = if s.sort_up { "asc" } else { "desc" }
+            let path = if word.is_empty() && model.is_empty() { "/api/channel/" } else { "/api/channel/search" }
+            send(
+                mut s, .Channels, "GET",
+                "$path?$page&keyword=$word&model=$model$status&sort_by=${sort_key(s.sort)}&sort_order=$dir", "", mut cmds,
+            )
+        }
+        .Logs => {
+            s.loading = true
+            if s.log.from == 0 { s.reset_range() }
+            let query = s.log_query()
+            let base = if s.is_admin() && !s.log.mine { "/api/log" } else { "/api/log/self" }
+            send(mut s, .Logs, "GET", "$base/?$page&$query", "", mut cmds)
+            send(mut s, .Stat, "GET", "$base/stat?$query", "", mut cmds)
+        }
+        _ => {},
+    }
+}
+
+/// Today from local midnight to an hour from now, like the original.
+priv fn State.reset_range(mut s: State) {
+    let local = s.now + s.tz_min * 60
+    s.log.from = s.now - local % 86_400
+    s.log.until = s.now + 3600
+}
+
+priv fn State.log_query(s: State) -> str {
+    let f = s.log
+    let out = "type=${f.kind}&start_timestamp=${f.from}&end_timestamp=${f.until}"
+    for (name, text) in [
+        ("model_name", f.model), ("group", f.group), ("token_name", f.token), ("username", f.user), ("channel", f.channel),
+        ("request_id", f.request),
+    ] {
+        let t = text.trim()
+        if !t.is_empty() { out.push("&$name=${web.percent_encode(t)}") }
+    }
+    out
+}
+
+pub fn LogFilter.is_default(f: LogFilter) -> bool {
+    f.kind == 0 && f.model.is_empty() && f.group.is_empty() && f.token.is_empty() && f.user.is_empty()
+        && f.channel.is_empty() && f.request.is_empty()
+}
+
+// ── Text fields ──────────────────────────────────────────────────────────────
+
+pub fn State.field_text(s: State, field: Field) -> str {
+    match field {
+        .Username => s.username.clone(),
+        .Password => s.password.clone(),
+        .Password2 => s.password2.clone(),
+        .KeyName => s.key_form.name.clone(),
+        .KeyQuota => s.key_form.quota.clone(),
+        .KeyCount => s.key_form.count.clone(),
+        .KeyModels => s.key_form.models.clone(),
+        .KeyIps => s.key_form.ips.clone(),
+        .ChannelName => s.channel_form.name.clone(),
+        .ChannelOrg => s.channel_form.org.clone(),
+        .ChannelBase => s.channel_form.base_url.clone(),
+        .ChannelKey => s.channel_form.key.clone(),
+        .ChannelModels => s.channel_form.typing.clone(),
+        .ChannelPriority => s.channel_form.priority.clone(),
+        .ChannelWeight => s.channel_form.weight.clone(),
+        .ChannelMapping => s.channel_form.mapping.clone(),
+        .ChannelTestModel => s.channel_form.test_model.clone(),
+        .ChannelTag => s.channel_form.tag.clone(),
+        .ChannelRemark => s.channel_form.remark.clone(),
+        .ProviderSearch => s.provider_word.clone(),
+        .FilterKeyName => s.key_name.clone(),
+        .FilterKeyText => s.key_text.clone(),
+        .FilterChannel => s.channel_word.clone(),
+        .FilterChannelModel => s.channel_model.clone(),
+        .LogModel => s.log.model.clone(),
+        .LogGroup => s.log.group.clone(),
+        .LogToken => s.log.token.clone(),
+        .LogUser => s.log.user.clone(),
+        .LogChannel => s.log.channel.clone(),
+        .LogRequest => s.log.request.clone(),
+    }
+}
+
+priv fn typed(mut s: State, field: Field, move text: str, mut cmds: web.Cmds<Msg>) {
+    match field {
+        .Username => s.username = text,
+        .Password => s.password = text,
+        .Password2 => s.password2 = text,
+        .KeyName => {
+            s.key_form.name = text
+            s.key_form.name_error = ""
+        }
+        .KeyQuota => {
+            s.key_form.quota = text
+            s.key_form.quota_error = ""
+        }
+        .KeyCount => s.key_form.count = text,
+        .KeyModels => s.key_form.models = text,
+        .KeyIps => s.key_form.ips = text,
+        .ChannelName => {
+            s.channel_form.name = text
+            s.channel_form.name_error = ""
+        }
+        .ChannelOrg => s.channel_form.org = text,
+        .ChannelBase => s.channel_form.base_url = text,
+        .ChannelKey => {
+            s.channel_form.key = text
+            s.channel_form.key_error = ""
+        }
+        .ChannelModels => {
+            s.channel_form.typing = text
+            s.channel_form.models_error = ""
+            // A comma finishes the name. Pasted lists arrive with several.
+            if s.channel_form.typing.contains(",") { add_models(mut s.channel_form) }
+        }
+        .ChannelPriority => s.channel_form.priority = text,
+        .ChannelWeight => s.channel_form.weight = text,
+        .ChannelMapping => s.channel_form.mapping = text,
+        .ChannelTestModel => s.channel_form.test_model = text,
+        .ChannelTag => s.channel_form.tag = text,
+        .ChannelRemark => s.channel_form.remark = text,
+        .ProviderSearch => s.provider_word = text,
+        .FilterKeyName => {
+            s.key_name = text
+            cmds.timeout(TIMER_SEARCH, 350)
+        }
+        .FilterKeyText => {
+            s.key_text = text
+            cmds.timeout(TIMER_SEARCH, 350)
+        }
+        .FilterChannel => {
+            s.channel_word = text
+            cmds.timeout(TIMER_SEARCH, 350)
+        }
+        .FilterChannelModel => {
+            s.channel_model = text
+            cmds.timeout(TIMER_SEARCH, 350)
+        }
+        .LogModel => s.log.model = text,
+        .LogGroup => s.log.group = text,
+        .LogToken => s.log.token = text,
+        .LogUser => s.log.user = text,
+        .LogChannel => s.log.channel = text,
+        .LogRequest => s.log.request = text,
+    }
+}
+
+/// Moves what is typed in the model box into the list.
+priv fn add_models(mut f: ChannelForm) {
+    let all = joined(f.models, ",")
+    f.models = words("$all,${f.typing}")
+    f.typing = ""
+}
+
+// ── Accounts ─────────────────────────────────────────────────────────────────
+
+priv fn password_problem(s: State) -> str {
+    let n = strength(s.password).count
+    if n < 8 || n > 128 { return "Password must contain between 8 and 128 characters." }
+    if s.password != s.password2 { return "Passwords do not match" }
+    ""
+}
+
+priv fn setup_next(mut s: State, mut cmds: web.Cmds<Msg>) {
+    if s.busy { return }
+    if s.setup_step == 1 {
+        let problem = if s.username.trim().is_empty() { "Please enter an administrator username" } else { password_problem(s) }
+        if !problem.is_empty() {
+            toast(mut s, false, problem, mut cmds)
+            return
+        }
+    }
+    if s.setup_step < 3 {
+        s.setup_step += 1
+        return
+    }
+    s.busy = true
+    let body = json_object([
+        ("username", json_text(s.username.trim())), ("password", json_text(s.password)),
+        ("confirmPassword", json_text(s.password2)), ("SelfUseModeEnabled", "${s.setup_mode == 1}"),
+        ("DemoSiteEnabled", "${s.setup_mode == 2}"),
+    ])
+    send(mut s, .SetUp, "POST", "/api/setup", body, mut cmds)
+}
+
+pub fn json_text(text: str) -> str { std.json.encode(text.clone()) }
+
+pub fn json_object(pairs: [(str, str)]) -> str {
+    let out = "{"
+    for i in 0..pairs.len() {
+        if i > 0 { out.push(",") }
+        out.push("\"${pairs[i].0}\":${pairs[i].1}")
+    }
+    out.push("}")
+    out
+}
+
+priv fn signed_in(mut s: State, move got: Session, mut cmds: web.Cmds<Msg>) {
+    s.token = got.access_token.clone()
+    s.user = got.user
+    s.auth = .In
+    cmds.timeout(TIMER_REFRESH, REFRESH_MS)
+}
+
+priv fn signed_out(mut s: State, mut cmds: web.Cmds<Msg>) {
+    let here = s.route
+    let phone = s.mobile
+    let toast_id = s.toast.id
+    let last = s.last_call
+    let now = s.now
+    let tz = s.tz_min
+    s = State { route: here, auth: .Out, mobile: phone, last_call: last, now, tz_min: tz }
+    s.toast.id = toast_id
+    visit(mut s, here, mut cmds)
+    cmds.replace_state(route_path(s.route))
+}
+
+// ── Keys ─────────────────────────────────────────────────────────────────────
+
+priv fn key_form_of(k: KeyRow) -> KeyForm {
+    KeyForm {
+        name: k.name.clone(),
+        quota: trim_decimal(k.remain_quota.to_f64() / QUOTA_PER_UNIT.to_f64(), 6),
+        models: joined(words(k.model_limits), ", "),
+        ips: (k.allow_ips ?? "").clone(),
+        group: k.group.clone(),
+        unlimited: k.unlimited_quota,
+        advanced: k.model_limits_enabled || !(k.allow_ips ?? "").is_empty(),
+        expiry: if k.expired_time < 0 { .Never } else { .Keep },
+        expires_at: k.expired_time,
+    }
+}
+
+priv fn save_key(mut s: State, mut cmds: web.Cmds<Msg>) {
+    let .Key(id) = s.sheet else { return }
+    if s.busy { return }
+    let ok = true
+    if s.key_form.name.trim().is_empty() {
+        s.key_form.name_error = "Please enter a name"
+        ok = false
+    }
+    if !s.key_form.unlimited && parse_dollars(s.key_form.quota).is_none() {
+        s.key_form.quota_error = "Please enter a valid amount"
+        ok = false
+    }
+    if !ok {
+        toast(mut s, false, "Please fix the highlighted fields before saving", mut cmds)
+        return
+    }
+    s.busy = true
+    let count = std.num.min(std.num.max(std.num.parse_i64(s.key_form.count.trim()) ?? 1, 1), 100)
+    send_key(mut s, id, if id == 0 { count } else { 1 }, count > 1 && id == 0, mut cmds)
+}
+
+/// Saves one key; `left` counts how many of a batch are still to create, this one included.
+priv fn send_key(mut s: State, id: i64, left: i64, batch: bool, mut cmds: web.Cmds<Msg>) {
+    let f = s.key_form
+    let models = words(f.models)
+    let expires = match f.expiry {
+        .Never => -1,
+        .Month => s.now + 30 * 86_400,
+        .Day => s.now + 86_400,
+        .Hour => s.now + 3600,
+        .Keep => f.expires_at,
+    }
+    let quota = if f.unlimited { 0 } else { parse_dollars(f.quota) ?? 0 }
+    let name = if batch { "${f.name.trim()}-$left" } else { f.name.trim() }
+    let body = json_object([
+        ("id", "$id"), ("status", "${s.key_status_of(id)}"), ("name", json_text(name)), ("remain_quota", "$quota"),
+        ("expired_time", "$expires"), ("unlimited_quota", "${f.unlimited}"), ("model_limits_enabled", "${!models.is_empty()}"),
+        ("model_limits", json_text(joined(models, ","))), ("allow_ips", json_text(joined(words(f.ips), "\n"))),
+        ("group", json_text(f.group)),
+    ])
+    let ask: Ask = if id == 0 { .MoreKeys(left - 1) } else { .SaveKey(id) }
+    send(mut s, ask, if id == 0 { "POST" } else { "PUT" }, "/api/token/", body, mut cmds)
+}
+
+priv fn State.key_status_of(s: State, id: i64) -> i64 {
+    for k in s.keys { if k.id == id { return k.status } }
+    1
+}
+
+// ── Channels ─────────────────────────────────────────────────────────────────
+
+priv fn channel_form_of(c: ChannelRow) -> ChannelForm {
+    ChannelForm {
+        kind: c.kind,
+        name: c.name.clone(),
+        org: (c.openai_organization ?? "").clone(),
+        base_url: (c.base_url ?? "").clone(),
+        models: words(c.models),
+        group: c.group.clone(),
+        priority: "${c.priority}",
+        weight: "${c.weight}",
+        mapping: (c.model_mapping ?? "").clone(),
+        test_model: (c.test_model ?? "").clone(),
+        tag: (c.tag ?? "").clone(),
+        remark: (c.remark ?? "").clone(),
+        auto_ban: (c.auto_ban ?? 1) != 0,
+        status: c.status,
+    }
+}
+
+priv fn save_channel(mut s: State, mut cmds: web.Cmds<Msg>) {
+    let .Channel(id) = s.sheet else { return }
+    if s.busy { return }
+    // Enter in the model box finishes that name first.
+    if !s.channel_form.typing.trim().is_empty() { add_models(mut s.channel_form) }
+    let ok = true
+    if s.channel_form.name.trim().is_empty() {
+        s.channel_form.name_error = "Please enter a name"
+        ok = false
+    }
+    if id == 0 && s.channel_form.key.trim().is_empty() {
+        s.channel_form.key_error = "Please enter an API key"
+        ok = false
+    }
+    if s.channel_form.models.is_empty() {
+        s.channel_form.models_error = "Please add at least one model"
+        ok = false
+    }
+    if !ok {
+        s.channel_form.tab = 0
+        toast(mut s, false, "Please fix the highlighted fields before saving", mut cmds)
+        return
+    }
+    let mapping = s.channel_form.mapping.trim()
+    if !mapping.is_empty() && !(try std.json.decode<std.json.Value>(mapping)).is_ok() {
+        s.channel_form.tab = 1
+        toast(mut s, false, "Model mapping must be valid JSON", mut cmds)
+        return
+    }
+    s.busy = true
+    let f = s.channel_form
+    let fields: Vec<(str, str)> = [
+        ("type", "${f.kind}"), ("name", json_text(f.name.trim())), ("base_url", json_text(f.base_url.trim())),
+        ("models", json_text(joined(f.models, ","))), ("group", json_text(f.group)),
+        ("priority", "${std.num.parse_i64(f.priority.trim()) ?? 0}"), ("weight", "${std.num.max(std.num.parse_i64(f.weight.trim()) ?? 0, 0)}"),
+        ("model_mapping", json_text(mapping)), ("test_model", json_text(f.test_model.trim())), ("tag", json_text(f.tag.trim())),
+        ("remark", json_text(f.remark.trim())), ("openai_organization", json_text(f.org.trim())),
+        ("auto_ban", if f.auto_ban { "1" } else { "0" }),
+    ]
+    if !f.key.trim().is_empty() { fields.push(("key", json_text(f.key.trim()))) }
+    if id == 0 {
+        let body = "{\"mode\":\"single\",\"channel\":${json_object(fields)}}"
+        send(mut s, .SaveChannel(0), "POST", "/api/channel/", body, mut cmds)
+    } else {
+        fields.push(("id", "$id"))
+        send(mut s, .SaveChannel(id), "PUT", "/api/channel/", json_object(fields), mut cmds)
+    }
+}
+
+// ── Events ───────────────────────────────────────────────────────────────────
+
+priv fn menu_selector(m: Menu) -> str {
+    match m {
+        .None => "",
+        .Account => "#menu-account",
+        .PageSize => "#menu-page-size",
+        .KeyRow(id) => "#menu-key-$id",
+        .KeyStatus => "#menu-key-status",
+        .ChannelRow(id) => "#menu-channel-$id",
+        .ChannelStatus => "#menu-channel-status",
+        .ChannelSort => "#menu-sort",
+        .LogType => "#menu-log-type",
+    }
+}
+
+/// Back to the first page of the list, with whatever filter changed.
+priv fn reload_first(mut s: State, mut cmds: web.Cmds<Msg>) {
+    s.menu = .None
+    s.paging.page = 1
+    load(mut s, mut cmds)
+}
+
+pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -> bool {
+    match msg {
+        .Go(to) => {
+            if !web.ClickEvent.parse(ev.value).is_plain_left() { return false }
+            cmds.prevent_default()
+            if to == s.route && s.auth == Auth.In {
+                s.nav_open = false
+                load(mut s, mut cmds)
+            } else {
+                go(mut s, to, mut cmds)
+            }
+        }
+        .Unavailable => {
+            cmds.prevent_default()
+            s.menu = .None
+            toast(mut s, false, "Not part of this version yet", mut cmds)
+        }
+        .ToggleSidebar => if s.mobile { s.nav_open = !s.nav_open } else { s.collapsed = !s.collapsed },
+        .CloseNav => s.nav_open = false,
+        .OpenMenu(m) => {
+            if s.menu == m {
+                s.menu = .None
+            } else {
+                s.menu = m
+                s.anchor = Anchor {}
+                cmds.measure(MEASURE_ID, menu_selector(m))
+            }
+        }
+        .CloseMenu => s.menu = .None,
+        .CloseToast => s.toast.text = "",
+        .Type(field) => typed(mut s, field, ev.value.clone(), mut cmds),
+        .ShowPassword => s.show_password = !s.show_password,
+        .SubmitSignIn => {
+            cmds.prevent_default()
+            if s.busy { return false }
+            if s.username.trim().is_empty() || s.password.is_empty() {
+                toast(mut s, false, "Please enter your username and password", mut cmds)
+                return true
+            }
+            s.busy = true
+            s.auth_error = ""
+            let body = json_object([("username", json_text(s.username.trim())), ("password", json_text(s.password))])
+            send(mut s, .SignIn, "POST", "/api/user/login", body, mut cmds)
+        }
+        .SubmitSignUp => {
+            cmds.prevent_default()
+            if s.busy { return false }
+            let problem = if s.username.trim().is_empty() { "Please enter your username" } else { password_problem(s) }
+            if !problem.is_empty() {
+                toast(mut s, false, problem, mut cmds)
+                return true
+            }
+            s.busy = true
+            let body = json_object([("username", json_text(s.username.trim())), ("password", json_text(s.password))])
+            send(mut s, .SignUp, "POST", "/api/user/register", body, mut cmds)
+        }
+        .SignOut => {
+            s.menu = .None
+            send(mut s, .SignOut, "POST", "/api/user/auth/logout", "", mut cmds)
+        }
+        .SetupNext => {
+            cmds.prevent_default()
+            setup_next(mut s, mut cmds)
+        }
+        .SetupBack => if s.setup_step > 0 { s.setup_step -= 1 },
+        .SetupMode(mode) => {
+            // Also bound to keys: only Enter and Space choose.
+            if ev.kind == web.EVENT_KEYDOWN {
+                let k = web.KeyEvent.parse(ev.value).key
+                if k != "Enter" && k != " " { return false }
+                cmds.prevent_default()
+            }
+            s.setup_mode = mode
+        }
+        .Reload => load(mut s, mut cmds),
+        .PageGo(n) => {
+            if n == s.paging.page { return false }
+            s.paging.page = n
+            load(mut s, mut cmds)
+        }
+        .PageSize(n) => {
+            s.paging.size = n
+            reload_first(mut s, mut cmds)
+        }
+        .PickKeyStatus(n) => {
+            s.key_status = if s.key_status == n { 0 } else { n }
+            reload_first(mut s, mut cmds)
+        }
+        .PickChannelStatus(n) => {
+            s.channel_status = if s.channel_status == n { 0 } else { n }
+            reload_first(mut s, mut cmds)
+        }
+        .PickSort(n) => {
+            if s.sort == n && s.menu == Menu.None { s.sort_up = !s.sort_up }
+            s.sort = n
+            reload_first(mut s, mut cmds)
+        }
+        .FlipSort => {
+            s.sort_up = !s.sort_up
+            reload_first(mut s, mut cmds)
+        }
+        .OpenSheet(sheet) => open_sheet(mut s, sheet, mut cmds),
+        .CloseSheet => {
+            s.sheet = .None
+            s.busy = false
+        }
+        .SaveKey => {
+            cmds.prevent_default()
+            save_key(mut s, mut cmds)
+        }
+        .KeyUnlimited => s.key_form.unlimited = !s.key_form.unlimited,
+        .KeyAdvanced => s.key_form.advanced = !s.key_form.advanced,
+        .KeyExpiry(to) => s.key_form.expiry = to,
+        .KeyStatus(id) => {
+            let to: i64 = if s.key_status_of(id) == 1 { 2 } else { 1 }
+            send(mut s, .KeyStatus(id, to), "PUT", "/api/token/?status_only=true", "{\"id\":$id,\"status\":$to}", mut cmds)
+        }
+        .KeyCopy(id) => {
+            s.menu = .None
+            send(mut s, .Secret(id), "POST", "/api/token/$id/key", "", mut cmds)
+        }
+        .PickProvider(kind) => {
+            // Changing the provider of an open form keeps the rest of it.
+            if s.editing_channel == 0 && s.channel_form.name.is_empty() { s.channel_form = ChannelForm { kind } }
+            s.channel_form.kind = kind
+            s.sheet = .Channel(s.editing_channel)
+            cmds.focus_sel("[role=dialog]")
+        }
+        .SaveChannel => {
+            cmds.prevent_default()
+            save_channel(mut s, mut cmds)
+        }
+        .ChannelTab(tab) => s.channel_form.tab = tab,
+        .ChannelAutoBan => s.channel_form.auto_ban = !s.channel_form.auto_ban,
+        .ChannelStatus(id) => {
+            let to: i64 = 1
+            for c in s.channels { if c.id == id && c.status == 1 { to = 2 } }
+            send(mut s, .ChannelStatus(to), "POST", "/api/channel/$id/status", "{\"status\":$to}", mut cmds)
+        }
+        .ChannelStep(id, first, n) => {
+            for i in 0..s.channels.len() {
+                if s.channels[i].id == id {
+                    if first { s.channels[i].priority = n } else { s.channels[i].weight = n }
+                }
+            }
+            let name = if first { "priority" } else { "weight" }
+            send(mut s, .ChannelStep, "PUT", "/api/channel/", "{\"id\":$id,\"$name\":$n}", mut cmds)
+        }
+        .ChannelTable(on) => s.channel_table = on,
+        .DropModel(i) => {
+            if i < s.channel_form.models.len() { let _ = s.channel_form.models.remove(i) catch { _ => return false } }
+        }
+        .ClearModels => s.channel_form.models = [],
+        .CopyModels => {
+            cmds.clipboard_write(joined(s.channel_form.models, ","))
+            toast(mut s, true, "Copied to clipboard", mut cmds)
+        }
+        .AskDelete(d) => {
+            s.menu = .None
+            s.dialog = d
+            cmds.focus_sel("#confirm-delete")
+        }
+        .CloseDialog => s.dialog = .None,
+        .ConfirmDelete => {
+            if s.busy { return false }
+            s.busy = true
+            match s.dialog {
+                .DeleteKey(id) => send(mut s, .DropKey, "DELETE", "/api/token/$id/", "", mut cmds),
+                .DeleteChannel(id) => send(mut s, .DropChannel, "DELETE", "/api/channel/$id/", "", mut cmds),
+                .None => s.busy = false,
+            }
+        }
+        .LogMine(on) => {
+            s.log.mine = on
+            reload_first(mut s, mut cmds)
+        }
+        .PickLogType(n) => {
+            s.log.kind = n
+            reload_first(mut s, mut cmds)
+        }
+        .LogExpand => {
+            s.log.expanded = !s.log.expanded
+            if s.log.expanded { s.filters_open = true }
+        }
+        .LogSearch => {
+            cmds.prevent_default()
+            s.log.until = s.now + 3600
+            reload_first(mut s, mut cmds)
+        }
+        .LogReset => {
+            s.log = LogFilter { mine: s.log.mine, expanded: s.log.expanded }
+            reload_first(mut s, mut cmds)
+        }
+        .ToggleFilters => s.filters_open = !s.filters_open,
+        .HideNames => s.hide_names = !s.hide_names,
+    }
+    true
+}
+
+priv fn open_sheet(mut s: State, sheet: Sheet, mut cmds: web.Cmds<Msg>) {
+    s.menu = .None
+    match sheet {
+        .Key(id) => {
+            s.key_form = KeyForm {}
+            for k in s.keys { if k.id == id { s.key_form = key_form_of(k) } }
+            cmds.focus_sel("[role=dialog]")
+        }
+        .Channel(id) => {
+            s.channel_form = ChannelForm {}
+            for c in s.channels { if c.id == id { s.channel_form = channel_form_of(c) } }
+            s.editing_channel = id
+            cmds.focus_sel("[role=dialog]")
+        }
+        .PickProvider => {
+            s.provider_word = ""
+            // Opened from the form it changes the provider; opened from the page it starts a new channel.
+            if !(s.sheet is .Channel(_)) {
+                s.editing_channel = 0
+                s.channel_form = ChannelForm {}
+            }
+            cmds.focus_sel("[role=dialog]")
+        }
+        .None => {},
+    }
+    s.sheet = sheet
+}
+
+// ── Replies ──────────────────────────────────────────────────────────────────
+
+pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool {
+    match ev {
+        .FetchOk(id, reply) => return answered(mut s, id, reply.status, reply.body, mut cmds),
+        .FetchErr(id, _) => return answered(mut s, id, 0, "", mut cmds),
+        .Media(MEDIA_PHONE, on) => {
+            s.mobile = on
+            s.menu = .None
+            s.nav_open = false
+        }
+        .Clock(CLOCK_ID, c) => {
+            s.now = (c.epoch_ms / 1000.0).to_i64()
+            // Browsers count minutes to add to local time to get UTC.
+            s.tz_min = 0 - c.tz_offset_min.to_i64()
+        }
+        .Measure(MEASURE_ID, r) => {
+            s.anchor = Anchor {
+                left: r.left.to_i64(), top: r.top.to_i64(), right: (r.left + r.width).to_i64(),
+                bottom: (r.top + r.height).to_i64(), ready: true,
+            }
+        }
+        .PopState(path) => visit(mut s, route_of(path), mut cmds),
+        .WindowResize(_) => {
+            if s.menu == Menu.None { return false }
+            s.menu = .None
+        }
+        .WindowKey(_, k) => {
+            if k.key != "Escape" { return false }
+            if s.menu != Menu.None {
+                s.menu = .None
+            } else if s.dialog != Dialog.None {
+                s.dialog = .None
+            } else if s.sheet != Sheet.None {
+                s.sheet = .None
+                s.busy = false
+            } else if s.nav_open {
+                s.nav_open = false
+            } else {
+                return false
+            }
+        }
+        .Timeout(id) => {
+            if id == TIMER_REFRESH {
+                if s.auth == Auth.In { send(mut s, .Refresh, "POST", "/api/user/auth/refresh", "", mut cmds) }
+                return false
+            }
+            if id == TIMER_SEARCH {
+                reload_first(mut s, mut cmds)
+            } else if id == TIMER_COPIED {
+                s.copied = 0
+            } else if id == TOAST_BASE + s.toast.id {
+                s.toast.text = ""
+            } else {
+                return false
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+priv fn answered(mut s: State, id: u32, status: u32, body: str, mut cmds: web.Cmds<Msg>) -> bool {
+    let at = s.calls.len()
+    for i in 0..s.calls.len() { if s.calls[i].id == id { at = i } }
+    if at == s.calls.len() { return false }
+    let call = s.calls.remove(at) catch { _ => return false }
+    if status == 401 && s.auth == Auth.In && !call.again && call.ask != Ask.Refresh {
+        // The token ran out: get a new one, then send this again.
+        call.again = true
+        s.waiting.push(move call)
+        if s.waiting.len() == 1 { send(mut s, .Refresh, "POST", "/api/user/auth/refresh", "", mut cmds) }
+        return false
+    }
+    let r = std.json.decode<Reply>(body) ?? Reply { message: if status == 0 { "Could not reach the server" } else { "The server answered $status" } }
+    finish(mut s, call.ask, r, body, mut cmds)
+    true
+}
+
+/// Shows the server's reason when a change failed. True when it worked.
+priv fn worked(mut s: State, r: Reply, done: str, mut cmds: web.Cmds<Msg>) -> bool {
+    s.busy = false
+    toast(mut s, r.success, if r.success { done } else { r.message }, mut cmds)
+    r.success
+}
+
+priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<Msg>) {
+    match ask {
+        .Setup => {
+            let state = std.json.decode<SetupReply>(body) ?? SetupReply {}
+            if !state.data.status {
+                s.auth = .Out
+                s.route = .Setup
+                cmds.replace_state("/setup")
+                return
+            }
+            send(mut s, .Refresh, "POST", "/api/user/auth/refresh", "", mut cmds)
+        }
+        .Refresh => {
+            let got = (std.json.decode<SessionReply>(body) ?? SessionReply {}).data
+            let first = s.auth == Auth.Checking
+            if got is .Some(session) {
+                signed_in(mut s, session.clone(), mut cmds)
+                while (try s.waiting.pop()) is .Ok(c) { start_call(mut s, c.clone(), mut cmds) }
+                if first {
+                    let here = s.route
+                    visit(mut s, here, mut cmds)
+                    cmds.replace_state(route_path(s.route))
+                }
+            } else {
+                signed_out(mut s, mut cmds)
+            }
+        }
+        .SignIn => {
+            s.busy = false
+            let got = (std.json.decode<SessionReply>(body) ?? SessionReply {}).data
+            if got is .Some(session) {
+                s.password = ""
+                signed_in(mut s, session.clone(), mut cmds)
+                let to = s.after
+                visit(mut s, to, mut cmds)
+                cmds.replace_state(route_path(s.route))
+            } else {
+                s.auth_error = r.message.clone()
+                toast(mut s, false, r.message, mut cmds)
+            }
+        }
+        .SignUp => {
+            if worked(mut s, r, "Account created! Please sign in", mut cmds) {
+                s.password = ""
+                s.password2 = ""
+                go(mut s, .SignIn, mut cmds)
+            }
+        }
+        .SetUp => {
+            if worked(mut s, r, "System initialized successfully! Redirecting…", mut cmds) {
+                s.password = ""
+                s.password2 = ""
+                s.route = .SignIn
+                cmds.replace_state("/sign-in")
+            }
+        }
+        .SignOut => {
+            s.route = .Channels
+            signed_out(mut s, mut cmds)
+        }
+        .Keys => {
+            s.loading = false
+            let got = std.json.decode<KeysReply>(body) ?? KeysReply { message: r.message.clone() }
+            if got.data is .Some(page) {
+                s.paging.total = page.total
+                s.keys = page.items.clone()
+            } else {
+                toast(mut s, false, got.message, mut cmds)
+            }
+        }
+        .Channels => {
+            s.loading = false
+            let got = std.json.decode<ChannelsReply>(body) ?? ChannelsReply { message: r.message.clone() }
+            if got.data is .Some(page) {
+                s.paging.total = page.total
+                s.channels = page.items.clone()
+            } else {
+                toast(mut s, false, got.message, mut cmds)
+            }
+        }
+        .Logs => {
+            s.loading = false
+            let got = std.json.decode<LogsReply>(body) ?? LogsReply { message: r.message.clone() }
+            if got.data is .Some(page) {
+                s.paging.total = page.total
+                s.logs = page.items.clone()
+            } else {
+                toast(mut s, false, got.message, mut cmds)
+            }
+        }
+        .Stat => s.stat = (std.json.decode<StatReply>(body) ?? StatReply {}).data,
+        .SaveKey(_) => {
+            if worked(mut s, r, "API Key updated successfully", mut cmds) {
+                s.sheet = .None
+                load(mut s, mut cmds)
+            }
+        }
+        .MoreKeys(left) => {
+            if r.success && left > 0 {
+                send_key(mut s, 0, left, true, mut cmds)
+                return
+            }
+            if worked(mut s, r, "API Key created successfully", mut cmds) {
+                s.sheet = .None
+                reload_first(mut s, mut cmds)
+            }
+        }
+        .KeyStatus(_, to) => {
+            if worked(mut s, r, if to == 1 { "API Key enabled successfully" } else { "API Key disabled successfully" }, mut cmds) {
+                load(mut s, mut cmds)
+            }
+        }
+        .Secret(id) => {
+            let got = (std.json.decode<SecretReply>(body) ?? SecretReply {}).data
+            if got is .Some(secret) {
+                cmds.clipboard_write("sk-${secret.key}")
+                s.copied = id
+                cmds.timeout(TIMER_COPIED, 2000)
+                toast(mut s, true, "Copied to clipboard", mut cmds)
+            } else {
+                toast(mut s, false, r.message, mut cmds)
+            }
+        }
+        .DropKey => {
+            let ok = worked(mut s, r, "API Key deleted successfully", mut cmds)
+            s.dialog = .None
+            if ok { load(mut s, mut cmds) }
+        }
+        .SaveChannel(id) => {
+            if worked(mut s, r, if id == 0 { "Channel created successfully" } else { "Channel updated successfully" }, mut cmds) {
+                s.sheet = .None
+                load(mut s, mut cmds)
+            }
+        }
+        .ChannelStatus(to) => {
+            if worked(mut s, r, if to == 1 { "Channel enabled successfully" } else { "Channel disabled successfully" }, mut cmds) {
+                load(mut s, mut cmds)
+            }
+        }
+        .ChannelStep => {
+            if worked(mut s, r, "Channel updated successfully", mut cmds) { load(mut s, mut cmds) }
+        }
+        .DropChannel => {
+            let ok = worked(mut s, r, "Channel deleted successfully", mut cmds)
+            s.dialog = .None
+            if ok { load(mut s, mut cmds) }
+        }
+    }
+}

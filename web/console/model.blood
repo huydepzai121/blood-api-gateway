@@ -1,0 +1,401 @@
+/// Everything the console remembers, and the messages that change it.
+namespace console
+
+@derive(Copy, Eq, Show)
+pub enum Route {
+    Setup
+    SignIn
+    SignUp
+    Channels
+    Keys
+    Logs
+    About
+    /// A page of the original that this version does not have yet, by its index in `nav_items`.
+    Later(u64)
+    NotFound
+}
+
+@derive(Copy, Eq, Show)
+pub enum Auth {
+    /// Waiting for the first session refresh.
+    Checking
+    Out
+    In
+}
+
+/// The one open menu. Row menus carry the row's id.
+@derive(Copy, Eq, Show)
+pub enum Menu {
+    None
+    Account
+    PageSize
+    KeyRow(i64)
+    KeyStatus
+    ChannelRow(i64)
+    ChannelStatus
+    ChannelSort
+    LogType
+}
+
+@derive(Copy, Eq, Show)
+pub enum Sheet {
+    None
+    /// Key being edited, or 0 for a new one.
+    Key(i64)
+    PickProvider
+    /// Channel being edited, or 0 for a new one.
+    Channel(i64)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Dialog {
+    None
+    DeleteKey(i64)
+    DeleteChannel(i64)
+}
+
+/// Every text input, so one message handles typing anywhere.
+@derive(Copy, Eq, Show)
+pub enum Field {
+    Username
+    Password
+    Password2
+    KeyName
+    KeyQuota
+    KeyCount
+    KeyModels
+    KeyIps
+    ChannelName
+    ChannelOrg
+    ChannelBase
+    ChannelKey
+    ChannelModels
+    ChannelPriority
+    ChannelWeight
+    ChannelMapping
+    ChannelTestModel
+    ChannelTag
+    ChannelRemark
+    ProviderSearch
+    FilterKeyName
+    FilterKeyText
+    FilterChannel
+    FilterChannelModel
+    LogModel
+    LogGroup
+    LogToken
+    LogUser
+    LogChannel
+    LogRequest
+}
+
+@derive(Copy, Eq, Show)
+pub enum Expiry {
+    Never
+    Month
+    Day
+    Hour
+    /// The date already stored on the key.
+    Keep
+}
+
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    Go(Route)
+    Unavailable
+    ToggleSidebar
+    CloseNav
+    OpenMenu(Menu)
+    CloseMenu
+    CloseToast
+    Type(Field)
+    ShowPassword
+    SubmitSignIn
+    SubmitSignUp
+    SignOut
+    SetupNext
+    SetupBack
+    SetupMode(u32)
+    Reload
+    PageGo(i64)
+    PageSize(i64)
+    PickKeyStatus(i64)
+    PickChannelStatus(i64)
+    PickSort(u32)
+    FlipSort
+    OpenSheet(Sheet)
+    CloseSheet
+    SaveKey
+    KeyUnlimited
+    KeyAdvanced
+    KeyExpiry(Expiry)
+    KeyStatus(i64)
+    KeyCopy(i64)
+    PickProvider(i64)
+    SaveChannel
+    ChannelTab(u32)
+    ChannelAutoBan
+    ChannelStatus(i64)
+    ChannelStep(i64, bool, i64)
+    ChannelTable(bool)
+    DropModel(u64)
+    ClearModels
+    CopyModels
+    AskDelete(Dialog)
+    CloseDialog
+    ConfirmDelete
+    LogMine(bool)
+    PickLogType(i64)
+    LogExpand
+    LogSearch
+    LogReset
+    ToggleFilters
+    HideNames
+}
+
+/// Where the open menu hangs, in viewport pixels.
+@derive(Copy)
+pub struct Anchor {
+    pub left: i64 = 0
+    pub top: i64 = 0
+    pub right: i64 = 0
+    pub bottom: i64 = 0
+    pub ready: bool = false
+}
+
+/// Paging shared by the three lists.
+@derive(Copy)
+pub struct Paging {
+    pub page: i64 = 1
+    pub size: i64 = 20
+    pub total: i64 = 0
+}
+
+pub fn Paging.pages(p: Paging) -> i64 { std.num.max((p.total + p.size - 1) / p.size, 1) }
+
+pub struct KeyForm {
+    pub name: str = ""
+    pub quota: str = "10"
+    pub count: str = "1"
+    pub models: str = ""
+    pub ips: str = ""
+    pub group: str = ""
+    pub unlimited: bool = true
+    pub advanced: bool = false
+    pub expiry: Expiry = .Never
+    pub expires_at: i64 = -1
+    pub name_error: str = ""
+    pub quota_error: str = ""
+}
+
+pub struct ChannelForm {
+    pub kind: i64 = 1
+    pub name: str = ""
+    pub org: str = ""
+    pub base_url: str = ""
+    pub key: str = ""
+    pub models: Vec<str> = []
+    pub typing: str = ""
+    pub group: str = "default"
+    pub priority: str = "0"
+    pub weight: str = "0"
+    pub mapping: str = ""
+    pub test_model: str = ""
+    pub tag: str = ""
+    pub remark: str = ""
+    pub auto_ban: bool = true
+    pub status: i64 = 1
+    pub tab: u32 = 0
+    pub name_error: str = ""
+    pub key_error: str = ""
+    pub models_error: str = ""
+}
+
+pub struct LogFilter {
+    pub model: str = ""
+    pub group: str = ""
+    pub token: str = ""
+    pub user: str = ""
+    pub channel: str = ""
+    pub request: str = ""
+    pub kind: i64 = 0
+    pub mine: bool = false
+    pub expanded: bool = false
+    pub from: i64 = 0
+    pub until: i64 = 0
+}
+
+pub struct Toast {
+    /// Bumped for each toast, so an old timer never closes a newer one.
+    pub id: u32 = 0
+    pub ok: bool = true
+    pub text: str = ""
+}
+
+pub struct State {
+    pub route: Route = .SignIn
+    pub auth: Auth = .Checking
+    pub token: str = ""
+    pub user: User = User {}
+    pub mobile: bool = false
+    pub collapsed: bool = false
+    pub nav_open: bool = false
+    pub menu: Menu = .None
+    pub anchor: Anchor = Anchor {}
+    pub sheet: Sheet = .None
+    pub dialog: Dialog = .None
+    pub toast: Toast = Toast {}
+    pub busy: bool = false
+    pub calls: Vec<Call> = []
+    /// Calls held back until the access token is renewed.
+    pub waiting: Vec<Call> = []
+    pub last_call: u32 = 0
+    /// Where to go after signing in.
+    pub after: Route = .Channels
+    pub loading: bool = true
+    /// Unix seconds, refreshed with every list, and minutes to add to UTC for local time.
+    pub now: i64 = 0
+    pub tz_min: i64 = 0
+
+    pub username: str = ""
+    pub password: str = ""
+    pub password2: str = ""
+    pub show_password: bool = false
+    pub auth_error: str = ""
+    pub setup_step: u32 = 0
+    pub setup_mode: u32 = 0
+
+    pub paging: Paging = Paging {}
+    pub keys: Vec<KeyRow> = []
+    pub key_name: str = ""
+    pub key_text: str = ""
+    pub key_status: i64 = 0
+    pub key_form: KeyForm = KeyForm {}
+    /// Key just copied, shown with a tick.
+    pub copied: i64 = 0
+
+    pub channels: Vec<ChannelRow> = []
+    pub channel_word: str = ""
+    pub channel_model: str = ""
+    pub channel_status: i64 = 0
+    pub channel_table: bool = false
+    pub sort: u32 = 0
+    pub sort_up: bool = false
+    pub channel_form: ChannelForm = ChannelForm {}
+    /// Channel the form belongs to while the provider picker is open, or 0.
+    pub editing_channel: i64 = 0
+    pub provider_word: str = ""
+    pub filters_open: bool = true
+
+    pub logs: Vec<LogRow> = []
+    pub stat: LogStat = LogStat {}
+    pub log: LogFilter = LogFilter {}
+    pub hide_names: bool = false
+}
+
+pub fn State.open(init_state: str) -> State {
+    let form = web.form_parse(init_state)
+    let route = route_of(form.get("path") ?? "/")
+    State { route, paging: first_page(route) }
+}
+
+/// Logs show 100 lines a page, the other lists 20.
+pub fn first_page(r: Route) -> Paging { Paging { size: if r == Route.Logs { 100 } else { 20 } } }
+
+// ── Routes ───────────────────────────────────────────────────────────────────
+
+pub struct NavItem { pub path: str, pub label: str, pub icon: str, pub group: str }
+
+priv fn nav(group: str, path: str, label: str, icon: str) -> NavItem {
+    NavItem { path: path.clone(), label: label.clone(), icon: icon.clone(), group: group.clone() }
+}
+
+pub fn nav_items() -> Vec<NavItem> {
+    [
+        nav("Chat", "/playground", "Playground", "flask-conical"),
+        nav("Chat", "/chat", "Chat", "message-square"),
+        nav("General", "/dashboard/overview", "Overview", "activity"),
+        nav("General", "/dashboard/models", "Dashboard", "layout-dashboard"),
+        nav("General", "/keys", "API Keys", "key"),
+        nav("General", "/usage-logs/common", "Usage Logs", "file-text"),
+        nav("General", "/usage-logs/audit", "Audit Logs", "clipboard-list"),
+        nav("General", "/usage-logs/task", "Task Logs", "list-todo"),
+        nav("Personal", "/wallet", "Wallet", "wallet"),
+        nav("Personal", "/profile", "Profile", "user"),
+        nav("Personal", "/security", "Security & Access", "shield-check"),
+        nav("Admin", "/channels", "Channels", "radio"),
+        nav("Admin", "/models/metadata", "Models", "box"),
+        nav("Admin", "/users", "Users", "users"),
+        nav("Admin", "/redemption-codes", "Redemption Codes", "ticket"),
+        nav("Admin", "/subscriptions", "Subscriptions", "credit-card"),
+        nav("Admin", "/system-info", "System Info", "server-cog"),
+        nav("Admin", "/task-plugins", "Plugins", "plug-zap"),
+        nav("Admin", "/request-processing", "Request processing", "workflow"),
+        nav("Admin", "/system-settings/site", "System Settings", "settings"),
+    ]
+}
+
+pub fn route_of(target: str) -> Route {
+    let cut = (try target.find("?")).ok() ?? target.len()
+    let path = target[0..cut].clone()
+    match path {
+        "/" => return .Channels,
+        "/setup" => return .Setup,
+        "/sign-in" | "/login" => return .SignIn,
+        "/sign-up" | "/register" => return .SignUp,
+        "/channels" => return .Channels,
+        "/keys" => return .Keys,
+        "/usage-logs" | "/usage-logs/common" => return .Logs,
+        "/about" => return .About,
+        "/dashboard" => return .Later(3),
+        _ => {},
+    }
+    let items = nav_items()
+    for i in 0..items.len() {
+        if items[i].path == path { return .Later(i) }
+    }
+    .NotFound
+}
+
+pub fn route_path(r: Route) -> str {
+    match r {
+        .Setup => "/setup",
+        .SignIn => "/sign-in",
+        .SignUp => "/sign-up",
+        .Channels => "/channels",
+        .Keys => "/keys",
+        .Logs => "/usage-logs/common",
+        .About => "/about",
+        .Later(i) => nav_items()[i].path.clone(),
+        .NotFound => "/404",
+    }
+}
+
+pub fn route_title(r: Route) -> str {
+    match r {
+        .Setup => "Setup",
+        .SignIn => "Sign in",
+        .SignUp => "Create an account",
+        .Channels => "Channels",
+        .Keys => "API Keys",
+        .Logs => "Common Logs",
+        .About => "About",
+        .Later(i) => nav_items()[i].label.clone(),
+        .NotFound => "Page not found",
+    }
+}
+
+pub fn is_public(r: Route) -> bool {
+    match r {
+        .Setup | .SignIn | .SignUp | .About => true,
+        _ => false,
+    }
+}
+
+/// Roles at or above this one see the Admin pages.
+pub const ROLE_ADMIN: i64 = 10
+
+pub fn State.is_admin(s: State) -> bool { s.user.role >= ROLE_ADMIN }
+
+/// The first page after signing in.
+pub fn State.home(s: State) -> Route { if s.is_admin() { .Channels } else { .Keys } }

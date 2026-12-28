@@ -1,0 +1,245 @@
+/// JSON the gateway sends, and the text shown for its numbers and times.
+namespace console
+
+@derive(std.Json)
+pub struct Reply { pub success: bool = false, pub message: str = "" }
+
+@derive(std.Json)
+pub struct User {
+    pub id: i64 = 0
+    pub username: str = ""
+    pub display_name: str = ""
+    pub role: i64 = 0
+    pub group: str = ""
+    pub quota: i64 = 0
+}
+
+@derive(std.Json)
+pub struct Session { pub access_token: str = "", pub user: User = User {} }
+
+@derive(std.Json)
+pub struct SessionReply { pub success: bool = false, pub message: str = "", pub data: Option<Session> = .None }
+
+@derive(std.Json)
+pub struct SetupState { pub status: bool = true }
+
+@derive(std.Json)
+pub struct SetupReply { pub data: SetupState = SetupState {} }
+
+@derive(std.Json)
+pub struct KeyRow {
+    pub id: i64 = 0
+    pub key: str = ""
+    pub status: i64 = 0
+    pub name: str = ""
+    pub created_time: i64 = 0
+    pub accessed_time: i64 = 0
+    pub expired_time: i64 = -1
+    pub remain_quota: i64 = 0
+    pub unlimited_quota: bool = false
+    pub model_limits_enabled: bool = false
+    pub model_limits: str = ""
+    pub allow_ips: Option<str> = .None
+    pub used_quota: i64 = 0
+    pub group: str = ""
+}
+
+@derive(std.Json)
+pub struct KeyPage { pub total: i64 = 0, pub items: Vec<KeyRow> = [] }
+
+@derive(std.Json)
+pub struct KeysReply { pub success: bool = false, pub message: str = "", pub data: Option<KeyPage> = .None }
+
+@derive(std.Json)
+pub struct SecretKey { pub key: str = "" }
+
+@derive(std.Json)
+pub struct SecretReply { pub success: bool = false, pub message: str = "", pub data: Option<SecretKey> = .None }
+
+@derive(std.Json)
+pub struct ChannelRow {
+    pub id: i64 = 0
+    @std.Json(rename: "type")
+    pub kind: i64 = 0
+    pub status: i64 = 0
+    pub name: str = ""
+    pub weight: i64 = 0
+    pub priority: i64 = 0
+    pub test_time: i64 = 0
+    pub response_time: i64 = 0
+    pub base_url: Option<str> = .None
+    pub models: str = ""
+    pub group: str = ""
+    pub used_quota: i64 = 0
+    pub balance: f64 = 0.0
+    pub model_mapping: Option<str> = .None
+    pub test_model: Option<str> = .None
+    pub openai_organization: Option<str> = .None
+    pub auto_ban: Option<i64> = .None
+    pub tag: Option<str> = .None
+    pub remark: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct ChannelPage { pub total: i64 = 0, pub items: Vec<ChannelRow> = [] }
+
+@derive(std.Json)
+pub struct ChannelsReply { pub success: bool = false, pub message: str = "", pub data: Option<ChannelPage> = .None }
+
+@derive(std.Json)
+pub struct LogRow {
+    pub id: i64 = 0
+    pub created_at: i64 = 0
+    @std.Json(rename: "type")
+    pub kind: i64 = 0
+    pub content: str = ""
+    pub username: str = ""
+    pub token_name: str = ""
+    pub model_name: str = ""
+    pub quota: i64 = 0
+    pub prompt_tokens: i64 = 0
+    pub completion_tokens: i64 = 0
+    pub use_time: i64 = 0
+    pub is_stream: bool = false
+    pub channel: i64 = 0
+    pub channel_name: str = ""
+    pub group: str = ""
+    pub other: str = ""
+}
+
+@derive(std.Json)
+pub struct LogPage { pub total: i64 = 0, pub items: Vec<LogRow> = [] }
+
+@derive(std.Json)
+pub struct LogsReply { pub success: bool = false, pub message: str = "", pub data: Option<LogPage> = .None }
+
+@derive(std.Json)
+pub struct LogStat { pub quota: i64 = 0, pub rpm: i64 = 0, pub tpm: i64 = 0 }
+
+@derive(std.Json)
+pub struct StatReply { pub data: LogStat = LogStat {} }
+
+/// The part of a log's `other` JSON the list shows.
+@derive(std.Json)
+pub struct LogExtra {
+    pub model_ratio: f64 = 0.0
+    pub completion_ratio: f64 = 0.0
+    pub model_price: f64 = -1.0
+    pub frt: f64 = 0.0
+}
+
+// ── Text ─────────────────────────────────────────────────────────────────────
+
+pub const QUOTA_PER_UNIT: i64 = 500_000
+
+/// `x` with at most `digits` decimals and no trailing zeros.
+pub fn trim_decimal(x: f64, digits: u32) -> str {
+    let scale: i64 = 1
+    for _ in 0u32..digits { scale *= 10 }
+    let negative = x < 0.0
+    let size = if negative { 0.0 - x } else { x }
+    let n = (size * scale.to_f64() + 0.5).to_i64()
+    let whole = n / scale
+    let rest = n % scale
+    let sign = if negative && n > 0 { "-" } else { "" }
+    if rest == 0 { return "$sign$whole" }
+    let frac = "$rest"
+    while frac.len() < digits.to_u64() { frac = "0$frac" }
+    while frac.ends_with("0") { frac = frac[0..frac.len() - 1].clone() }
+    "$sign$whole.$frac"
+}
+
+/// Quota units as dollars: two decimals from one dollar up, `small` below it.
+pub fn dollars(quota: i64, small: u32) -> str {
+    let x = quota.to_f64() / QUOTA_PER_UNIT.to_f64()
+    let size = if x < 0.0 { 0.0 - x } else { x }
+    trim_decimal(x, if size >= 1.0 { 2 } else { small })
+}
+
+/// One decimal, always shown: `0.0`, `12.3`.
+pub fn one_decimal(x: f64) -> str {
+    let n = (x * 10.0 + 0.5).to_i64()
+    "${n / 10}.${n % 10}"
+}
+
+/// Quota units for a dollar amount typed by the user, or `None`.
+pub fn parse_dollars(text: str) -> Option<i64> {
+    let x = std.num.parse_f64(text.trim()) ?? return .None
+    if x < 0.0 || x > 1000000000.0 { return .None }
+    .Some((x * QUOTA_PER_UNIT.to_f64() + 0.5).to_i64())
+}
+
+/// Local time as `2026-12-28 21:25:31`, or in another `strftime` layout.
+pub fn clock_text(s: State, at: i64, layout: str) -> str {
+    let ns = (at + s.tz_min * 60) * 1_000_000_000
+    std.time.format_civil(std.time.utc(std.time.Timestamp { ns }), layout)
+}
+
+/// `3m ago`, in the short English form browsers use.
+pub fn ago(s: State, at: i64) -> str {
+    let gap = std.num.max(s.now - at, 0)
+    if gap < 60 { return "Just now" }
+    if gap < 3600 { return "${gap / 60}m ago" }
+    if gap < 86_400 { return "${gap / 3600}h ago" }
+    if gap < 2_592_000 { return "${gap / 86_400}d ago" }
+    if gap < 31_536_000 { return "${gap / 2_592_000}mo ago" }
+    "${gap / 31_536_000}y ago"
+}
+
+/// Splits on commas and lines, trims, and drops blanks and repeats.
+pub fn words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in text.replace("\n", ",").split(",") {
+        let w = part.trim()
+        let seen = false
+        for o in out { if o == w { seen = true } }
+        if !w.is_empty() && !seen { out.push(w) }
+    }
+    out
+}
+
+pub fn joined(list: [str], with: str) -> str {
+    let out = ""
+    for i in 0..list.len() {
+        if i > 0 { out.push(with) }
+        out.push(list[i])
+    }
+    out
+}
+
+/// The avatar colour the original derives from a name.
+pub fn avatar_style(name: str) -> str {
+    let hash: u64 = 0
+    for i in 0..name.len() { hash = (hash * 31 + name.byte(i).to_u64()) % 4_294_967_296 }
+    let hue = hash % 360
+    let sat = 54 + hash % 8
+    let light = 52 + (hash / 16) % 8
+    "background-color: hsl($hue $sat% $light%); color: white;"
+}
+
+pub fn initial(name: str) -> str {
+    let t = name.trim()
+    if t.is_empty() { "?" } else { std.text.ascii_upper_str(t[0..std.num.min(t.len(), 1)].clone()) }
+}
+
+test "money is trimmed like the original" {
+    assert dollars(381, 6) == "0.000762"
+    assert dollars(185, 6) == "0.00037"
+    assert dollars(381, 4) == "0.0008"
+    assert dollars(5_000_000, 4) == "10"
+    assert dollars(0, 4) == "0"
+    assert trim_decimal(2.5, 4) == "2.5"
+    assert (parse_dollars("1.5") ?? 0) == 750_000
+    assert parse_dollars("x").is_none()
+}
+
+test "lists split and drop repeats" {
+    assert joined(words("a, b\n\na ,c"), ",") == "a,b,c"
+}
+
+test "routes round trip" {
+    assert route_of("/keys?x=1") == Route.Keys
+    assert route_of("/wallet") == Route.Later(8)
+    assert route_path(route_of("/wallet")) == "/wallet"
+    assert route_of("/zzz") == Route.NotFound
+}
