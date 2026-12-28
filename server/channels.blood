@@ -54,6 +54,10 @@ pub fn Channel.find(id: i64) -> Option<Channel> needs { sql.Db } {
     sql"SELECT ${sql.unsafe_raw(CHANNEL_COLUMNS)} FROM channels WHERE id = $id".query_opt<Channel>() ?? .None
 }
 
+pub fn all_channels() -> Vec<Channel> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${sql.unsafe_raw(CHANNEL_COLUMNS)} FROM channels ORDER BY id".query_as<Channel>()?
+}
+
 /// The upstream origin: the channel's own address, or the provider's default.
 pub fn Channel.origin(c: Channel) -> str {
     let own = c.base_url.trim()

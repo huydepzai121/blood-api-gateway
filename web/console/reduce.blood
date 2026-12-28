@@ -65,6 +65,14 @@ pub enum Ask {
     EndOthers
     NewPassword
     Usage
+    Models
+    Vendors
+    SaveModel(bool)
+    ShowModel(bool)
+    DropModel
+    SavePrice(bool)
+    SaveVendor(bool)
+    DropVendor
 }
 
 /// A request in flight, kept so it can be sent again with a fresh token.
@@ -81,7 +89,7 @@ pub struct Call {
 
 priv fn is_list(ask: Ask) -> bool {
     match ask {
-        .Keys | .Channels | .Logs | .Stat | .Users | .Groups | .Codes | .Me | .Sessions | .Usage => true,
+        .Keys | .Channels | .Logs | .Stat | .Users | .Groups | .Codes | .Me | .Sessions | .Usage | .Models | .Vendors => true,
         _ => false,
     }
 }
@@ -225,6 +233,19 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
             if s.dash.from == 0 { s.default_dash() }
             let who = if s.dash.user.is_empty() { "" } else { "&username=${web.percent_encode(s.dash.user)}" }
             load_usage(mut s, if s.is_admin() { "/api/data/" } else { "/api/data/self" }, s.dash.from, s.dash.until, who, mut cmds)
+        }
+        .Models => {
+            s.loading = true
+            let out = "/api/models/search?include_channel_models=true&$page&keyword=${web.percent_encode(s.model_word.trim())}&square_state=${s.model_state}"
+            if s.model_policy >= 0 { out.push("&status=${s.model_policy}") }
+            if s.model_sync >= 0 { out.push("&sync_official=${s.model_sync}") }
+            if s.model_vendor != 0 { out.push("&vendor=${s.model_vendor}") }
+            send(mut s, .Models, "GET", out, "", mut cmds)
+            send(mut s, .Vendors, "GET", "/api/vendors/?page_size=100", "", mut cmds)
+        }
+        .Vendors => {
+            s.loading = true
+            send(mut s, .Vendors, "GET", "/api/vendors/search?$page&keyword=${web.percent_encode(s.vendor_word.trim())}", "", mut cmds)
         }
         .DashUsers => load_usage(mut s, "/api/data/users", s.now - s.dash.rank_days * DAY, s.now, "", mut cmds),
         .Profile => send(mut s, .Me, "GET", "/api/user/self", "", mut cmds),
@@ -431,6 +452,20 @@ pub fn State.field_text(s: State, field: Field) -> str {
         .DashToDay => s.dash_form.to_day.clone(),
         .DashToTime => s.dash_form.to_time.clone(),
         .DashUser => s.dash_form.user.clone(),
+        .FilterModel => s.model_word.clone(),
+        .ModelName => s.model_form.name.clone(),
+        .ModelText => s.model_form.description.clone(),
+        .ModelIcon => s.model_form.icon.clone(),
+        .ModelTags => s.model_form.typing.clone(),
+        .ModelEnds => s.model_form.endpoints.clone(),
+        .PriceInput => s.price_form.input.clone(),
+        .PriceOutput => s.price_form.output.clone(),
+        .PriceCache => s.price_form.cache.clone(),
+        .PriceCall => s.price_form.call.clone(),
+        .FilterVendor => s.vendor_word.clone(),
+        .VendorName => s.vendor_form.name.clone(),
+        .VendorText => s.vendor_form.description.clone(),
+        .VendorIcon => s.vendor_form.icon.clone(),
     }
 }
 
@@ -467,6 +502,47 @@ priv fn typed(mut s: State, field: Field, move text: str, mut cmds: web.Cmds<Msg
             s.dash_form.quick = 0
         }
         .DashUser => s.dash_form.user = text,
+        .FilterModel => {
+            s.model_word = text
+            cmds.timeout(TIMER_SEARCH, 350)
+        }
+        .ModelName => {
+            s.model_form.name = text
+            s.model_form.name_error = ""
+        }
+        .ModelText => s.model_form.description = text,
+        .ModelIcon => s.model_form.icon = text,
+        .ModelTags => {
+            s.model_form.typing = text
+            if s.model_form.typing.contains(",") { add_tags(mut s.model_form) }
+        }
+        .ModelEnds => s.model_form.endpoints = text,
+        .PriceInput => {
+            s.price_form.input = text
+            s.price_form.problem = ""
+        }
+        .PriceOutput => {
+            s.price_form.output = text
+            s.price_form.problem = ""
+        }
+        .PriceCache => {
+            s.price_form.cache = text
+            s.price_form.problem = ""
+        }
+        .PriceCall => {
+            s.price_form.call = text
+            s.price_form.problem = ""
+        }
+        .FilterVendor => {
+            s.vendor_word = text
+            cmds.timeout(TIMER_SEARCH, 350)
+        }
+        .VendorName => {
+            s.vendor_form.name = text
+            s.vendor_form.name_error = ""
+        }
+        .VendorText => s.vendor_form.description = text,
+        .VendorIcon => s.vendor_form.icon = text,
         .KeyName => {
             s.key_form.name = text
             s.key_form.name_error = ""
@@ -556,6 +632,13 @@ priv fn typed(mut s: State, field: Field, move text: str, mut cmds: web.Cmds<Msg
             s.code_form.count_error = ""
         }
     }
+}
+
+/// Moves what is typed in the tag box into the tags.
+priv fn add_tags(mut f: ModelForm) {
+    let all = joined(f.tags, ",")
+    f.tags = words("$all,${f.typing}")
+    f.typing = ""
 }
 
 /// Moves what is typed in the model box into the list.
@@ -917,6 +1000,87 @@ priv fn save_code(mut s: State, mut cmds: web.Cmds<Msg>) {
 
 // ── Events ───────────────────────────────────────────────────────────────────
 
+// ── Models ───────────────────────────────────────────────────────────────────
+
+/// Fills the drawer from line `at` of the list, or empties it for -1.
+priv fn open_model(mut s: State, at: i64, tab: u32) {
+    let form = ModelForm {}
+    if at >= 0 && at.to_u64() < s.models.len() {
+        let m = s.models[at.to_u64()]
+        form = ModelForm {
+            id: m.id, row_name: m.model_name.clone(), tab, name: m.model_name.clone(), description: m.description.clone(),
+            icon: m.icon.clone(), own_icon: !m.icon.is_empty(), vendor_id: m.vendor_id, tags: words(m.tags), rule: m.name_rule,
+            endpoints: m.endpoints.clone(), listed: m.id == 0 || m.status == 1, sync: m.id == 0 || m.sync_official == 1,
+        }
+        s.price_form = price_form_of(m)
+    }
+    s.model_form = form
+    s.menu = .None
+    s.sheet = .Model
+}
+
+priv fn price_form_of(m: ModelRow) -> PriceForm {
+    let .Some(p) = m.price else { return PriceForm {} }
+    if p.per_call is .Some(x) { return PriceForm { by_call: true, call: trim_decimal(x, 6) } }
+    PriceForm {
+        input: trim_decimal(p.input, 6), output: trim_decimal(p.output, 6), output_on: true, cache: trim_decimal(p.cache_read, 6),
+        cache_on: p.cache_read < p.input,
+    }
+}
+
+priv fn save_model(mut s: State, mut cmds: web.Cmds<Msg>) {
+    if s.busy { return }
+    add_tags(mut s.model_form)
+    let f = s.model_form
+    if f.name.trim().is_empty() {
+        s.model_form.name_error = "Model name is required"
+        return
+    }
+    let body = "{\"id\":${f.id},\"model_name\":${json_text(f.name.trim())},\"description\":${json_text(f.description)},\"icon\":${json_text(if f.own_icon { f.icon.trim() } else { "" })},"
+    body.push("\"tags\":${json_text(joined(f.tags, ","))},\"vendor_id\":${f.vendor_id},\"endpoints\":${json_text(f.endpoints.trim())},")
+    body.push("\"status\":${if f.listed { "1" } else { "0" }},\"sync_official\":${if f.sync { "1" } else { "0" }},\"name_rule\":${f.rule}}")
+    let is_new = f.id == 0
+    s.busy = true
+    send(mut s, .SaveModel(is_new), if is_new { "POST" } else { "PUT" }, "/api/models/", body, mut cmds)
+}
+
+priv fn save_price(mut s: State, mut cmds: web.Cmds<Msg>) {
+    if s.busy { return }
+    let f = s.price_form
+    let body = "{\"model_name\":${json_text(s.model_form.row_name)}"
+    let bad = false
+    let parts: Vec<(str, str, bool)> = if f.by_call { [("per_call", f.call.clone(), true)] } else {
+        [("input", f.input.clone(), true), ("output", f.output.clone(), f.output_on), ("cache_read", f.cache.clone(), f.cache_on)]
+    }
+    for (name, text, on) in parts {
+        if on {
+            let x = std.num.parse_f64(text.trim()) ?? -1.0
+            if x < 0.0 { bad = true }
+            body.push(",\"$name\":${std.json.encode<f64>(x)}")
+        }
+    }
+    if bad {
+        s.price_form.problem = "Enter a price in dollars, 0 or more"
+        return
+    }
+    body.push("}")
+    s.busy = true
+    send(mut s, .SavePrice(false), "POST", "/api/models/price", body, mut cmds)
+}
+
+priv fn save_vendor(mut s: State, mut cmds: web.Cmds<Msg>) {
+    if s.busy { return }
+    let .Vendor(id) = s.sheet else { return }
+    let f = s.vendor_form
+    if f.name.trim().is_empty() {
+        s.vendor_form.name_error = "Vendor name is required"
+        return
+    }
+    let body = "{\"id\":$id,\"name\":${json_text(f.name.trim())},\"description\":${json_text(f.description)},\"icon\":${json_text(f.icon.trim())}}"
+    s.busy = true
+    send(mut s, .SaveVendor(id == 0), if id == 0 { "POST" } else { "PUT" }, "/api/vendors/", body, mut cmds)
+}
+
 priv fn menu_selector(m: Menu) -> str {
     match m {
         .None => "",
@@ -942,6 +1106,14 @@ priv fn menu_selector(m: Menu) -> str {
         .PrefStep => "#menu-pref-step",
         .PrefChart => "#menu-pref-chart",
         .PrefCalls => "#menu-pref-calls",
+        .ModelMore => "#menu-model-more",
+        .ModelRow(id) => "#menu-model-$id",
+        .ModelPolicy => "#menu-model-policy",
+        .ModelState => "#menu-model-state",
+        .ModelVendor => "#menu-model-vendor",
+        .ModelSync => "#menu-model-sync",
+        .FormVendor => "#menu-form-vendor",
+        .VendorRow(id) => "#menu-vendor-$id",
     }
 }
 
@@ -1118,6 +1290,8 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             toast(mut s, true, "Copied to clipboard", mut cmds)
         }
         .AskDelete(d) => {
+            s.drop_from_channels = false
+            s.drop_price = false
             s.menu = .None
             s.dialog = d
             cmds.focus_sel("#confirm-delete")
@@ -1143,6 +1317,11 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                 }
                 .EndOthers => send(mut s, .EndOthers, "POST", "/api/user/sessions/revoke-others", "", mut cmds),
                 .AdjustQuota(_) | .Verify | .ChangePassword | .DashFilter | .DashPrefs | .None => s.busy = false,
+                .DeleteModel(id) => {
+                    let how = "remove_from_channels=${s.drop_from_channels}&remove_pricing=${s.drop_price}"
+                    send(mut s, .DropModel, "DELETE", "/api/models/$id?$how", "", mut cmds)
+                }
+                .DeleteVendor(id) => send(mut s, .DropVendor, "DELETE", "/api/vendors/$id", "", mut cmds),
             }
         }
         .LogMine(on) => {
@@ -1306,6 +1485,78 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             load(mut s, mut cmds)
         }
         .RankTop(n) => s.dash.rank_top = n,
+        .OpenModel(at, tab) => {
+            open_model(mut s, at, tab)
+            cmds.focus_sel("[role=dialog]")
+        }
+        .ModelTab(n) => s.model_form.tab = n,
+        .ModelOwnIcon(on) => s.model_form.own_icon = on,
+        .ModelFormVendor(id) => {
+            s.model_form.vendor_id = id
+            s.menu = .None
+        }
+        .DropTag(i) => { let _ = try s.model_form.tags.remove(i) },
+        .ModelRule(n) => s.model_form.rule = n,
+        .ModelListed => s.model_form.listed = !s.model_form.listed,
+        .ModelSynced => s.model_form.sync = !s.model_form.sync,
+        .ModelEnter => {
+            cmds.prevent_default()
+            if s.model_form.typing.trim().is_empty() { save_model(mut s, mut cmds) } else { add_tags(mut s.model_form) }
+        }
+        .SaveModel => {
+            cmds.prevent_default()
+            save_model(mut s, mut cmds)
+        }
+        .CopyModel(i) => {
+            cmds.clipboard_write(s.models[i].model_name)
+            s.copied = i.to_i64() + 1
+            cmds.timeout(TIMER_COPIED, 2000)
+        }
+        .ShowModel(id, on) => {
+            s.menu = .None
+            send(mut s, .ShowModel(on), "PUT", "/api/models/?status_only=true", "{\"id\":$id,\"status\":${if on { "1" } else { "0" }}}", mut cmds)
+        }
+        .DropFromChannels => s.drop_from_channels = !s.drop_from_channels,
+        .DropPrice => s.drop_price = !s.drop_price,
+        .PickModelPolicy(n) => {
+            s.model_policy = if s.model_policy == n { -1 } else { n }
+            reload_first(mut s, mut cmds)
+        }
+        .PickModelState(i) => {
+            s.model_state = if s.model_state == SQUARE_STATES[i] { "" } else { SQUARE_STATES[i].clone() }
+            reload_first(mut s, mut cmds)
+        }
+        .PickModelVendor(id) => {
+            s.model_vendor = if s.model_vendor == id { 0 } else { id }
+            reload_first(mut s, mut cmds)
+        }
+        .PickModelSync(n) => {
+            s.model_sync = if s.model_sync == n { -1 } else { n }
+            reload_first(mut s, mut cmds)
+        }
+        .PriceByCall(on) => {
+            s.price_form.by_call = on
+            s.price_form.problem = ""
+        }
+        .PriceOutputOn => s.price_form.output_on = !s.price_form.output_on,
+        .PriceCacheOn => s.price_form.cache_on = !s.price_form.cache_on,
+        .SavePrice => {
+            cmds.prevent_default()
+            save_price(mut s, mut cmds)
+        }
+        .ResetPrice => {
+            if s.busy { return false }
+            s.busy = true
+            send(mut s, .SavePrice(true), "POST", "/api/models/price", "{\"model_name\":${json_text(s.model_form.row_name)},\"reset\":true}", mut cmds)
+        }
+        .VendorModels(id) => {
+            s.model_vendor = id
+            go(mut s, .Models, mut cmds)
+        }
+        .SaveVendor => {
+            cmds.prevent_default()
+            save_vendor(mut s, mut cmds)
+        }
         .OpenPassword => {
             forget_passwords(mut s)
             s.show_password = false
@@ -1375,7 +1626,14 @@ priv fn open_sheet(mut s: State, sheet: Sheet, mut cmds: web.Cmds<Msg>) {
             }
             cmds.focus_sel("#name")
         }
-        .None => {},
+        .Vendor(id) => {
+            s.vendor_form = VendorForm {}
+            for one in s.vendors {
+                if one.id == id { s.vendor_form = VendorForm { name: one.name.clone(), description: one.description.clone(), icon: one.icon.clone() } }
+            }
+            cmds.focus_sel("#name")
+        }
+        .Model | .None => {},
     }
     s.sheet = sheet
 }
@@ -1609,6 +1867,58 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
         }
         .ChannelStep => {
             if worked(mut s, r, "Channel updated successfully", mut cmds) { load(mut s, mut cmds) }
+        }
+        .Models => {
+            s.loading = false
+            let got = std.json.decode<ModelsReply>(body) ?? ModelsReply { message: r.message.clone() }
+            if got.data is .Some(page) {
+                s.paging.total = page.total
+                s.models = page.items.clone()
+                // An open drawer shows the price that was just saved.
+                if s.sheet == Sheet.Model { for m in s.models { if m.model_name == s.model_form.row_name { s.price_form = price_form_of(m) } } }
+            } else {
+                toast(mut s, false, got.message, mut cmds)
+            }
+        }
+        .Vendors => {
+            let got = std.json.decode<VendorsReply>(body) ?? VendorsReply { message: r.message.clone() }
+            if got.data is .Some(page) {
+                s.vendors = page.items.clone()
+                if s.route == Route.Vendors {
+                    s.loading = false
+                    s.paging.total = page.total
+                }
+            } else {
+                toast(mut s, false, got.message, mut cmds)
+            }
+        }
+        .SaveModel(is_new) => {
+            if worked(mut s, r, if is_new { "Model created successfully" } else { "Model updated successfully" }, mut cmds) {
+                s.sheet = .None
+                load(mut s, mut cmds)
+            }
+        }
+        .ShowModel(on) => {
+            if worked(mut s, r, if on { "Model shown in model square" } else { "Model hidden from model square" }, mut cmds) { load(mut s, mut cmds) }
+        }
+        .DropModel => {
+            let ok = worked(mut s, r, "Model deleted successfully", mut cmds)
+            s.dialog = .None
+            if ok { load(mut s, mut cmds) }
+        }
+        .SavePrice(back) => {
+            if worked(mut s, r, if back { "Default pricing restored" } else { "Model prices saved" }, mut cmds) { load(mut s, mut cmds) }
+        }
+        .SaveVendor(is_new) => {
+            if worked(mut s, r, if is_new { "Vendor created successfully" } else { "Vendor updated successfully" }, mut cmds) {
+                s.sheet = .None
+                load(mut s, mut cmds)
+            }
+        }
+        .DropVendor => {
+            let ok = worked(mut s, r, "Vendor deleted successfully", mut cmds)
+            s.dialog = .None
+            if ok { load(mut s, mut cmds) }
         }
         .Usage => {
             s.loading = false

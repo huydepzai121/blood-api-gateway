@@ -1,0 +1,352 @@
+/// The model catalogue: names, vendors and prices of what the channels serve.
+namespace server
+
+@derive(sql.Row)
+priv struct Model {
+    id: i64, model_name: str, description: str, icon: str, tags: str, vendor_id: i64, endpoints: str, status: i64,
+    sync_official: i64, created_time: i64, updated_time: i64, name_rule: i64,
+}
+
+@derive(sql.Row)
+priv struct Vendor {
+    id: i64, name: str, description: str, icon: str, status: i64, created_time: i64, updated_time: i64, model_count: i64,
+}
+
+@derive(std.Json)
+priv struct ModelForm {
+    id: i64 = 0,
+    model_name: str = "",
+    description: str = "",
+    icon: str = "",
+    tags: str = "",
+    vendor_id: i64 = 0,
+    endpoints: str = "",
+    status: i64 = 0,
+    sync_official: i64 = 0,
+    name_rule: i64 = 0,
+}
+
+@derive(std.Json)
+priv struct VendorForm { id: i64 = 0, name: str = "", description: str = "", icon: str = "", status: i64 = 1 }
+
+@derive(std.Json)
+priv struct PriceForm {
+    model_name: str = "",
+    /// Dollars per call; when set, tokens cost nothing.
+    per_call: Option<f64> = .None,
+    /// Dollars per million tokens.
+    input: Option<f64> = .None,
+    output: Option<f64> = .None,
+    cache_read: Option<f64> = .None,
+    /// Goes back to the built-in price.
+    reset: bool = false,
+}
+
+/// How a catalogue name matches the names in channels.
+priv const RULE_EXACT: i64 = 0
+priv const RULE_PREFIX: i64 = 1
+priv const RULE_CONTAINS: i64 = 2
+priv const RULE_SUFFIX: i64 = 3
+
+priv const MODEL_COLUMNS: str = "id, model_name, description, icon, tags, vendor_id, endpoints, status, sync_official, created_time, updated_time, name_rule"
+priv const VENDOR_COLUMNS: str = "id, name, description, icon, status, created_time, updated_time, (SELECT count(*) FROM models WHERE vendor_id = vendors.id) AS model_count"
+
+/// Dollars per million input tokens at a ratio of 1.
+priv const RATIO_DOLLARS: f64 = 2.0
+
+priv fn Model.matches(m: Model, name: str) -> bool {
+    match m.name_rule {
+        RULE_PREFIX => name.starts_with(m.model_name),
+        RULE_CONTAINS => name.contains(m.model_name),
+        RULE_SUFFIX => name.ends_with(m.model_name),
+        _ => name == m.model_name,
+    }
+}
+
+/// The entry whose settings a model follows: an exact one first, then prefix, suffix and contains.
+priv fn entry_for(all: [Model], name: str) -> Option<u64> {
+    for rule in [RULE_EXACT, RULE_PREFIX, RULE_SUFFIX, RULE_CONTAINS] {
+        for i in 0..all.len() { if all[i].name_rule == rule && all[i].matches(name) { return .Some(i) } }
+    }
+    .None
+}
+
+/// What the channels serve, read once for a whole page.
+priv struct Served { channels: Vec<Channel>, names: Vec<str> }
+
+priv fn split_names(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in text.split(",") {
+        let t = part.trim()
+        if !t.is_empty() { out.push(t) }
+    }
+    out
+}
+
+priv fn served() -> Served needs { sql.Db } fails { sql.Error } {
+    let channels = all_channels()?
+    let names: Vec<str> = []
+    for c in channels { for n in split_names(c.models) { if !names.contains(n) { names.push(n.clone()) } } }
+    names.sort()
+    Served { channels, names }
+}
+
+/// Whether people see the model in the model square, for one name.
+priv fn state_of(all: [Model], live: Served, name: str) -> str {
+    if entry_for(all, name) is .Some(i) { if all[i].status != 1 { return "hidden" } }
+    for c in live.channels { if c.status == CHANNEL_ENABLED && split_names(c.models).contains(name) { return "visible" } }
+    "unavailable"
+}
+
+priv struct Shown { json: str, state: str }
+
+/// One line of the list: the entry, and what is known about it from the channels.
+priv fn shown(all: [Model], live: Served, m: Model) -> Shown needs { sql.Db } {
+    let matched: Vec<str> = []
+    if m.name_rule == RULE_EXACT {
+        matched.push(m.model_name.clone())
+    } else {
+        for n in live.names { if m.matches(n) { matched.push(n.clone()) } }
+    }
+    let state = if matched.is_empty() { "unavailable" } else { state_of(all, live, matched[0]) }
+    for n in matched { if state != state_of(all, live, n) { state = "partial" } }
+    let configured: i64 = 0
+    let bound: Vec<str> = []
+    let groups: Vec<str> = []
+    for c in live.channels {
+        let mine = false
+        for n in split_names(c.models) { if m.matches(n) { mine = true } }
+        if mine {
+            configured += 1
+            if c.status == CHANNEL_ENABLED {
+                bound.push("{\"name\":${jstr(c.name)},\"type\":${c.kind}}")
+                for g in split_names(c.grp) { if !groups.contains(g) { groups.push(g.clone()) } }
+            }
+        }
+    }
+    groups.sort()
+    let ends = if bound.is_empty() { "[]" } else { "[\"openai\"]" }
+    let price = if m.name_rule == RULE_EXACT { price_json(m.model_name) } else { "null" }
+    let extra = if m.name_rule == RULE_EXACT { "" } else { ",\"matched_models\":${names(matched)},\"matched_count\":${matched.len()}" }
+    let out = "{\"id\":${m.id},\"model_name\":${jstr(m.model_name)},\"description\":${jstr(m.description)},\"icon\":${jstr(m.icon)},"
+    out.push("\"tags\":${jstr(m.tags)},\"vendor_id\":${m.vendor_id},\"endpoints\":${jstr(m.endpoints)},\"supported_endpoints\":$ends,")
+    out.push("\"status\":${m.status},\"sync_official\":${m.sync_official},\"created_time\":${m.created_time},\"updated_time\":${m.updated_time},")
+    out.push("\"bound_channels\":${jlist(bound)},\"enable_groups\":${names(groups)},\"name_rule\":${m.name_rule}$extra,")
+    out.push("\"has_metadata\":${m.id > 0},\"configured_channel_count\":$configured,\"square_state\":\"$state\",\"price\":$price}")
+    Shown { json: out, state }
+}
+
+/// The price in dollars, as the console shows it, or `null` when there is none.
+priv fn price_json(name: str) -> str needs { sql.Db } {
+    let .Some(p) = price_in_force(name) else { return "null" }
+    let own = own_price(name).is_some()
+    let input = p.model * RATIO_DOLLARS
+    let call = if p.per_call >= 0.0 { jnum(p.per_call) } else { "null" }
+    "{\"per_call\":$call,\"input\":${jnum(input)},\"output\":${jnum(input * p.completion)},\"cache_read\":${jnum(input * p.cache)},\"own\":$own}"
+}
+
+@derive(sql.Row)
+priv struct PriceRow { per_call: f64, input: f64, completion: f64, cache: f64 }
+
+priv fn own_price(name: str) -> Option<PriceRow> needs { sql.Db } {
+    sql"SELECT per_call, input, completion, cache FROM model_prices WHERE model_name = $name".query_opt<PriceRow>() ?? .None
+}
+
+/// What a request for `name` costs: the administrator's price, or the built-in one.
+pub fn price_in_force(name: str) -> Option<Price> needs { sql.Db } {
+    if own_price(name) is .Some(r) { return .Some(Price { per_call: r.per_call, model: r.input, completion: r.completion, cache: r.cache }) }
+    price_of(name)
+}
+
+priv fn all_models() -> Vec<Model> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${sql.unsafe_raw(MODEL_COLUMNS)} FROM models ORDER BY id DESC".query_as<Model>()?
+}
+
+priv fn has_word(text: str, word: str) -> bool { word.is_empty() || std.text.ascii_lower_str(text).contains(word) }
+
+pub fn list_models(query: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let page = Page.of(query)
+    let all = all_models()?
+    let live = served()?
+    let word = std.text.ascii_lower_str(query_value(query, "keyword"))
+    let vendor = query_int(query, "vendor", 0)
+    let status = query_int(query, "status", -1)
+    let sync = query_int(query, "sync_official", -1)
+    let state = query_value(query, "square_state")
+    let hits: Vec<str> = []
+    for m in all {
+        let fits = has_word("${m.model_name} ${m.description}", word) && (vendor == 0 || m.vendor_id == vendor) && (status < 0 || m.status == status)
+            && (sync < 0 || m.sync_official == sync)
+        if fits {
+            let one = shown(all, live, m)
+            if state.is_empty() || state == one.state { hits.push(one.json.clone()) }
+        }
+    }
+    // Names that only channels know have no settings to filter by.
+    if query_value(query, "include_channel_models") == "true" && vendor == 0 && status < 0 && sync < 0 {
+        for name in live.names {
+            if entry_for(all, name).is_none() && has_word(name, word) {
+                let bare = Model {
+                    id: 0, model_name: name.clone(), description: "", icon: "", tags: "", vendor_id: 0, endpoints: "", status: 0,
+                    sync_official: 0, created_time: 0, updated_time: 0, name_rule: RULE_EXACT,
+                }
+                let one = shown(all, live, bare)
+                if state.is_empty() || state == one.state { hits.push(one.json.clone()) }
+            }
+        }
+    }
+    let from = std.num.min(page.offset().to_u64(), hits.len())
+    let to = std.num.min(from + page.size.to_u64(), hits.len())
+    ok_data(page.json(hits.len().to_i64(), hits[from..to], ""))
+}
+
+priv fn model_problem(f: ModelForm) -> Option<str> needs { sql.Db } {
+    if f.model_name.trim().is_empty() { return .Some("Model name cannot be empty") }
+    if f.model_name.len() > 128 { return .Some("Model name is too long") }
+    if f.status != 0 && f.status != 1 { return .Some("invalid catalog visibility") }
+    if f.name_rule < 0 || f.name_rule > 3 { return .Some("invalid name rule") }
+    let same = sql"SELECT count(*) FROM models WHERE model_name = ${f.model_name.trim()} AND id <> ${f.id}".scalar<i64>() ?? 0
+    if same > 0 { .Some("Model name already exists") } else { .None }
+}
+
+pub fn add_model(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let f = std.json.decode_bytes<ModelForm>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    f.id = 0
+    if model_problem(f) is .Some(why) { return refuse(why) }
+    let now = now_s()
+    let _ = sql"INSERT INTO models(model_name, description, icon, tags, vendor_id, endpoints, status, sync_official, created_time, updated_time, name_rule) VALUES(${f.model_name.trim()}, ${f.description}, ${f.icon}, ${f.tags}, ${f.vendor_id}, ${f.endpoints}, ${f.status}, ${f.sync_official}, $now, $now, ${f.name_rule})".exec()?
+    ok_empty()
+}
+
+pub fn update_model(req: http.Request, status_only: bool) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let f = std.json.decode_bytes<ModelForm>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    if f.id <= 0 { return refuse("Missing model ID") }
+    let now = now_s()
+    if status_only {
+        if f.status != 0 && f.status != 1 { return refuse("invalid catalog visibility") }
+        let _ = sql"UPDATE models SET status = ${f.status}, updated_time = $now WHERE id = ${f.id}".exec()?
+        return ok_empty()
+    }
+    if model_problem(f) is .Some(why) { return refuse(why) }
+    let _ = sql"UPDATE models SET model_name = ${f.model_name.trim()}, description = ${f.description}, icon = ${f.icon}, tags = ${f.tags}, vendor_id = ${f.vendor_id}, endpoints = ${f.endpoints}, status = ${f.status}, sync_official = ${f.sync_official}, updated_time = $now, name_rule = ${f.name_rule} WHERE id = ${f.id}".exec()?
+    ok_empty()
+}
+
+/// Deletes an entry and, when asked, takes its models out of every channel and forgets their prices.
+pub fn delete_model(me: User, id: i64, query: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let from_channels = query_value(query, "remove_from_channels") == "true"
+    let with_price = query_value(query, "remove_pricing") == "true"
+    if with_price && me.role != ROLE_ROOT { return refuse("Model pricing is managed by a super administrator.") }
+    let .Some(m) = sql"SELECT ${sql.unsafe_raw(MODEL_COLUMNS)} FROM models WHERE id = $id".query_opt<Model>()? else { return refuse("Model not found") }
+    let live = served()?
+    let changed = sql.tx_write<i64>({ mut tx: sql.Tx =>
+        let n: i64 = 0
+        let _ = tx.exec(sql"DELETE FROM models WHERE id = $id")?
+        for name in live.names {
+            if with_price && m.matches(name) { let _ = tx.exec(sql"DELETE FROM model_prices WHERE model_name = $name")? }
+        }
+        if with_price { let _ = tx.exec(sql"DELETE FROM model_prices WHERE model_name = ${m.model_name}")? }
+        if from_channels {
+            for c in live.channels {
+                let left = ""
+                let dropped = false
+                for name in split_names(c.models) {
+                    if m.matches(name) {
+                        dropped = true
+                    } else {
+                        if !left.is_empty() { left.push(",") }
+                        left.push(name)
+                    }
+                }
+                if dropped {
+                    let _ = tx.exec(sql"UPDATE channels SET models = $left WHERE id = ${c.id}")?
+                    n += 1
+                }
+            }
+        }
+        n
+    })?
+    ok_data("{\"updated_channels\":$changed}")
+}
+
+/// Sets or clears the price of one model. Prices arrive in dollars and are kept as ratios.
+pub fn save_price(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let f = std.json.decode_bytes<PriceForm>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    let name = f.model_name.trim()
+    if name.is_empty() { return refuse("Model name cannot be empty") }
+    if f.reset {
+        let _ = sql"DELETE FROM model_prices WHERE model_name = $name".exec()?
+        return ok_empty()
+    }
+    for x in [f.per_call ?? 0.0, f.input ?? 0.0, f.output ?? 0.0, f.cache_read ?? 0.0] {
+        if !(x >= 0.0 && x <= 1_000_000.0) { return refuse("Price must be a number from 0 to 1000000") }
+    }
+    if f.per_call.is_none() && f.input.is_none() { return refuse("Input price is required") }
+    let input = f.input ?? 0.0
+    let built_in = price_of(name)
+    let default_out = if built_in is .Some(p) { p.completion } else { 1.0 }
+    let out = if f.output is .Some(x) { if input > 0.0 { x / input } else { 0.0 } } else { default_out }
+    let cache = if f.cache_read is .Some(x) { if input > 0.0 { x / input } else { 0.0 } } else { 1.0 }
+    if input == 0.0 && ((f.output ?? 0.0) > 0.0 || (f.cache_read ?? 0.0) > 0.0) { return refuse("Other prices need an input price above 0") }
+    let _ = sql"INSERT INTO model_prices(model_name, per_call, input, completion, cache) VALUES($name, ${f.per_call ?? -1.0}, ${input / RATIO_DOLLARS}, $out, $cache) ON CONFLICT(model_name) DO UPDATE SET per_call = excluded.per_call, input = excluded.input, completion = excluded.completion, cache = excluded.cache".exec()?
+    ok_empty()
+}
+
+// ── Vendors ──────────────────────────────────────────────────────────────────
+
+priv fn Vendor.json(v: Vendor) -> str {
+    "{\"model_count\":${v.model_count},\"id\":${v.id},\"name\":${jstr(v.name)},\"description\":${jstr(v.description)},\"icon\":${jstr(v.icon)},\"status\":${v.status},\"created_time\":${v.created_time},\"updated_time\":${v.updated_time}}"
+}
+
+pub fn list_vendors(query: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let page = Page.of(query)
+    let word = query_value(query, "keyword")
+    let parts: Vec<sql.Query> = []
+    if !word.is_empty() { parts.push(sql"(name LIKE ${like_any(word)} ESCAPE '!' OR description LIKE ${like_any(word)} ESCAPE '!')") }
+    let filter = sql.where_all(parts)
+    let total = sql"SELECT count(*) FROM vendors $filter".scalar<i64>()?
+    let rows = sql"SELECT ${sql.unsafe_raw(VENDOR_COLUMNS)} FROM vendors $filter ORDER BY id DESC LIMIT ${page.size} OFFSET ${page.offset()}".query_as<Vendor>()?
+    let items: Vec<str> = []
+    for v in rows { items.push(v.json()) }
+    ok_data(page.json(total, items, ""))
+}
+
+/// Adds a vendor, or changes the one with the form's id.
+pub fn save_vendor(req: http.Request, is_new: bool) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let f = std.json.decode_bytes<VendorForm>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    let id = if is_new { 0 } else { f.id }
+    if !is_new && id <= 0 { return refuse("Missing vendor ID") }
+    let name = f.name.trim()
+    if name.is_empty() || name.len() > 128 { return refuse("Vendor name cannot be empty") }
+    let same = sql"SELECT count(*) FROM vendors WHERE name = $name AND id <> $id".scalar<i64>()?
+    if same > 0 { return refuse("Vendor name already exists") }
+    let now = now_s()
+    let _ = if is_new {
+        sql"INSERT INTO vendors(name, description, icon, status, created_time, updated_time) VALUES($name, ${f.description}, ${f.icon}, 1, $now, $now)".exec()?
+    } else {
+        sql"UPDATE vendors SET name = $name, description = ${f.description}, icon = ${f.icon}, updated_time = $now WHERE id = $id".exec()?
+    }
+    ok_empty()
+}
+
+pub fn delete_vendor(id: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let linked = sql"SELECT count(*) FROM models WHERE vendor_id = $id".scalar<i64>()?
+    if linked > 0 { return refuse("Vendors with linked models cannot be deleted.") }
+    let _ = sql"DELETE FROM vendors WHERE id = $id".exec()?
+    ok_empty()
+}
+
+priv fn sample(id: i64, name: str, rule: i64) -> Model {
+    Model {
+        id, model_name: name.clone(), description: "", icon: "", tags: "", vendor_id: 0, endpoints: "", status: 1,
+        sync_official: 1, created_time: 0, updated_time: 0, name_rule: rule,
+    }
+}
+
+test "a model follows its most exact entry" {
+    let all = [sample(1, "4o", RULE_CONTAINS), sample(2, "gpt-", RULE_PREFIX), sample(3, "gpt-4o", RULE_EXACT)]
+    assert (entry_for(all, "gpt-4o") ?? 9) == 2
+    assert (entry_for(all, "gpt-5") ?? 9) == 1
+    assert (entry_for(all, "chat-4o-x") ?? 9) == 0
+    assert entry_for(all, "claude").is_none()
+}

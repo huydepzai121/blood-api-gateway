@@ -157,7 +157,7 @@ pub fn plan_relay(req: http.Request, path: str, request_id: str) -> Planned
     if options.is_empty() {
         return .Refuse(relay_refusal(404, "model_not_found", "Model $model is not configured for any group available to this request", request_id))
     }
-    if price_of(model).is_none() && option_value("SelfUseModeEnabled", "false") != "true" {
+    if price_in_force(model).is_none() && option_value("SelfUseModeEnabled", "false") != "true" {
         return .Refuse(relay_refusal(500, "model_price_error", "Model $model has no price. Turn on self-use mode or set one.", request_id))
     }
     let roll = std.rand.below(1_000_000_007) ?? 0
@@ -237,7 +237,7 @@ priv fn Flight.note_line(mut f: Flight, line: [u8]) {
 pub fn settle(f: Flight) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let ended = std.sys.Clock.now()
     let used_ms = (ended - f.started_ns) / 1_000_000
-    let price = price_of(f.model) ?? Price { per_call: -1.0, model: 37.5, completion: 1.0, cache: 1.0 }
+    let price = price_in_force(f.model) ?? Price { per_call: -1.0, model: 37.5, completion: 1.0, cache: 1.0 }
     let ok = f.status == 200
     let silent = f.stream && f.usage.prompt + f.usage.completion == 0 && f.events > 0
     let usage = if silent {

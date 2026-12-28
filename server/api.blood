@@ -78,7 +78,7 @@ pub fn answer(req: http.Request, path: str, web_dir: str, started: i64, rid: str
         if route == "DELETE /api/user/sessions/$sid" || route == "POST /api/user/sessions/$sid/revoke" { return end_session(user, sid)? }
     }
     let admin_only = parts.len() >= 3 && match parts[2] {
-        "channel" | "log" | "group" | "user" | "redemption" | "data" | "option" => true,
+        "channel" | "log" | "group" | "user" | "redemption" | "data" | "option" | "models" | "vendors" => true,
         _ => false,
     }
     if admin_only && user.role < ROLE_ADMIN { return forbidden() }
@@ -99,6 +99,13 @@ pub fn answer(req: http.Request, path: str, web_dir: str, started: i64, rid: str
         "GET /api/data" => return hourly(query, .None, false)?,
         "GET /api/data/users" => return hourly(query, .None, true)?,
         "POST /api/option/payment_compliance" => return if user.role == ROLE_ROOT { confirm_terms(user, req)? } else { forbidden() },
+        "GET /api/models" | "GET /api/models/search" => return list_models(query)?,
+        "POST /api/models" => return add_model(req)?,
+        "PUT /api/models" => return update_model(req, !query_value(query, "status_only").is_empty())?,
+        "POST /api/models/price" => return if user.role == ROLE_ROOT { save_price(req)? } else { forbidden() },
+        "GET /api/vendors" | "GET /api/vendors/search" => return list_vendors(query)?,
+        "POST /api/vendors" => return save_vendor(req, true)?,
+        "PUT /api/vendors" => return save_vendor(req, false)?,
         "POST /api/channel" => return add_channel(req)?,
         "PUT /api/channel" => return update_channel(req)?,
         _ => {},
@@ -116,6 +123,11 @@ pub fn answer(req: http.Request, path: str, web_dir: str, started: i64, rid: str
             return ok_data(c.json())
         }
     }
+    if parts.len() >= 4 && (parts[2] == "models" || parts[2] == "vendors") {
+        let id = id_of(parts[3])
+        if route == "DELETE /api/models/$id" || route == "POST /api/models/$id/delete" { return delete_model(user, id, query)? }
+        if route == "DELETE /api/vendors/$id" || route == "POST /api/vendors/$id/delete" { return delete_vendor(id)? }
+    }
     if parts.len() == 4 && parts[2] == "channel" {
         let id = id_of(parts[3])
         if route == "DELETE /api/channel/$id" { return delete_channel(id)? }
@@ -127,7 +139,7 @@ pub fn answer(req: http.Request, path: str, web_dir: str, started: i64, rid: str
     missing("${req.method().name()} $path")
 }
 
-priv fn names(list: [str]) -> str {
+pub fn names(list: [str]) -> str {
     let out: Vec<str> = []
     for n in list { out.push(jstr(n)) }
     jlist(out)

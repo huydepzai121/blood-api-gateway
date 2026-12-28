@@ -137,6 +137,66 @@ pub struct UserRow {
     pub last_login_at: i64 = 0
 }
 
+@derive(std.Json)
+pub struct BoundChannel {
+    pub name: str = ""
+    @std.Json(rename: "type")
+    pub kind: i64 = 0
+}
+
+/// Dollars per call, or per million tokens.
+@derive(std.Json, Copy)
+pub struct ModelPrice {
+    pub per_call: Option<f64> = .None
+    pub input: f64 = 0.0
+    pub output: f64 = 0.0
+    pub cache_read: f64 = 0.0
+    /// Set by an administrator rather than built in.
+    pub own: bool = false
+}
+
+@derive(std.Json)
+pub struct ModelRow {
+    pub id: i64 = 0
+    pub model_name: str = ""
+    pub description: str = ""
+    pub icon: str = ""
+    pub tags: str = ""
+    pub vendor_id: i64 = 0
+    pub endpoints: str = ""
+    pub supported_endpoints: Vec<str> = []
+    pub status: i64 = 0
+    pub sync_official: i64 = 0
+    pub name_rule: i64 = 0
+    pub bound_channels: Vec<BoundChannel> = []
+    pub enable_groups: Vec<str> = []
+    pub square_state: str = ""
+    pub price: Option<ModelPrice> = .None
+}
+
+@derive(std.Json)
+pub struct ModelPage { pub total: i64 = 0, pub items: Vec<ModelRow> = [] }
+
+@derive(std.Json)
+pub struct ModelsReply { pub success: bool = false, pub message: str = "", pub data: Option<ModelPage> = .None }
+
+@derive(std.Json)
+pub struct VendorRow {
+    pub id: i64 = 0
+    pub name: str = ""
+    pub description: str = ""
+    pub icon: str = ""
+    pub model_count: i64 = 0
+    pub created_time: i64 = 0
+    pub updated_time: i64 = 0
+}
+
+@derive(std.Json)
+pub struct VendorPage { pub total: i64 = 0, pub items: Vec<VendorRow> = [] }
+
+@derive(std.Json)
+pub struct VendorsReply { pub success: bool = false, pub message: str = "", pub data: Option<VendorPage> = .None }
+
 /// Usage of one model, or of one user, in one hour.
 @derive(std.Json)
 pub struct UsageRow {

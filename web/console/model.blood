@@ -9,6 +9,9 @@ pub enum Route {
     Overview
     Dash
     DashUsers
+    Models
+    Vendors
+    Deployments
     Channels
     Keys
     Logs
@@ -58,6 +61,14 @@ pub enum Menu {
     PrefStep
     PrefChart
     PrefCalls
+    ModelMore
+    ModelRow(i64)
+    ModelPolicy
+    ModelState
+    ModelVendor
+    ModelSync
+    FormVendor
+    VendorRow(i64)
 }
 
 @derive(Copy, Eq, Show)
@@ -72,6 +83,10 @@ pub enum Sheet {
     User(i64)
     /// Redemption code being edited, or 0 for new ones.
     Code(i64)
+    /// The model in `State.model_form`.
+    Model
+    /// Vendor being edited, or 0 for a new one.
+    Vendor(i64)
 }
 
 @derive(Copy, Eq, Show)
@@ -91,6 +106,8 @@ pub enum Dialog {
     ChangePassword
     DashFilter
     DashPrefs
+    DeleteModel(i64)
+    DeleteVendor(i64)
 }
 
 /// What an administrator can do to an account from its row menu.
@@ -180,6 +197,20 @@ pub enum Field {
     DashToDay
     DashToTime
     DashUser
+    FilterModel
+    ModelName
+    ModelText
+    ModelIcon
+    ModelTags
+    ModelEnds
+    PriceInput
+    PriceOutput
+    PriceCache
+    PriceCall
+    FilterVendor
+    VendorName
+    VendorText
+    VendorIcon
 }
 
 @derive(Copy, Eq, Show)
@@ -284,6 +315,33 @@ pub enum Msg {
     RankDays(i64)
     RankStep(u32)
     RankTop(u64)
+    /// Opens the drawer of a line of the model list (-1 for a new model) at a tab.
+    OpenModel(i64, u32)
+    ModelTab(u32)
+    ModelOwnIcon(bool)
+    ModelFormVendor(i64)
+    DropTag(u64)
+    ModelRule(i64)
+    ModelListed
+    ModelSynced
+    /// Enter in the model form: finishes the tag being typed, or saves.
+    ModelEnter
+    SaveModel
+    CopyModel(u64)
+    ShowModel(i64, bool)
+    DropFromChannels
+    DropPrice
+    PickModelPolicy(i64)
+    PickModelState(u64)
+    PickModelVendor(i64)
+    PickModelSync(i64)
+    PriceByCall(bool)
+    PriceOutputOn
+    PriceCacheOn
+    SavePrice
+    ResetPrice
+    VendorModels(i64)
+    SaveVendor
 }
 
 /// Where the open menu hangs, in viewport pixels.
@@ -410,6 +468,39 @@ pub struct DashForm {
     pub user: str = ""
 }
 
+pub struct ModelForm {
+    pub id: i64 = 0
+    /// Name of the line the drawer was opened from, or "" for a new model.
+    pub row_name: str = ""
+    pub tab: u32 = 0
+    pub name: str = ""
+    pub description: str = ""
+    pub icon: str = ""
+    pub own_icon: bool = false
+    pub vendor_id: i64 = 0
+    pub tags: Vec<str> = []
+    pub typing: str = ""
+    pub rule: i64 = 0
+    pub endpoints: str = ""
+    pub listed: bool = true
+    pub sync: bool = true
+    pub name_error: str = ""
+}
+
+/// Prices as typed, in dollars. A part that is off keeps the built-in price.
+pub struct PriceForm {
+    pub by_call: bool = false
+    pub call: str = ""
+    pub input: str = ""
+    pub output: str = ""
+    pub output_on: bool = false
+    pub cache: str = ""
+    pub cache_on: bool = false
+    pub problem: str = ""
+}
+
+pub struct VendorForm { pub name: str = "", pub description: str = "", pub icon: str = "", pub name_error: str = "" }
+
 pub struct LogFilter {
     pub model: str = ""
     pub group: str = ""
@@ -525,6 +616,21 @@ pub struct State {
     /// The preferences being edited.
     pub prefs_form: Prefs = Prefs {}
 
+    pub models: Vec<ModelRow> = []
+    pub model_word: str = ""
+    /// Filters by display and sync policy: 1, 0, or -1 for all.
+    pub model_policy: i64 = -1
+    pub model_sync: i64 = -1
+    pub model_state: str = ""
+    pub model_vendor: i64 = 0
+    pub model_form: ModelForm = ModelForm {}
+    pub price_form: PriceForm = PriceForm {}
+    pub drop_from_channels: bool = false
+    pub drop_price: bool = false
+    pub vendors: Vec<VendorRow> = []
+    pub vendor_word: str = ""
+    pub vendor_form: VendorForm = VendorForm {}
+
     /// `https://host` of this page, for links to it.
     pub origin: str = ""
     pub invite: str = ""
@@ -546,7 +652,7 @@ pub fn State.open(init_state: str) -> State {
 
 /// Logs show 100 lines a page, the admin lists 10 on a phone, and other lists 20.
 pub fn first_page(r: Route, narrow: bool) -> Paging {
-    let short = r == Route.Channels || r == Route.Users || r == Route.Codes
+    let short = r == Route.Channels || r == Route.Users || r == Route.Codes || r == Route.Models || r == Route.Vendors
     Paging { size: if r == Route.Logs { 100 } else if short && narrow { 10 } else { 20 } }
 }
 
@@ -594,6 +700,9 @@ pub fn route_of(target: str) -> Route {
         "/sign-in" | "/login" => return .SignIn,
         "/sign-up" | "/register" => return .SignUp,
         "/channels" => return .Channels,
+        "/models" | "/models/metadata" => return .Models,
+        "/models/vendors" => return .Vendors,
+        "/models/deployments" => return .Deployments,
         "/keys" => return .Keys,
         "/usage-logs" | "/usage-logs/common" => return .Logs,
         "/users" => return .Users,
@@ -619,6 +728,9 @@ pub fn route_path(r: Route) -> str {
         .Overview => "/dashboard/overview",
         .Dash => "/dashboard/models",
         .DashUsers => "/dashboard/users",
+        .Models => "/models/metadata",
+        .Vendors => "/models/vendors",
+        .Deployments => "/models/deployments",
         .Channels => "/channels",
         .Keys => "/keys",
         .Logs => "/usage-logs/common",
@@ -641,6 +753,9 @@ pub fn route_title(r: Route) -> str {
         .Overview => "Overview",
         .Dash => "Model Call Analytics",
         .DashUsers => "User Analytics",
+        .Models => "Model management",
+        .Vendors => "Vendor management",
+        .Deployments => "Deployments",
         .Channels => "Channels",
         .Keys => "API Keys",
         .Logs => "Common Logs",
@@ -670,7 +785,7 @@ pub const ROLE_ROOT: i64 = 100
 /// Pages only administrators can open.
 pub fn is_admin_page(r: Route) -> bool {
     match r {
-        .Channels | .Users | .Codes | .DashUsers => true,
+        .Channels | .Users | .Codes | .DashUsers | .Models | .Vendors | .Deployments => true,
         _ => false,
     }
 }

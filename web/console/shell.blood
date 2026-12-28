@@ -45,6 +45,9 @@ priv fn draw_shell(s: State, mut v: web.View<Msg>) {
                             .Overview => draw_overview(s, mut v),
                             .Dash => draw_dash(s, mut v),
                             .DashUsers => draw_dash_users(s, mut v),
+                            .Models => draw_models(s, mut v),
+                            .Vendors => draw_vendors(s, mut v),
+                            .Deployments => draw_deployments(s, mut v),
                             .Keys => draw_keys(s, mut v),
                             .Logs => draw_logs(s, mut v),
                             .Channels => draw_channels(s, mut v),
@@ -75,6 +78,8 @@ priv fn draw_layers(s: State, mut v: web.View<Msg>) {
         .Channel(id) => draw_channel_sheet(s, id, mut v),
         .User(id) => draw_user_sheet(s, id, mut v),
         .Code(id) => draw_code_sheet(s, id, mut v),
+        .Model => draw_model_sheet(s, mut v),
+        .Vendor(id) => draw_vendor_sheet(s, id, mut v),
     }
     match s.dialog {
         .None => {},
@@ -88,6 +93,8 @@ priv fn draw_layers(s: State, mut v: web.View<Msg>) {
         .EndSession(i) => draw_end_session(s, i, mut v),
         .EndOthers => confirm_dialog(s, "Sign out other sessions?", "Every other device will lose access immediately. This device will remain signed in.", "Sign out others", mut v),
         .ChangePassword => draw_change_password(s, mut v),
+        .DeleteModel(id) => draw_delete_model(s, id, mut v),
+        .DeleteVendor(id) => draw_delete_vendor(s, id, mut v),
         .DashFilter => draw_dash_filter(s, mut v),
         .DashPrefs => draw_dash_prefs(s, mut v),
     }
@@ -112,6 +119,14 @@ priv fn draw_layers(s: State, mut v: web.View<Msg>) {
             .FormGroup => draw_form_groups(s, mut v),
             .CodeRow(id) => draw_code_menu(s, id, mut v),
             .CodeStatus => draw_code_statuses(s, mut v),
+            .ModelMore => draw_model_more(s, mut v),
+            .ModelRow(id) => draw_model_menu(s, id, mut v),
+            .ModelPolicy => draw_model_policies(s, mut v),
+            .ModelState => draw_model_states(s, mut v),
+            .ModelVendor => draw_model_vendors(s, mut v),
+            .ModelSync => draw_model_syncs(s, mut v),
+            .FormVendor => draw_form_vendors(s, mut v),
+            .VendorRow(id) => draw_vendor_menu(s, id, mut v),
             .DashStep | .PrefRange | .PrefStep | .PrefChart | .PrefCalls => draw_dash_menu(s, mut v),
         }
     }
