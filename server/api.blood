@@ -1,0 +1,127 @@
+/// Console API dispatch. Every path is matched with and without its trailing slash, as in New API.
+namespace server
+
+priv const VERSION: str = "v0.1.0-blood"
+
+priv const GROUPS: str = "{\"default\":{\"desc\":\"Default group\",\"ratio\":1},\"vip\":{\"desc\":\"VIP group\",\"ratio\":1}}"
+
+priv fn forbidden() -> http.Response {
+    json_reply(403, "{\"code\":\"AUTH_FORBIDDEN\",\"message\":\"Forbidden, insufficient privileges\",\"success\":false}")
+}
+
+priv fn missing(route: str) -> http.Response {
+    json_reply(404, "{\"error\":{\"message\":${jstr("Invalid URL ($route)")},\"type\":\"invalid_request_error\",\"param\":\"\",\"code\":\"\"}}")
+}
+
+/// `text` as a positive id, or 0.
+priv fn id_of(text: str) -> i64 { std.num.max(std.num.parse_i64(text) ?? 0, 0) }
+
+pub fn answer(req: http.Request, path: str, web_dir: str, started: i64, rid: str) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs }
+    fails { sql.Error }
+{
+    if path == "/v1/models" && req.method() is .Get { return relay_models(req, rid)? }
+    if path.starts_with("/v1/") || path == "/v1" {
+        return missing("${req.method().name()} $path")
+    }
+    if !path.starts_with("/api/") { return page_file(req, path, web_dir) }
+    let query = std.text.from_utf8_lossy(req.query())
+    let clean = if path.ends_with("/") { path[0..path.len() - 1].clone() } else { path.clone() }
+    let route = "${req.method().name()} $clean"
+    match route {
+        "GET /api/status" => return status(started),
+        "GET /api/setup" => {
+            let done = is_set_up()
+            return ok_data("{\"status\":$done,\"root_init\":$done,\"database_type\":\"sqlite\"}")
+        },
+        "POST /api/setup" => return set_up(req)?,
+        "GET /api/notice" | "GET /api/about" | "GET /api/home_page_content" => return ok_data("\"\""),
+        "POST /api/user/login" => return sign_in(req)?,
+        "POST /api/user/register" => return register(req)?,
+        "POST /api/user/auth/refresh" => return refresh_session(req)?,
+        "POST /api/user/auth/logout" => return sign_out(req)?,
+        _ => {},
+    }
+    let .Some(user) = current_user(req) else { return unauthorized("Unauthorized, invalid access token") }
+    match route {
+        "GET /api/user/self" => return ok_data(user.json()),
+        "GET /api/user/self/groups" | "GET /api/user/groups" => return ok_data(GROUPS),
+        "GET /api/user/models" => return ok_data(names(models_for(user.grp)?)),
+        "GET /api/token" | "GET /api/token/search" => return list_tokens(user, query)?,
+        "POST /api/token" => return add_token(user, req)?,
+        "PUT /api/token" => return update_token(user, req, !query_value(query, "status_only").is_empty())?,
+        "GET /api/log/self" => return list_logs(query, .Some(user.id))?,
+        "GET /api/log/self/stat" => return log_stat(query, .Some(user.id))?,
+        _ => {},
+    }
+    let parts = clean.split("/")
+    if parts.len() >= 4 && parts[2] == "token" {
+        let id = id_of(parts[3])
+        if route == "DELETE /api/token/$id" { return delete_token(user, id)? }
+        if route == "POST /api/token/$id/key" { return reveal_token(user, id) }
+        if route == "GET /api/token/$id" {
+            let .Some(t) = Token.owned(id, user.id) else { return refuse("Token not found") }
+            return ok_data(t.json())
+        }
+    }
+    let admin_only = parts.len() >= 3 && (parts[2] == "channel" || parts[2] == "log" || parts[2] == "group")
+    if admin_only && user.role < ROLE_ADMIN { return forbidden() }
+    match route {
+        "GET /api/group" => return ok_data("[\"default\",\"vip\",\"svip\"]"),
+        "GET /api/log" => return list_logs(query, .None)?,
+        "GET /api/log/stat" => return log_stat(query, .None)?,
+        "GET /api/channel" | "GET /api/channel/search" => return list_channels(query)?,
+        "POST /api/channel" => return add_channel(req)?,
+        "PUT /api/channel" => return update_channel(req)?,
+        _ => {},
+    }
+    if parts.len() == 5 && parts[2] == "channel" && route == "POST /api/channel/${parts[3]}/status" {
+        return set_channel_status(id_of(parts[3]), req)?
+    }
+    if parts.len() == 4 && parts[2] == "channel" {
+        let id = id_of(parts[3])
+        if route == "DELETE /api/channel/$id" { return delete_channel(id)? }
+        if route == "GET /api/channel/$id" {
+            let .Some(c) = Channel.find(id) else { return refuse("Channel not found") }
+            return ok_data(c.json())
+        }
+    }
+    missing("${req.method().name()} $path")
+}
+
+priv fn names(list: [str]) -> str {
+    let out: Vec<str> = []
+    for n in list { out.push(jstr(n)) }
+    jlist(out)
+}
+
+/// Settings this version cannot change yet, at New API's defaults.
+priv const STATUS_DEFAULTS: str = "\"announcements\":[],\"announcements_enabled\":true,\"api_info\":[],\"api_info_enabled\":true,\"chats\":[{\"Cherry Studio\":\"cherrystudio://providers/api-keys?v=1&data={cherryConfig}\"},{\"AionUI\":\"aionui://provider/add?v=1&data={aionuiConfig}\"},{\"流畅阅读\":\"fluentread\"},{\"CC Switch\":\"ccswitch\"},{\"DeepChat\":\"deepchat://provider/install?v=1&data={deepchatConfig}\"},{\"AQBot\":\"aqbot://providers?{aqbotConfig}\"},{\"Lobe Chat 官方示例\":\"https://chat-preview.lobehub.com/?settings={\\\"keyVaults\\\":{\\\"openai\\\":{\\\"apiKey\\\":\\\"{key}\\\",\\\"baseURL\\\":\\\"{address}/v1\\\"}}}\"},{\"AI as Workspace\":\"https://aiaw.app/set-provider?provider={\\\"type\\\":\\\"openai\\\",\\\"settings\\\":{\\\"apiKey\\\":\\\"{key}\\\",\\\"baseURL\\\":\\\"{address}/v1\\\",\\\"compatibility\\\":\\\"strict\\\"}}\"},{\"AMA 问天\":\"ama://set-api-key?server={address}&key={key}\"},{\"OpenCat\":\"opencat://team/join?domain={address}&token={key}\"}],\"custom_currency_exchange_rate\":1,\"custom_currency_symbol\":\"¤\",\"data_export_default_time\":\"hour\",\"default_use_auto_group\":false,\"discord_client_id\":\"\",\"enable_batch_update\":false,\"enable_data_export\":true,\"enable_drawing\":true,\"enable_task\":true,\"faq\":[],\"faq_enabled\":true,\"github_client_id\":\"\",\"linuxdo_client_id\":\"\",\"linuxdo_minimum_trust_level\":0,\"log_export_enabled\":false,\"log_max_range_days\":365,\"mj_notify_enabled\":false,\"oidc_authorization_endpoint\":\"\",\"oidc_client_id\":\"\",\"oidc_display_name\":\"OIDC\",\"passkey_allow_insecure\":false,\"passkey_attachment\":\"\",\"passkey_display_name\":\"New API\",\"passkey_rp_id\":\"localhost\",\"passkey_rp_ids\":[\"localhost\"],\"passkey_user_verification\":\"preferred\",\"quota_remind_enabled\":true,\"quota_remind_threshold\":1000,\"server_address\":\"http://localhost:3000\",\"telegram_bot_name\":\"\",\"telegram_oauth_configured\":false,\"turnstile_site_key\":\"\",\"uptime_kuma_enabled\":true,\"wechat_qrcode\":\"\""
+
+priv fn status(started: i64) -> http.Response needs { sql.Db } {
+    let self_use = option_value("SelfUseModeEnabled", "false")
+    let demo = option_value("DemoSiteEnabled", "false")
+    let out = "{\"setup\":${is_set_up()},\"start_time\":$started,\"version\":${jstr(VERSION)},\"system_name\":\"New API\",\"logo\":\"\","
+    out.push("\"theme\":\"default\",\"footer_html\":\"\",\"docs_link\":\"https://docs.newapi.pro\",\"quota_per_unit\":$QUOTA_PER_UNIT,")
+    out.push("\"display_in_currency\":true,\"quota_display_type\":\"USD\",\"price\":7.3,\"usd_exchange_rate\":7.3,\"stripe_unit_price\":8,")
+    out.push("\"self_use_mode_enabled\":$self_use,\"demo_site_enabled\":$demo,\"register_enabled\":true,\"password_login_enabled\":true,")
+    out.push("\"password_register_enabled\":true,\"password_login_encryption_enabled\":false,\"email_verification\":false,\"turnstile_check\":false,")
+    out.push("\"github_oauth\":false,\"discord_oauth\":false,\"linuxdo_oauth\":false,\"oidc_enabled\":false,\"telegram_oauth\":false,")
+    out.push("\"wechat_login\":false,\"passkey_login\":false,\"checkin_enabled\":false,\"default_collapse_sidebar\":false,")
+    out.push("\"user_agreement_enabled\":false,\"privacy_policy_enabled\":false,\"HeaderNavModules\":\"\",\"SidebarModulesAdmin\":\"\",")
+    out.push(STATUS_DEFAULTS)
+    out.push("}")
+    ok_data(out)
+}
+
+/// The console's files. Any path without a file extension is a console page, so it gets the app shell.
+priv fn page_file(req: http.Request, path: str, web_dir: str) -> http.Response needs { std.sys.Fs } {
+    if !(req.method() is .Get) { return http.Response.status(405) }
+    let root = std.path.OsPath.from_str(web_dir)
+    let last = path.rfind("/") ?? 0
+    let is_page = !path[last..path.len()].contains(".")
+    if is_page {
+        return http.serve_file(root, "/index.html", req, http.FileOptions { cache_control: .Some("no-cache") })
+    }
+    http.serve_file(root, path, req, http.FileOptions { cache_control: .Some("no-cache") })
+}

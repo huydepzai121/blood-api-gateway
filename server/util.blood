@@ -1,0 +1,149 @@
+/// Small shared helpers: JSON text building, random ids, query strings and the clock.
+namespace server
+
+/// Quota units in one US dollar.
+pub const QUOTA_PER_UNIT: u64 = 500_000
+
+priv const ALNUM: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+
+/// `s` as a quoted JSON string.
+pub fn jstr(s: str) -> str { std.json.encode<str>(s) }
+
+/// `s` as a JSON string, or `null`.
+pub fn jopt(s: Option<str>) -> str {
+    match s {
+        .Some(v) => jstr(v),
+        .None => "null",
+    }
+}
+
+pub fn jlist(items: [str]) -> str {
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        out.push(items[i])
+    }
+    out.push("]")
+    out
+}
+
+/// `{"success":true,"message":"","data":<data>}` with status 200.
+pub fn ok_data(data: str) -> http.Response {
+    json_reply(200, "{\"data\":$data,\"message\":\"\",\"success\":true}")
+}
+
+pub fn ok_empty() -> http.Response { json_reply(200, "{\"message\":\"\",\"success\":true}") }
+
+/// New API reports business errors as status 200 with `success: false`.
+pub fn refuse(message: str) -> http.Response {
+    let m = jstr(message)
+    json_reply(200, "{\"message\":$m,\"message_key\":$m,\"success\":false}")
+}
+
+pub fn json_reply(status: u16, body: str) -> http.Response {
+    http.Response.text(status, body.clone())
+        .with_content_type("application/json; charset=utf-8")
+        .with_header("Cache-Control", "no-store")
+}
+
+/// An OpenAI-style error body, which API clients of the relay expect.
+pub fn relay_error(status: u16, code: str, message: str) -> http.Response {
+    let c = jstr(code)
+    let m = jstr(message)
+    json_reply(status, "{\"error\":{\"code\":$c,\"message\":$m,\"type\":\"new_api_error\"}}")
+}
+
+/// `n` bytes from the system's secure source. Stops the server if it has none, because carrying on
+/// would mean predictable keys.
+pub fn secure_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } {
+    match (try std.sys.Random.bytes(n)) {
+        .Ok(bytes) => bytes,
+        .Err(_) => {
+            assert false
+            []
+        },
+    }
+}
+
+/// `n` random letters and digits, each equally likely.
+pub fn random_text(n: u64) -> str needs { std.sys.Random } {
+    let out = ""
+    while out.len() < n {
+        let bytes = secure_bytes(n * 2)
+        for b in bytes {
+            // 248 is the largest multiple of 62 in a byte, so the remainder has no bias.
+            if out.len() < n && b < 248 {
+                let i = (b % 62).to_u64()
+                out.push(ALNUM[i..i + 1])
+            }
+        }
+    }
+    out
+}
+
+pub fn digest(secret: str) -> str { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(secret))) }
+
+pub fn now_s() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000_000 }
+
+/// Time-ordered request id in New API's layout: UTC time to the nanosecond, then random text.
+pub fn new_request_id() -> str needs { std.sys.Clock, std.sys.Random } {
+    let ns = std.time.wall_ns()
+    let at = std.time.format_civil(std.time.utc(std.time.Timestamp { ns }), "%Y%m%d%H%M%S")
+    let frac = "${ns % 1_000_000_000}"
+    while frac.len() < 9 { frac = "0$frac" }
+    let tail = random_text(16)
+    "$at$frac$tail"
+}
+
+/// The decoded value of `key` in a query string, or `""`.
+pub fn query_value(query: str, key: str) -> str {
+    let at: u64 = 0
+    while at < query.len() {
+        let end = (try query.find_from("&", at)).ok() ?? query.len()
+        let pair = query[at..end]
+        at = end + 1
+        let eq = (try pair.find("=")).ok() ?? pair.len()
+        if pair[0..eq] == key {
+            if eq == pair.len() { return "" }
+            let value = pair[eq + 1..pair.len()].clone()
+            let raw = value.replace("+", " ")
+            let out = ""
+            let decoded = try std.url.decode_component(raw, mut out)
+            return if decoded.is_ok() { out } else { "" }
+        }
+    }
+    ""
+}
+
+pub fn query_int(query: str, key: str, fallback: i64) -> i64 {
+    std.num.parse_i64(query_value(query, key)) ?? fallback
+}
+
+/// Page number and size from `p` and `page_size` (or `size`), kept within sane bounds.
+@derive(Copy)
+pub struct Page { pub number: i64, pub size: i64 }
+
+pub fn Page.of(query: str) -> Page {
+    let size = query_int(query, "page_size", query_int(query, "size", 20))
+    let number = query_int(query, "p", 1)
+    Page {
+        number: std.num.clamp(number, 1, 10_000_000),
+        size: if size < 1 { 20 } else if size > 100 { 100 } else { size },
+    }
+}
+
+pub fn Page.offset(p: Page) -> i64 { (p.number - 1) * p.size }
+
+pub fn Page.json(p: Page, total: i64, items: [str], extra: str) -> str {
+    let list = jlist(items)
+    "{\"page\":${p.number},\"page_size\":${p.size},\"total\":$total,\"items\":$list$extra}"
+}
+
+/// A `LIKE` pattern matching `text` anywhere, with `!` as the escape character.
+pub fn like_any(text: str) -> str {
+    let safe = text.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+    "%$safe%"
+}
+
+/// Shows an f64 without losing the plain integer form that Go's encoder prints.
+pub fn jnum(x: f64) -> str { std.json.encode<f64>(x) }

@@ -1,0 +1,80 @@
+/// Usage logs and their totals.
+namespace server
+
+pub const LOG_CONSUME: i64 = 2
+pub const LOG_ERROR: i64 = 5
+
+@derive(sql.Row)
+priv struct LogRow {
+    id: i64, user_id: i64, created_at: i64, kind: i64, content: str, username: str, token_name: str, model_name: str,
+    quota: i64, prompt_tokens: i64, completion_tokens: i64, use_time: i64, is_stream: bool, channel_id: i64,
+    channel_name: str, token_id: i64, grp: str, ip: str, request_id: str, other: str,
+}
+
+@derive(sql.Row)
+priv struct Rate { rpm: i64, tpm: i64 }
+
+priv fn LogRow.json(l: LogRow, admin: bool) -> str {
+    let channel = if admin { l.channel_id } else { 0 }
+    let name = if admin { l.channel_name.clone() } else { "" }
+    let out = "{\"id\":${l.id},\"user_id\":${l.user_id},\"created_at\":${l.created_at},\"type\":${l.kind},\"content\":${jstr(l.content)},"
+    out.push("\"username\":${jstr(l.username)},\"token_name\":${jstr(l.token_name)},\"model_name\":${jstr(l.model_name)},\"quota\":${l.quota},")
+    out.push("\"prompt_tokens\":${l.prompt_tokens},\"completion_tokens\":${l.completion_tokens},\"use_time\":${l.use_time},\"is_stream\":${l.is_stream},")
+    out.push("\"channel\":$channel,\"channel_name\":${jstr(name)},\"token_id\":${l.token_id},\"group\":${jstr(l.grp)},\"ip\":${jstr(l.ip)},")
+    out.push("\"request_id\":${jstr(l.request_id)},\"other\":${jstr(l.other)}}")
+    out
+}
+
+/// Filters shared by the list and the totals. `owner` limits the result to one user.
+priv fn log_filters(query: str, owner: Option<i64>) -> Vec<sql.Query> {
+    let parts: Vec<sql.Query> = []
+    if owner is .Some(id) { parts.push(sql"l.user_id = $id") }
+    let model = query_value(query, "model_name")
+    let token = query_value(query, "token_name")
+    let user = query_value(query, "username")
+    let group = query_value(query, "group")
+    let request = query_value(query, "request_id")
+    let channel = query_int(query, "channel", 0)
+    if !model.is_empty() { parts.push(sql"l.model_name LIKE ${like_any(model)} ESCAPE '!'") }
+    if !token.is_empty() { parts.push(sql"l.token_name = $token") }
+    if !user.is_empty() && owner.is_none() { parts.push(sql"l.username = $user") }
+    if !group.is_empty() { parts.push(sql"l.\"group\" = $group") }
+    if !request.is_empty() { parts.push(sql"l.request_id = $request") }
+    if channel > 0 && owner.is_none() { parts.push(sql"l.channel_id = $channel") }
+    parts
+}
+
+priv fn add_range(mut parts: Vec<sql.Query>, query: str) {
+    let from = query_int(query, "start_timestamp", 0)
+    let to = query_int(query, "end_timestamp", 0)
+    if from > 0 { parts.push(sql"l.created_at >= $from") }
+    if to > 0 { parts.push(sql"l.created_at <= $to") }
+}
+
+pub fn list_logs(query: str, owner: Option<i64>) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let page = Page.of(query)
+    let parts = log_filters(query, owner)
+    add_range(mut parts, query)
+    let kind = query_int(query, "type", 0)
+    if kind > 0 { parts.push(sql"l.type = $kind") }
+    let filter = sql.where_all(parts)
+    let total = sql"SELECT count(*) FROM logs l $filter".scalar<i64>()?
+    let rows = sql"SELECT l.id, l.user_id, l.created_at, l.type AS kind, l.content, l.username, l.token_name, l.model_name, l.quota, l.prompt_tokens, l.completion_tokens, l.use_time, l.is_stream, l.channel_id, coalesce(c.name, '') AS channel_name, l.token_id, l.\"group\" AS grp, l.ip, l.request_id, l.other FROM logs l LEFT JOIN channels c ON c.id = l.channel_id $filter ORDER BY l.created_at DESC, l.id DESC LIMIT ${page.size} OFFSET ${page.offset()}".query_as<LogRow>()?
+    let items: Vec<str> = []
+    for l in rows { items.push(l.json(owner.is_none())) }
+    ok_data(page.json(total, items, ""))
+}
+
+/// Quota used in the chosen range, and requests and tokens in the last minute.
+pub fn log_stat(query: str, owner: Option<i64>) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let recent = log_filters(query, owner)
+    recent.push(sql"l.type = $LOG_CONSUME")
+    let ranged = log_filters(query, owner)
+    ranged.push(sql"l.type = $LOG_CONSUME")
+    add_range(mut ranged, query)
+    let quota = sql"SELECT coalesce(sum(l.quota), 0) FROM logs l ${sql.where_all(ranged)}".scalar<i64>()?
+    let since = now_s() - 60
+    recent.push(sql"l.created_at >= $since")
+    let rate = sql"SELECT count(*) AS rpm, coalesce(sum(l.prompt_tokens), 0) + coalesce(sum(l.completion_tokens), 0) AS tpm FROM logs l ${sql.where_all(recent)}".query_one<Rate>()?
+    ok_data("{\"quota\":$quota,\"rpm\":${rate.rpm},\"tpm\":${rate.tpm}}")
+}

@@ -1,0 +1,192 @@
+/// Accounts and console sessions: setup, sign-in, token refresh and sign-out.
+///
+/// The browser holds a short-lived bearer token in memory and a refresh token in an `HttpOnly`
+/// cookie. Both are random; the database stores only their SHA-256 digests.
+namespace server
+
+priv const ACCESS_SECONDS: i64 = 900
+priv const REFRESH_SECONDS: i64 = 2_592_000
+priv const REFRESH_COOKIE: str = "new_api_refresh"
+
+pub const ROLE_USER: i64 = 1
+pub const ROLE_ADMIN: i64 = 10
+pub const ROLE_ROOT: i64 = 100
+
+/// The columns of `User`, for `sql.unsafe_raw`.
+priv const USER_COLUMNS: str = "id, username, password, display_name, role, status, email, quota, used_quota, request_count, \"group\" AS grp, aff_code, setting, created_at, last_login_at"
+
+@derive(sql.Row)
+pub struct User {
+    pub id: i64, pub username: str, pub password: str, pub display_name: str, pub role: i64, pub status: i64,
+    pub email: str, pub quota: i64, pub used_quota: i64, pub request_count: i64, pub grp: str, pub aff_code: str,
+    pub setting: str, pub created_at: i64, pub last_login_at: i64,
+}
+
+@derive(sql.Row)
+priv struct SessionRow { sid: str, user_id: i64, created_at: i64, last_active_at: i64, expires_at: i64 }
+
+pub fn User.find(id: i64) -> Option<User> needs { sql.Db } {
+    sql"SELECT ${sql.unsafe_raw(USER_COLUMNS)} FROM users WHERE id = $id".query_opt<User>() ?? .None
+}
+
+/// The profile object the console reads. It never holds the password hash.
+pub fn User.json(u: User) -> str {
+    let perms = if u.role >= ROLE_ADMIN {
+        "{\"admin_permissions\":{\"audit\":{\"read\":true},\"channel\":{\"operate\":true,\"read\":true,\"secret_view\":true,\"sensitive_write\":true,\"write\":true},\"task_plugin\":{\"bind\":true}},\"sidebar_modules\":{},\"sidebar_settings\":false}"
+    } else {
+        "{\"sidebar_modules\":{},\"sidebar_settings\":true}"
+    }
+    let out = "{\"aff_code\":${jstr(u.aff_code)},\"aff_count\":0,\"aff_history_quota\":0,\"aff_quota\":0,"
+    out.push("\"display_name\":${jstr(u.display_name)},\"email\":${jstr(u.email)},\"group\":${jstr(u.grp)},")
+    out.push("\"discord_id\":\"\",\"github_id\":\"\",\"linux_do_id\":\"\",\"oidc_id\":\"\",\"telegram_id\":\"\",\"wechat_id\":\"\",")
+    out.push("\"has_password\":true,\"id\":${u.id},\"inviter_id\":0,\"permissions\":$perms,\"quota\":${u.quota},")
+    out.push("\"request_count\":${u.request_count},\"role\":${u.role},\"setting\":${jstr(u.setting)},\"sidebar_modules\":\"\",")
+    out.push("\"status\":${u.status},\"stripe_customer\":\"\",\"used_quota\":${u.used_quota},\"username\":${jstr(u.username)}}")
+    out
+}
+
+/// Argon2id with a random salt, stored as `argon2id$<salt hex>$<tag hex>`.
+pub fn hash_password(password: str) -> str needs { std.sys.Random } fails { sql.Error } {
+    let salt = secure_bytes(16)
+    let tag = std.crypto.argon2id(std.bytes.of_str(password), salt, 19_456, 2, 1, 32) catch { _ => fail sql.Error.Usage }
+    "argon2id$$${std.enc.hex_str(salt)}$$${std.enc.hex_str(tag)}"
+}
+
+pub fn password_matches(password: str, stored: str) -> bool {
+    let parts = stored.split("$$")
+    if parts.len() != 3 { return false }
+    let salt = std.enc.hex_decode_vec(parts[1]) ?? return false
+    let want = std.enc.hex_decode_vec(parts[2]) ?? return false
+    let got = std.crypto.argon2id(std.bytes.of_str(password), salt, 19_456, 2, 1, 32) ?? return false
+    std.crypto.ct_eq(got, want)
+}
+
+pub fn unauthorized(message: str) -> http.Response {
+    json_reply(401, "{\"code\":\"AUTH_UNAUTHORIZED\",\"message\":${jstr(message)},\"message_key\":${jstr(message)},\"success\":false}")
+}
+
+/// The signed-in user behind a console request, or `None`.
+pub fn current_user(req: http.Request) -> Option<User> needs { sql.Db, std.sys.Clock } {
+    let .Some(token) = req.bearer() else { return .None }
+    let hash = digest(token)
+    let now = now_s()
+    let id: Option<i64> = sql"SELECT user_id FROM auth_sessions WHERE access_hash = $hash AND access_expires_at > $now".scalar_opt<i64>() ?? .None
+    let .Some(uid) = id else { return .None }
+    let .Some(user) = User.find(uid) else { return .None }
+    if user.status == 1 { .Some(user) } else { .None }
+}
+
+priv fn cookie_value(req: http.Request, name: str) -> str {
+    let .Some(all) = req.header("Cookie") else { return "" }
+    for part in all.split(";") {
+        let item = part.trim()
+        let key = "$name="
+        if item.starts_with(key) { return item[key.len()..item.len()].clone() }
+    }
+    ""
+}
+
+priv fn with_cookies(move r: http.Response, refresh: str, max_age: i64) -> http.Response {
+    let flag = if max_age > 0 { "1" } else { "" }
+    r.with_added_header("Set-Cookie", "$REFRESH_COOKIE=$refresh; Path=/api/user/auth; Max-Age=$max_age; HttpOnly; SameSite=Strict")
+        .with_added_header("Set-Cookie", "new_api_has_session=$flag; Path=/; Max-Age=$max_age; SameSite=Strict")
+}
+
+priv fn session_reply(user: User, access: str, refresh: str, s: SessionRow, agent: str, now: i64) -> http.Response {
+    let out = "{\"access_expires_at\":${now + ACCESS_SECONDS},\"access_token\":${jstr(access)},\"session\":{\"sid\":${jstr(s.sid)},"
+    out.push("\"current\":true,\"login_method\":\"password\",\"ip\":\"\",\"user_agent\":${jstr(agent)},\"created_at\":${s.created_at},")
+    out.push("\"last_active_at\":$now,\"expires_at\":${s.expires_at}},\"token_type\":\"Bearer\",\"user\":${user.json()}}")
+    with_cookies(ok_data(out), refresh, REFRESH_SECONDS)
+}
+
+@derive(std.Json)
+priv struct Credentials { username: str = "", password: str = "" }
+
+/// Verifies against this when the account doesn't exist, so timing doesn't reveal usernames.
+priv const NO_ACCOUNT: str = "argon2id$$00000000000000000000000000000000$$0000000000000000000000000000000000000000000000000000000000000000"
+
+pub fn sign_in(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let body = std.json.decode_bytes<Credentials>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    if body.username.is_empty() || body.password.is_empty() { return refuse("Invalid parameters") }
+    let name = body.username.trim()
+    let found = sql"SELECT ${sql.unsafe_raw(USER_COLUMNS)} FROM users WHERE username = $name OR (email <> '' AND email = $name)".query_opt<User>()?
+    let .Some(user) = found else {
+        let _ = password_matches(body.password, NO_ACCOUNT)
+        return refuse("Username or password is incorrect, or user has been banned")
+    }
+    if !password_matches(body.password, user.password) || user.status != 1 {
+        return refuse("Username or password is incorrect, or user has been banned")
+    }
+    let now = now_s()
+    let sid = random_text(32)
+    let refresh = "$sid.${random_text(48)}"
+    let access = random_text(64)
+    let agent = req.header("User-Agent") ?? ""
+    let expires = now + REFRESH_SECONDS
+    let _ = sql"DELETE FROM auth_sessions WHERE expires_at <= $now".exec()?
+    let _ = sql"INSERT INTO auth_sessions(sid, user_id, refresh_hash, access_hash, access_expires_at, expires_at, user_agent, created_at, last_active_at) VALUES($sid, ${user.id}, ${digest(refresh)}, ${digest(access)}, ${now + ACCESS_SECONDS}, $expires, $agent, $now, $now)".exec()?
+    let _ = sql"UPDATE users SET last_login_at = $now WHERE id = ${user.id}".exec()?
+    session_reply(user, access, refresh, SessionRow { sid, user_id: user.id, created_at: now, last_active_at: now, expires_at: expires }, agent, now)
+}
+
+/// Trades the refresh cookie for a new access token.
+pub fn refresh_session(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let refresh = cookie_value(req, REFRESH_COOKIE)
+    if refresh.is_empty() { return unauthorized("Unauthorized") }
+    let now = now_s()
+    let hash = digest(refresh)
+    let found = sql"SELECT sid, user_id, created_at, last_active_at, expires_at FROM auth_sessions WHERE refresh_hash = $hash AND expires_at > $now".query_opt<SessionRow>()?
+    let .Some(s) = found else { return with_cookies(unauthorized("Unauthorized"), "", 0) }
+    let .Some(user) = User.find(s.user_id) else { return with_cookies(unauthorized("Unauthorized"), "", 0) }
+    if user.status != 1 { return with_cookies(unauthorized("Unauthorized"), "", 0) }
+    let access = random_text(64)
+    let _ = sql"UPDATE auth_sessions SET access_hash = ${digest(access)}, access_expires_at = ${now + ACCESS_SECONDS}, last_active_at = $now WHERE sid = ${s.sid}".exec()?
+    session_reply(user, access, refresh, s, req.header("User-Agent") ?? "", now)
+}
+
+pub fn sign_out(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let refresh = cookie_value(req, REFRESH_COOKIE)
+    if !refresh.is_empty() { let _ = sql"DELETE FROM auth_sessions WHERE refresh_hash = ${digest(refresh)}".exec()? }
+    with_cookies(ok_empty(), "", 0)
+}
+
+@derive(std.Json)
+priv struct SetupForm {
+    username: str = "",
+    password: str = "",
+    @std.Json(rename: "confirmPassword") confirm: str = "",
+    @std.Json(rename: "SelfUseModeEnabled") self_use: bool = false,
+    @std.Json(rename: "DemoSiteEnabled") demo: bool = false,
+}
+
+/// Creates the root account. Works exactly once.
+pub fn set_up(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if is_set_up() { return refuse("System has already been initialized") }
+    let form = std.json.decode_bytes<SetupForm>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    let name = form.username.trim()
+    if name.is_empty() { return refuse("Invalid parameters") }
+    if name.len() > 12 { return refuse("Username must be 12 characters or fewer") }
+    if form.password != form.confirm { return refuse("Passwords do not match") }
+    if form.password.len() < 8 || form.password.len() > 128 { return refuse("Password must be 8 to 128 characters") }
+    let hash = hash_password(form.password)?
+    let now = now_s()
+    set_option("SelfUseModeEnabled", if form.self_use { "true" } else { "false" })?
+    set_option("DemoSiteEnabled", if form.demo { "true" } else { "false" })?
+    let _ = sql"INSERT INTO users(username, password, display_name, role, status, quota, created_at) VALUES($name, $hash, 'Root User', $ROLE_ROOT, 1, 100000000, $now)".exec()?
+    let _ = sql"INSERT INTO setups(version, initialized_at) VALUES('blood', $now)".exec()?
+    json_reply(200, "{\"data\":null,\"message\":\"System initialized successfully\",\"message_key\":\"System initialized successfully\",\"success\":true}")
+}
+
+/// Opens an ordinary account with no quota; an administrator tops it up.
+pub fn register(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if !is_set_up() { return refuse("The system has not been initialized") }
+    let form = std.json.decode_bytes<Credentials>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    let name = form.username.trim()
+    if name.is_empty() || name.len() > 20 { return refuse("Username must be 1 to 20 characters") }
+    if form.password.len() < 8 || form.password.len() > 128 { return refuse("Password must be 8 to 128 characters") }
+    let taken = sql"SELECT count(*) FROM users WHERE username = $name".scalar<i64>()?
+    if taken > 0 { return refuse("Username already exists or has been deleted") }
+    let hash = hash_password(form.password)?
+    let _ = sql"INSERT INTO users(username, password, display_name, role, created_at) VALUES($name, $hash, $name, $ROLE_USER, ${now_s()})".exec()?
+    ok_empty()
+}

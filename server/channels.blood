@@ -1,0 +1,243 @@
+/// Channels: the upstream accounts that relay requests are sent to.
+namespace server
+
+priv const CHANNEL_COLUMNS: str = "id, type AS kind, key, status, name, weight, created_time, test_time, response_time, base_url, models, \"group\" AS grp, used_quota, model_mapping, priority, auto_ban, tag, remark, test_model, openai_organization"
+
+pub const CHANNEL_ENABLED: i64 = 1
+
+@derive(sql.Row)
+pub struct Channel {
+    pub id: i64, pub kind: i64, pub key: str, pub status: i64, pub name: str, pub weight: i64, pub created_time: i64,
+    pub test_time: i64, pub response_time: i64, pub base_url: str, pub models: str, pub grp: str, pub used_quota: i64,
+    pub model_mapping: Option<str>, pub priority: i64, pub auto_ban: i64, pub tag: Option<str>, pub remark: Option<str>,
+    pub test_model: Option<str>, pub openai_organization: Option<str>,
+}
+
+/// The fields a console may send. A missing field keeps the stored value on update.
+@derive(std.Json)
+pub struct ChannelForm {
+    id: Option<i64> = .None,
+    @std.Json(rename: "type") kind: Option<i64> = .None,
+    key: Option<str> = .None,
+    status: Option<i64> = .None,
+    name: Option<str> = .None,
+    weight: Option<i64> = .None,
+    base_url: Option<str> = .None,
+    models: Option<str> = .None,
+    @std.Json(rename: "group") grp: Option<str> = .None,
+    model_mapping: Option<str> = .None,
+    priority: Option<i64> = .None,
+    auto_ban: Option<i64> = .None,
+    tag: Option<str> = .None,
+    remark: Option<str> = .None,
+    test_model: Option<str> = .None,
+    openai_organization: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct NewChannel { mode: str = "single", channel: ChannelForm }
+
+/// The channel as the console sees it. `key` is always blank, as in New API's list.
+pub fn Channel.json(c: Channel) -> str {
+    let out = "{\"id\":${c.id},\"type\":${c.kind},\"key\":\"\",\"openai_organization\":${jopt(c.openai_organization)},"
+    out.push("\"test_model\":${jopt(c.test_model)},\"status\":${c.status},\"name\":${jstr(c.name)},\"weight\":${c.weight},")
+    out.push("\"created_time\":${c.created_time},\"test_time\":${c.test_time},\"response_time\":${c.response_time},")
+    out.push("\"base_url\":${jstr(c.base_url)},\"other\":\"\",\"balance\":0,\"balance_updated_time\":0,\"models\":${jstr(c.models)},")
+    out.push("\"group\":${jstr(c.grp)},\"used_quota\":${c.used_quota},\"model_mapping\":${jopt(c.model_mapping)},")
+    out.push("\"status_code_mapping\":\"\",\"priority\":${c.priority},\"auto_ban\":${c.auto_ban},\"other_info\":\"\",\"tag\":${jopt(c.tag)},")
+    out.push("\"setting\":null,\"param_override\":null,\"header_override\":null,\"remark\":${jopt(c.remark)},")
+    out.push("\"channel_info\":{\"is_multi_key\":false,\"multi_key_size\":0,\"multi_key_status_list\":null,\"multi_key_polling_index\":0,\"multi_key_mode\":\"\"},\"settings\":\"\"}")
+    out
+}
+
+pub fn Channel.find(id: i64) -> Option<Channel> needs { sql.Db } {
+    sql"SELECT ${sql.unsafe_raw(CHANNEL_COLUMNS)} FROM channels WHERE id = $id".query_opt<Channel>() ?? .None
+}
+
+/// The upstream origin: the channel's own address, or the provider's default.
+pub fn Channel.origin(c: Channel) -> str {
+    let own = c.base_url.trim()
+    if !own.is_empty() {
+        return if own.ends_with("/") { own[0..own.len() - 1].clone() } else { own }
+    }
+    match c.kind {
+        1 | 55 => "https://api.openai.com",
+        4 => "http://localhost:11434",
+        20 => "https://openrouter.ai/api",
+        25 => "https://api.moonshot.cn",
+        27 => "https://api.perplexity.ai",
+        31 => "https://api.lingyiwanwu.com",
+        40 => "https://api.siliconflow.cn",
+        42 => "https://api.mistral.ai",
+        43 => "https://api.deepseek.com",
+        48 => "https://api.x.ai",
+        _ => "",
+    }
+}
+
+/// Whether this version can relay to the channel type: only APIs that speak OpenAI's own format.
+pub fn Channel.speaks_openai(c: Channel) -> bool {
+    match c.kind {
+        1 | 4 | 6 | 7 | 8 | 20 | 25 | 27 | 31 | 40 | 42 | 43 | 48 | 55 => true,
+        _ => false,
+    }
+}
+
+priv fn in_csv(csv: str, want: str) -> bool {
+    for part in csv.split(",") {
+        if part.trim() == want { return true }
+    }
+    false
+}
+
+/// Enabled channels for `model` in `group`, best priority first.
+pub fn channels_for(model: str, group: str) -> Vec<Channel> needs { sql.Db } fails { sql.Error } {
+    let all = sql"SELECT ${sql.unsafe_raw(CHANNEL_COLUMNS)} FROM channels WHERE status = 1 AND models LIKE ${like_any(model)} ESCAPE '!' ORDER BY priority DESC, id".query_as<Channel>()?
+    let out: Vec<Channel> = []
+    for c in move all {
+        if in_csv(c.models, model) && in_csv(c.grp, group) { out.push(move c) }
+    }
+    out
+}
+
+/// Every model an enabled channel offers to `group`, without repeats, in alphabetical order.
+pub fn models_for(group: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT ${sql.unsafe_raw(CHANNEL_COLUMNS)} FROM channels WHERE status = 1".query_as<Channel>()?
+    let out: Vec<str> = []
+    for c in rows {
+        if in_csv(c.grp, group) {
+            for part in c.models.split(",") {
+                let m = part.trim()
+                if !m.is_empty() && !out.contains(m) { out.push(m.clone()) }
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+pub fn list_channels(query: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let page = Page.of(query)
+    let word = query_value(query, "keyword")
+    let model = query_value(query, "model")
+    let group = query_value(query, "group")
+    let status = query_value(query, "status")
+    let parts: Vec<sql.Query> = []
+    if !word.is_empty() {
+        let id = std.num.parse_i64(word) ?? -1
+        parts.push(sql"(id = $id OR name LIKE ${like_any(word)} ESCAPE '!' OR key = $word OR base_url LIKE ${like_any(word)} ESCAPE '!')")
+    }
+    if !model.is_empty() { parts.push(sql"models LIKE ${like_any(model)} ESCAPE '!'") }
+    if !group.is_empty() && group != "all" { parts.push(sql"(',' || \"group\" || ',') LIKE ${like_any(",$group,")} ESCAPE '!'") }
+    if status == "enabled" || status == "1" { parts.push(sql"status = 1") }
+    if status == "disabled" || status == "0" { parts.push(sql"status <> 1") }
+    let filter = sql.where_all(parts)
+    let kinds = sql"SELECT type AS kind, count(*) AS n FROM channels $filter GROUP BY type ORDER BY type".query_as<KindCount>()?
+    let counts: Vec<str> = []
+    let total: i64 = 0
+    let want_kind = query_int(query, "type", -1)
+    for k in kinds {
+        counts.push("\"${k.kind}\":${k.n}")
+        if want_kind < 0 || want_kind == k.kind { total += k.n }
+    }
+    if want_kind >= 0 { parts.push(sql"type = $want_kind") }
+    let narrowed = sql.where_all(parts)
+    let dir = if query_value(query, "sort_order") == "asc" { "ASC" } else { "DESC" }
+    let column = match query_value(query, "sort_by") {
+        "id" => "id",
+        "name" => "name",
+        "response_time" => "response_time",
+        "test_time" => "test_time",
+        "used_quota" => "used_quota",
+        "weight" => "weight",
+        _ => "priority",
+    }
+    let order = sql.unsafe_raw("$column $dir, id DESC")
+    let rows = sql"SELECT ${sql.unsafe_raw(CHANNEL_COLUMNS)} FROM channels $narrowed ORDER BY $order LIMIT ${page.size} OFFSET ${page.offset()}".query_as<Channel>()?
+    let items: Vec<str> = []
+    for c in rows { items.push(c.json()) }
+    let joined = std.text.join(counts, ",")
+    ok_data(page.json(total, items, ",\"type_counts\":{$joined}"))
+}
+
+@derive(sql.Row)
+priv struct KindCount { kind: i64, n: i64 }
+
+/// Trimmed, de-duplicated model names joined with commas.
+priv fn clean_csv(text: str) -> str {
+    let out: Vec<str> = []
+    for part in text.replace("\n", ",").split(",") {
+        let item = part.trim()
+        if !item.is_empty() && !out.contains(item) { out.push(item.clone()) }
+    }
+    std.text.join(out, ",")
+}
+
+priv fn bad_address(url: str) -> bool {
+    !url.trim().is_empty() && !url.trim().starts_with("https://") && !url.trim().starts_with("http://")
+}
+
+pub fn add_channel(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let body = std.json.decode_bytes<NewChannel>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    let f = body.channel
+    let name = (f.name ?? "").trim()
+    let models = clean_csv(f.models ?? "")
+    let key_text = (f.key ?? "").trim()
+    if name.is_empty() || key_text.is_empty() || models.is_empty() { return refuse("Name, key and models are required") }
+    let base = (f.base_url ?? "").trim()
+    if bad_address(base) { return refuse("Base URL must start with http:// or https://") }
+    let keys: Vec<str> = if body.mode == "batch" { key_text.lines() } else { [key_text.clone()] }
+    let group = clean_csv(f.grp ?? "default")
+    let group_or_default = if group.is_empty() { "default" } else { group }
+    let now = now_s()
+    let ids: Vec<str> = []
+    let results: Vec<str> = []
+    for raw in keys {
+        let key = raw.trim()
+        if !key.is_empty() {
+            let id = sql"INSERT INTO channels(type, key, status, name, weight, created_time, base_url, models, \"group\", model_mapping, priority, auto_ban, tag, remark, test_model, openai_organization) VALUES(${f.kind ?? 1}, $key, ${f.status ?? 1}, $name, ${f.weight ?? 0}, $now, $base, $models, $group_or_default, ${f.model_mapping}, ${f.priority ?? 0}, ${f.auto_ban ?? 1}, ${f.tag}, ${f.remark}, ${f.test_model}, ${f.openai_organization}) RETURNING id".scalar<i64>()?
+            results.push("{\"channel_id\":$id,\"input_index\":${ids.len()}}")
+            ids.push("$id")
+        }
+    }
+    ok_data("{\"id\":${ids[0]},\"ids\":${jlist(ids)},\"results\":${jlist(results)}}")
+}
+
+pub fn update_channel(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let f = std.json.decode_bytes<ChannelForm>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    // As in New API, the status has its own route.
+    if f.status.is_some() { return refuse("Invalid parameters") }
+    let .Some(old) = Channel.find(f.id ?? 0) else { return refuse("Channel not found") }
+    let base = (f.base_url ?? old.base_url).trim()
+    if bad_address(base) { return refuse("Base URL must start with http:// or https://") }
+    let models = clean_csv(f.models ?? old.models)
+    if models.is_empty() { return refuse("Models are required") }
+    let sent = (f.key ?? "").trim()
+    // The list never returns the key, so a blank one means "unchanged".
+    let key = if sent.is_empty() { old.key.clone() } else { sent }
+    let name = f.name ?? old.name
+    let group = clean_csv(f.grp ?? old.grp)
+    let mapping = f.model_mapping ?? (old.model_mapping ?? "")
+    let tag = f.tag ?? (old.tag ?? "")
+    let remark = f.remark ?? (old.remark ?? "")
+    let test_model = f.test_model ?? (old.test_model ?? "")
+    let _ = sql"UPDATE channels SET type = ${f.kind ?? old.kind}, key = $key, name = $name, weight = ${f.weight ?? old.weight}, base_url = $base, models = $models, \"group\" = $group, model_mapping = nullif($mapping, ''), priority = ${f.priority ?? old.priority}, auto_ban = ${f.auto_ban ?? old.auto_ban}, tag = nullif($tag, ''), remark = nullif($remark, ''), test_model = nullif($test_model, '') WHERE id = ${old.id}".exec()?
+    let .Some(now) = Channel.find(old.id) else { return refuse("Channel not found") }
+    ok_data(now.json())
+}
+
+pub fn delete_channel(id: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let n = sql"DELETE FROM channels WHERE id = $id".exec()?
+    if n == 0 { refuse("Channel not found") } else { ok_empty() }
+}
+
+@derive(std.Json)
+priv struct StatusForm { status: i64 = 0 }
+
+/// `POST /api/channel/:id/status`: 1 turns the channel on, 2 off. Answers whether it changed.
+pub fn set_channel_status(id: i64, req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let f = std.json.decode_bytes<StatusForm>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    if f.status != 1 && f.status != 2 { return refuse("Invalid parameters") }
+    let n = sql"UPDATE channels SET status = ${f.status} WHERE id = $id AND status <> ${f.status}".exec()?
+    ok_data("${n > 0}")
+}

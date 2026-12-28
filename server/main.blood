@@ -1,0 +1,38 @@
+/// New API rewritten in Blood. Settings come from the environment, with New API's own names:
+/// `PORT` (3000), `SQLITE_PATH` (one-api.db), and `WEB_DIR` (dist), the built console.
+namespace server
+
+/// Room for inline images in chat requests.
+priv const MAX_REQUEST_BYTES: u64 = 33_554_432
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let port = std.num.parse_u64(std.os.env("PORT") ?? "3000")?
+            if port == 0 || port > 65_535 {
+                std.sys.Stdio.eprintln("PORT must be 1 to 65535")
+                return 1
+            }
+            let db = std.os.env("SQLITE_PATH") ?? "one-api.db"
+            let web = std.os.env("WEB_DIR") ?? "dist"
+            let everywhere = (std.os.env("LISTEN_ALL") ?? "") == "1"
+            provide { sql.sqlite.Open(db, .{}) } {
+                create_schema()?
+                let options = http.ServeOptions {
+                    addr: if everywhere { http.ANY_ADDR } else { http.LOOPBACK },
+                    config: http.Config { max_body: MAX_REQUEST_BYTES },
+                }
+                std.sys.Stdio.eprintln("New API in Blood is ready on http://localhost:$port")
+                // Channel addresses are set by administrators and may be local, as with Ollama.
+                let pipe = http.PipeConfig { client: http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true) }
+                provide { http.DnsLookup, http.HostLookup.Cached(300_000_000_000), http.SseHub.None, http.Ticker.None, http.WorkerLane.None, http.PipeLane.Live(pipe), Exchange.Gateway(web, now_s()) } {
+                    http.serve_exchange(port.to_u16(), options)?
+                }
+            }
+            0
+        } catch {
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("could not serve: $kind $path"); 1 },
+            _ => { std.sys.Stdio.eprintln("could not start: check that PORT is a number and SQLITE_PATH can be opened"); 1 },
+        }
+    }
+}

@@ -1,0 +1,108 @@
+/// What a request costs, using New API's default ratios.
+///
+/// A model ratio of 1 is $$0.002 per 1,000 input tokens. Output and cached input scale from it.
+namespace server
+
+@derive(Copy)
+pub struct Usage { pub prompt: u64 = 0, pub completion: u64 = 0, pub cached: u64 = 0 }
+
+@derive(Copy)
+pub struct Price {
+    /// Dollars per call, or -1 when the model is billed by token.
+    pub per_call: f64,
+    pub model: f64,
+    pub completion: f64,
+    pub cache: f64,
+}
+
+priv fn lookup(table: str, name: str) -> Option<f64> {
+    let at = table.find("\n$name\t") ?? return .None
+    let from = at + name.len() + 2
+    let end = table.find_from("\n", from) ?? table.len()
+    let value = std.num.parse_f64(table[from..end]) ?? return .None
+    .Some(value)
+}
+
+priv fn table_name(model: str) -> str {
+    if model.starts_with("gpt-4o-gizmo") { "gpt-4o-gizmo-*" }
+    else if model.starts_with("gpt-4-gizmo") { "gpt-4-gizmo-*" }
+    else { model.clone() }
+}
+
+/// The price of `model`, or `None` when it has none and must not be served for free.
+pub fn price_of(model: str) -> Option<Price> {
+    let name = table_name(model)
+    let per_call = lookup("\n$MODEL_PRICES", name)
+    let ratio = lookup("\n$MODEL_RATIOS", name)
+    if per_call.is_none() && ratio.is_none() { return .None }
+    .Some(Price {
+        per_call: per_call ?? -1.0,
+        model: ratio ?? 0.0,
+        completion: completion_ratio(name),
+        cache: lookup("\n$CACHE_RATIOS", name) ?? 1.0,
+    })
+}
+
+/// Output price relative to input, by model family.
+priv fn completion_ratio(m: str) -> f64 {
+    if m == "gpt-4o-gizmo-*" { return 3.0 }
+    if m == "gpt-image-1" { return 8.0 }
+    if m.ends_with("-all") || m.ends_with("-gizmo-*") { return 2.0 }
+    if m == "chatgpt-4o-latest" { return 3.0 }
+    if m.starts_with("gpt-4o") {
+        if m == "gpt-4o-2024-05-13" { return 3.0 }
+        return if m.starts_with("gpt-4o-mini-tts") { 20.0 } else { 4.0 }
+    }
+    if m.starts_with("gpt-5") {
+        if !m.contains(".") { return 8.0 }
+        return if m.starts_with("gpt-5.4-nano") { 6.25 } else { 6.0 }
+    }
+    if m.starts_with("gpt-4-turbo") || m.ends_with("gpt-4-1106") || m.ends_with("gpt-4-1105") { return 3.0 }
+    if m.starts_with("gpt-") { return 2.0 }
+    if m.starts_with("o1") || m.starts_with("o3") { return 4.0 }
+    if m.contains("claude-3") || m.contains("claude-sonnet-4") || m.contains("claude-opus-4") || m.contains("claude-haiku-4") { return 5.0 }
+    if m.starts_with("mistral-") { return 3.0 }
+    if m.starts_with("gemini-") {
+        if m.starts_with("gemini-2.5-pro") { return 8.0 }
+        if m.starts_with("gemini-2.5-flash-preview") { return 3.5 / 0.15 }
+        if m.starts_with("gemini-2.5-flash-lite") { return 4.0 }
+        if m.starts_with("gemini-2.5-flash") || m.starts_with("gemini-robotics-er-1.5") { return 2.5 / 0.3 }
+        if m.starts_with("gemini-3-pro-image") { return 60.0 }
+        return if m.starts_with("gemini-3-pro") { 6.0 } else { 4.0 }
+    }
+    if m == "command-r" { return 3.0 }
+    if m == "command-r-plus" { return 5.0 }
+    if m.starts_with("command") { return 4.0 }
+    if m == "llama2-70b-4096" { return 0.8 / 0.64 }
+    if m == "llama3-8b-8192" { return 2.0 }
+    if m == "llama3-70b-8192" { return 0.79 / 0.59 }
+    if m.starts_with("ERNIE-Speed-") || m.starts_with("ERNIE-Lite-") || m.starts_with("ERNIE-Character") || m.starts_with("ERNIE-Functions") { return 2.0 }
+    1.0
+}
+
+/// Quota units to charge: rounded to nearest, and at least 1 for any billable use.
+pub fn quota_for(p: Price, u: Usage) -> i64 {
+    if p.per_call >= 0.0 { return (p.per_call * QUOTA_PER_UNIT.to_f64() + 0.5).to_i64() }
+    if u.prompt + u.completion == 0 { return 0 }
+    let cached = std.num.min(u.cached, u.prompt)
+    let input = (u.prompt - cached).to_f64() + cached.to_f64() * p.cache
+    let cost = (input + u.completion.to_f64() * p.completion) * p.model
+    if p.model == 0.0 { return 0 }
+    std.num.max((cost + 0.5).to_i64(), 1)
+}
+
+test "token prices match New API for the models it was compared with" {
+    let u = Usage { prompt: 12, completion: 34 }
+    let .Some(large) = price_of("gpt-4o") else { assert false; return }
+    let .Some(small) = price_of("gpt-4o-mini") else { assert false; return }
+    assert quota_for(large, u) == 185
+    assert quota_for(small, u) == 11
+    assert price_of("not-a-model").is_none()
+}
+
+test "cached input is cheaper and never exceeds the input" {
+    let .Some(p) = price_of("gpt-4o") else { assert false; return }
+    assert quota_for(p, Usage { prompt: 1000, cached: 1000 }) == 625
+    assert quota_for(p, Usage { prompt: 1000, cached: 5000 }) == 625
+    assert quota_for(p, Usage {}) == 0
+}

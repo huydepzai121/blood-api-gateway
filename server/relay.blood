@@ -1,0 +1,278 @@
+/// The OpenAI-compatible relay: checks the API key, picks a channel, forwards the request, and bills
+/// the usage the upstream reports once the reply has finished.
+namespace server
+
+/// Everything needed to write the usage log when a relayed reply ends.
+pub struct Flight {
+    token: Token,
+    username: str,
+    channel_id: i64,
+    model: str,
+    group: str,
+    path: str,
+    request_id: str,
+    stream: bool,
+    started_ns: u64,
+    first_ns: u64 = 0,
+    status: u16 = 0,
+    /// Bytes not yet consumed: an unfinished SSE line, or the whole body when not streaming.
+    pending: std.bytes.Bytes = std.bytes.Bytes.new(),
+    usage: Usage = Usage {},
+    /// Rough input size and the number of stream events seen, billed only when a stream ends
+    /// without reporting its usage, for example because the caller hung up.
+    prompt_guess: u64 = 0,
+    events: u64 = 0,
+}
+
+/// Largest non-streaming reply kept for reading its usage (32 MiB). Longer ones still pass through.
+priv const MAX_KEPT_BYTES: u64 = 33_554_432
+
+pub enum Planned {
+    Refuse(http.Response)
+    Send { flight: Flight, upstream: http.ClientRequest }
+}
+
+priv fn relay_refusal(status: u16, code: str, message: str, request_id: str) -> http.Response {
+    relay_error(status, code, "$message (request id: $request_id)")
+}
+
+/// Checks a relay key: it must exist, be enabled, unexpired and have quota left.
+pub fn relay_token(req: http.Request, request_id: str) -> Result<(Token, User), http.Response> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let sent = req.bearer() ?? (req.header("x-api-key") ?? "")
+    let bare = sent.trim()
+    let key = if bare.starts_with("sk-") { bare[3..bare.len()].clone() } else { bare }
+    if key.is_empty() { return .Err(relay_refusal(401, "", "Invalid token", request_id)) }
+    let .Some(token) = Token.by_key(key)? else { return .Err(relay_refusal(401, "", "Invalid token", request_id)) }
+    if token.status != TOKEN_ENABLED { return .Err(relay_refusal(401, "", "Invalid token", request_id)) }
+    if token.expired_time != -1 && token.expired_time < now_s() {
+        let _ = sql"UPDATE tokens SET status = $TOKEN_EXPIRED WHERE id = ${token.id}".exec()?
+        return .Err(relay_refusal(401, "", "Invalid token", request_id))
+    }
+    if !token.unlimited_quota && token.remain_quota <= 0 {
+        let _ = sql"UPDATE tokens SET status = $TOKEN_EXHAUSTED WHERE id = ${token.id}".exec()?
+        return .Err(relay_refusal(401, "", "Invalid token", request_id))
+    }
+    let .Some(user) = User.find(token.user_id) else { return .Err(relay_refusal(401, "", "Invalid token", request_id)) }
+    if user.status != 1 { return .Err(relay_refusal(403, "", "User has been banned", request_id)) }
+    if user.quota <= 0 { return .Err(relay_refusal(403, "insufficient_user_quota", "User quota is not enough", request_id)) }
+    .Ok((token, user))
+}
+
+priv fn group_of(token: Token, user: User) -> str {
+    if token.grp.is_empty() || token.grp == "auto" { user.grp.clone() } else { token.grp.clone() }
+}
+
+priv fn allows_model(token: Token, model: str) -> bool {
+    if !token.model_limits_enabled { return true }
+    for m in token.model_limits.split(",") {
+        if m.trim() == model { return true }
+    }
+    false
+}
+
+/// Picks among the channels that share the highest priority, in proportion to weight + 1.
+pub fn choose(list: [Channel], roll: u64) -> u64 {
+    let top = list[0].priority
+    let sum: u64 = 0
+    for c in list {
+        if c.priority == top { sum += std.num.max(c.weight, 0).to_u64() + 1 }
+    }
+    let left = roll % sum
+    for i in 0..list.len() {
+        let w = std.num.max(list[i].weight, 0).to_u64() + 1
+        if left < w { return i }
+        left -= w
+    }
+    0
+}
+
+/// The upstream model name after the channel's `model_mapping`.
+priv fn mapped_model(c: Channel, model: str) -> str {
+    let .Some(text) = c.model_mapping else { return model.clone() }
+    if text.trim().is_empty() { return model.clone() }
+    let root = std.json.Cursor.new(std.bytes.of_str(text))
+    root.str_or(model, model) ?? model.clone()
+}
+
+/// Copies the JSON object, replacing `model` and asking a stream to end with its usage.
+priv fn rewrite_body(body: [u8], model: str, stream: bool) -> str fails { std.json.Bad, std.Malformed } {
+    let root = std.json.Cursor.new(body)
+    let out = "{\"model\":${jstr(model)}"
+    let walk = std.json.Cursor.new(body)
+    while walk.next_field()? is .Some(f) {
+        let name = f.key_str()?
+        let ours = name == "model" || (stream && name == "stream_options")
+        if !ours {
+            out.push(",${jstr(name)}:")
+            out.push(std.text.from_utf8_slice(root.field(name)?.raw()?)?)
+        }
+    }
+    if stream { out.push(",\"stream_options\":{\"include_usage\":true}") }
+    out.push("}")
+    out
+}
+
+/// About one token for every four bytes of message text. Images and other parts are not counted.
+priv fn guess_prompt(body: [u8]) -> u64 {
+    let bytes: u64 = 0
+    try {
+        let .Some(list) = std.json.Cursor.new(body).opt_field("messages")? else { return 0 }
+        let walk = list
+        while walk.next_elem()? is .Some(m) {
+            if m.opt_field("content")? is .Some(content) {
+                match content.kind()? {
+                    .Str => { bytes += content.as_str_raw()?.len() },
+                    .Array => {
+                        let parts = content
+                        while parts.next_elem()? is .Some(part) { bytes += part.str_or("text", "")?.len() }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        bytes / 4 + 1
+    } catch { std.json.Bad { .. } => bytes / 4 + 1 }
+}
+
+pub fn plan_relay(req: http.Request, path: str, request_id: str) -> Planned
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error }
+{
+    let (token, user) = match relay_token(req, request_id)? {
+        .Ok(pair) => pair,
+        .Err(reply) => return .Refuse(reply),
+    }
+    let body = req.body_bytes()
+    let root = std.json.Cursor.new(body)
+    let model = root.str_or("model", "") ?? return .Refuse(relay_refusal(400, "invalid_request", "The request body is not valid JSON", request_id))
+    if model.is_empty() { return .Refuse(relay_refusal(400, "", "Model name not specified, model name cannot be empty", request_id)) }
+    let stream = root.bool_or("stream", false) ?? false
+    if !allows_model(token, model) {
+        return .Refuse(relay_refusal(403, "", "This token has no access to model $model", request_id))
+    }
+    let group = group_of(token, user)
+    let options: Vec<Channel> = []
+    for c in channels_for(model, group)? {
+        if c.speaks_openai() { options.push(c.clone_row()) }
+    }
+    if options.is_empty() {
+        return .Refuse(relay_refusal(404, "model_not_found", "Model $model is not configured for any group available to this request", request_id))
+    }
+    if price_of(model).is_none() && option_value("SelfUseModeEnabled", "false") != "true" {
+        return .Refuse(relay_refusal(500, "model_price_error", "Model $model has no price. Turn on self-use mode or set one.", request_id))
+    }
+    let roll = std.rand.below(1_000_000_007) ?? 0
+    let c = options[choose(options, roll)]
+    let origin = c.origin()
+    if origin.is_empty() { return .Refuse(relay_refusal(500, "channel_error", "Channel #${c.id} has no base URL", request_id)) }
+    let is_chat = path.ends_with("/completions")
+    let text = rewrite_body(body, mapped_model(c, model), stream && is_chat) ?? return .Refuse(relay_refusal(400, "invalid_request", "The request body is not valid JSON", request_id))
+    let call = http.ClientRequest.post("$origin$path").with_json_body(text).with_timeout(http.ClientTimeout.streaming())
+    let keyed = call.with_bearer(c.key) ?? return .Refuse(relay_refusal(500, "channel_error", "Channel #${c.id} has an invalid key", request_id))
+    let flight = Flight {
+        username: user.username.clone(), channel_id: c.id, model, group, path: path.clone(), request_id: request_id.clone(),
+        stream, started_ns: std.sys.Clock.now(),
+        prompt_guess: guess_prompt(body), token,
+    }
+    .Send { flight, upstream: keyed }
+}
+
+pub fn Channel.clone_row(c: Channel) -> Channel {
+    Channel {
+        id: c.id, kind: c.kind, key: c.key.clone(), status: c.status, name: c.name.clone(), weight: c.weight,
+        created_time: c.created_time, test_time: c.test_time, response_time: c.response_time, base_url: c.base_url.clone(),
+        models: c.models.clone(), grp: c.grp.clone(), used_quota: c.used_quota, model_mapping: c.model_mapping.clone(),
+        priority: c.priority, auto_ban: c.auto_ban, tag: c.tag.clone(), remark: c.remark.clone(),
+        test_model: c.test_model.clone(), openai_organization: c.openai_organization.clone(),
+    }
+}
+
+/// Reads an OpenAI `usage` object from a reply or a stream event, if it has one.
+pub fn read_usage(json: [u8]) -> Option<Usage> {
+    try {
+        let root = std.json.Cursor.new(json)
+        // The Responses API nests usage in the final `response` object.
+        let holder = root.opt_field("response")? ?? root
+        let .Some(u) = holder.opt_field("usage")? else { return .None }
+        if u.kind()? is .Null { return .None }
+        let details = u.opt_field("prompt_tokens_details")? ?? (u.opt_field("input_tokens_details")? ?? u)
+        let cached = if details.kind()? is .Null { 0 } else { details.u64_or("cached_tokens", 0)? }
+        .Some(Usage {
+            prompt: u.u64_or("prompt_tokens", u.u64_or("input_tokens", 0)?)?,
+            completion: u.u64_or("completion_tokens", u.u64_or("output_tokens", 0)?)?,
+            cached,
+        })
+    } catch { std.json.Bad { .. } => .None }
+}
+
+/// Handles one upstream chunk: passes it on unchanged, and notes the usage as it goes by.
+pub fn Flight.take_chunk(mut f: Flight, chunk: [u8], done: bool, now_ns: u64, mut out: std.bytes.Bytes) {
+    if f.first_ns == 0 && chunk.len() > 0 { f.first_ns = now_ns }
+    out.push_bytes(chunk)
+    if f.pending.len() + chunk.len() <= MAX_KEPT_BYTES { f.pending.push_bytes(chunk) }
+    if !f.stream || f.status != 200 {
+        if done { if read_usage(f.pending.view_of()) is .Some(u) { f.usage = u } }
+        return
+    }
+    let held = std.mem.replace(mut f.pending, std.bytes.Bytes.new())
+    let text = held.view_of()
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        if end >= text.len() && !done { break }
+        let next = std.num.min(end + 1, text.len())
+        f.note_line(text[at..next])
+        at = next
+    }
+    f.pending.push_bytes(text[at..text.len()])
+}
+
+priv fn Flight.note_line(mut f: Flight, line: [u8]) {
+    if line.len() > 5 && line[0..5] == b"data:" {
+        f.events += 1
+        if read_usage(line[5..line.len()]) is .Some(u) { f.usage = u }
+    }
+}
+
+/// Charges the user, the key and the channel, and writes the log, all in one transaction.
+pub fn settle(f: Flight) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let ended = std.sys.Clock.now()
+    let used_ms = (ended - f.started_ns) / 1_000_000
+    let price = price_of(f.model) ?? Price { per_call: -1.0, model: 37.5, completion: 1.0, cache: 1.0 }
+    let ok = f.status == 200
+    let silent = f.stream && f.usage.prompt + f.usage.completion == 0 && f.events > 0
+    let usage = if silent {
+        Usage { prompt: f.prompt_guess, completion: f.events }
+    } else {
+        Usage { prompt: f.usage.prompt, completion: f.usage.completion, cached: f.usage.cached }
+    }
+    let quota = if ok { quota_for(price, usage) } else { 0 }
+    let kind = if ok { LOG_CONSUME } else { LOG_ERROR }
+    let frt: i64 = if f.stream && f.first_ns > 0 { ((f.first_ns - f.started_ns) / 1_000_000).to_i64() } else { -1000 }
+    let other = "{\"admin_info\":{\"use_channel\":[\"${f.channel_id}\"]},\"billing_source\":\"wallet\",\"cache_ratio\":${jnum(price.cache)},\"cache_tokens\":${usage.cached},\"completion_ratio\":${jnum(price.completion)},\"frt\":$frt,\"group_ratio\":1,\"model_price\":${jnum(price.per_call)},\"model_ratio\":${jnum(price.model)},\"request_path\":${jstr(f.path)},\"user_group_ratio\":-1}"
+    let content = if ok { "" } else { "The upstream answered with status ${f.status}" }
+    let at = now_s()
+    let _ = sql.tx_write<i64>({ mut tx: sql.Tx =>
+        let _ = tx.exec(sql"INSERT INTO logs(user_id, created_at, type, content, username, token_name, model_name, quota, prompt_tokens, completion_tokens, use_time, is_stream, channel_id, token_id, \"group\", request_id, other) VALUES(${f.token.user_id}, $at, $kind, $content, ${f.username}, ${f.token.name}, ${f.model}, $quota, ${usage.prompt.to_i64()}, ${usage.completion.to_i64()}, ${(used_ms / 1000).to_i64()}, ${f.stream}, ${f.channel_id}, ${f.token.id}, ${f.group}, ${f.request_id}, $other)")?
+        if ok {
+            let _ = tx.exec(sql"UPDATE users SET quota = quota - $quota, used_quota = used_quota + $quota, request_count = request_count + 1 WHERE id = ${f.token.user_id}")?
+            let _ = tx.exec(sql"UPDATE tokens SET used_quota = used_quota + $quota, remain_quota = remain_quota - CASE WHEN unlimited_quota THEN 0 ELSE $quota END, accessed_time = $at WHERE id = ${f.token.id}")?
+            let _ = tx.exec(sql"UPDATE channels SET used_quota = used_quota + $quota WHERE id = ${f.channel_id}")?
+        }
+        0
+    })?
+}
+
+/// `GET /v1/models`: the models this key may call.
+pub fn relay_models(req: http.Request, request_id: str) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let (token, user) = match relay_token(req, request_id)? {
+        .Ok(pair) => pair,
+        .Err(reply) => return reply,
+    }
+    let items: Vec<str> = []
+    for m in models_for(group_of(token, user))? {
+        if allows_model(token, m) {
+            items.push("{\"id\":${jstr(m)},\"object\":\"model\",\"created\":1626777600,\"owned_by\":\"openai\",\"supported_endpoint_types\":[\"openai\"]}")
+        }
+    }
+    json_reply(200, "{\"data\":${jlist(items)},\"object\":\"list\",\"success\":true}")
+}

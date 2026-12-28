@@ -1,0 +1,68 @@
+/// Request routing: the console API under `/api`, the relay under `/v1`, and the console's files.
+namespace server
+
+pub layer Exchange.Gateway(web_dir: str, started: i64): http.Exchange needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
+    let flights: std.sync.Shared<std.sync.Mutex<Map<u64, Flight>>> = std.sync.Shared.new_mutex<Map<u64, Flight>>(Map.new())
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let id: u32 = 1
+        for m in [http.Method.Get, http.Method.Post, http.Method.Put, http.Method.Patch, http.Method.Delete] {
+            b.add(m, "/", id)?
+            b.add(m, "/*path", id + 1)?
+            id += 2
+        }
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.match_status != 200 { return .Reply(http.Response.status(meta.match_status)) }
+        let path = std.text.from_utf8_lossy(req.path())
+        let rid = new_request_id()
+        try {
+            if is_relay_path(path) && req.method() is .Post {
+                return match plan_relay(req, path, rid)? {
+                    .Refuse(r) => .Reply(r),
+                    .Send { flight, upstream } => {
+                        std.sync.Shared.with_mutex(flights, { mut all => all.insert(meta.request_id, move flight) })
+                        .Pipe { upstream, flight: http.FlightId.new(meta.request_id) }
+                    },
+                }
+            }
+            .Reply(answer(req, path, web_dir, started, rid)?.with_header("X-Oneapi-Request-Id", rid))
+        } catch {
+            sql.Error.Busy => .Reply(json_reply(503, "{\"message\":\"The database is busy, try again\",\"success\":false}")),
+            e => {
+                std.sys.Stdio.eprintln("request $rid $path failed: $e")
+                .Reply(json_reply(500, "{\"message\":\"Internal error (request id: $rid)\",\"success\":false}"))
+            },
+        }
+    }
+
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        std.sync.Shared.with_mutex(flights, { mut all =>
+            if all.get_view(meta.request_id) is .Some(_) {
+                let status = head.status
+                let _ = all.modify(meta.request_id, { mut f => f.status = status })
+            }
+        })
+    }
+
+    fn pipe_chunk(_meta: http.RequestMeta, flight: http.FlightId, chunk: [u8], done: bool, mut out: std.bytes.Bytes) -> http.PullStep {
+        let now = std.sys.Clock.now()
+        std.sync.Shared.with_mutex(flights, { mut all => all.modify(flight.raw(), { mut f => f.take_chunk(chunk, done, now, mut out) }) })
+        if done { .Done } else { .More }
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        let ended = std.sync.Shared.with_mutex(flights, { mut all => all.remove(meta.request_id) })
+        if ended is .Some(f) {
+            settle(f) catch { e => std.sys.Stdio.eprintln("usage of request ${f.request_id} was not recorded: $e") }
+        }
+    }
+}
+
+priv fn is_relay_path(path: str) -> bool {
+    match path {
+        "/v1/chat/completions" | "/v1/completions" | "/v1/embeddings" | "/v1/responses" | "/v1/moderations" => true,
+        _ => false,
+    }
+}

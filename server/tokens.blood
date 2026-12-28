@@ -1,0 +1,132 @@
+/// API keys that clients of the relay authenticate with.
+namespace server
+
+priv const TOKEN_COLUMNS: str = "id, user_id, key, status, name, created_time, accessed_time, expired_time, remain_quota, unlimited_quota, model_limits_enabled, model_limits, allow_ips, used_quota, \"group\" AS grp"
+
+pub const TOKEN_ENABLED: i64 = 1
+pub const TOKEN_EXPIRED: i64 = 3
+pub const TOKEN_EXHAUSTED: i64 = 4
+
+priv const MAX_TOKENS: i64 = 1000
+priv const MAX_TOKEN_QUOTA: i64 = 500_000_000_000_000
+
+@derive(sql.Row)
+pub struct Token {
+    pub id: i64, pub user_id: i64, pub key: str, pub status: i64, pub name: str, pub created_time: i64,
+    pub accessed_time: i64, pub expired_time: i64, pub remain_quota: i64, pub unlimited_quota: bool,
+    pub model_limits_enabled: bool, pub model_limits: str, pub allow_ips: str, pub used_quota: i64, pub grp: str,
+}
+
+@derive(std.Json)
+priv struct TokenForm {
+    id: i64 = 0,
+    status: i64 = 1,
+    name: str = "",
+    expired_time: i64 = -1,
+    remain_quota: i64 = 0,
+    unlimited_quota: bool = false,
+    model_limits_enabled: bool = false,
+    model_limits: str = "",
+    allow_ips: Option<str> = .None,
+    @std.Json(rename: "group") grp: str = "",
+}
+
+/// `4lZP**********fjV7`: enough to recognise a key, not enough to use it.
+pub fn mask_key(key: str) -> str {
+    let n = key.len()
+    if n <= 4 { return std.text.repeat("*", n) }
+    if n <= 8 { return "${key[0..2]}****${key[n - 2..n]}" }
+    "${key[0..4]}**********${key[n - 4..n]}"
+}
+
+pub fn Token.json(t: Token) -> str {
+    let out = "{\"id\":${t.id},\"user_id\":${t.user_id},\"key\":${jstr(mask_key(t.key))},\"status\":${t.status},\"name\":${jstr(t.name)},"
+    out.push("\"created_time\":${t.created_time},\"accessed_time\":${t.accessed_time},\"expired_time\":${t.expired_time},")
+    out.push("\"remain_quota\":${t.remain_quota},\"unlimited_quota\":${t.unlimited_quota},\"model_limits_enabled\":${t.model_limits_enabled},")
+    out.push("\"model_limits\":${jstr(t.model_limits)},\"allow_ips\":${jstr(t.allow_ips)},\"used_quota\":${t.used_quota},\"group\":${jstr(t.grp)},")
+    out.push("\"cross_group_retry\":false,\"DeletedAt\":null,\"allow_user_quota_query\":true,\"auto_groups\":null}")
+    out
+}
+
+pub fn Token.owned(id: i64, user_id: i64) -> Option<Token> needs { sql.Db } {
+    sql"SELECT ${sql.unsafe_raw(TOKEN_COLUMNS)} FROM tokens WHERE id = $id AND user_id = $user_id".query_opt<Token>() ?? .None
+}
+
+pub fn Token.by_key(key: str) -> Option<Token> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${sql.unsafe_raw(TOKEN_COLUMNS)} FROM tokens WHERE key = $key".query_opt<Token>()?
+}
+
+pub fn list_tokens(user: User, query: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let page = Page.of(query)
+    let word = query_value(query, "keyword")
+    let key = query_value(query, "token")
+    let status = query_int(query, "status", 0)
+    let parts: Vec<sql.Query> = [sql"user_id = ${user.id}"]
+    if !word.is_empty() { parts.push(sql"name LIKE ${like_any(word)} ESCAPE '!'") }
+    if !key.is_empty() {
+        let bare = if key.starts_with("sk-") { key[3..key.len()].clone() } else { key }
+        parts.push(sql"key = $bare")
+    }
+    if status > 0 { parts.push(sql"status = $status") }
+    let filter = sql.where_all(parts)
+    let total = sql"SELECT count(*) FROM tokens $filter".scalar<i64>()?
+    let rows = sql"SELECT ${sql.unsafe_raw(TOKEN_COLUMNS)} FROM tokens $filter ORDER BY id DESC LIMIT ${page.size} OFFSET ${page.offset()}".query_as<Token>()?
+    let items: Vec<str> = []
+    for t in rows { items.push(t.json()) }
+    ok_data(page.json(total, items, ""))
+}
+
+/// Why `f` can't be saved, or `None`.
+priv fn token_problem(f: TokenForm) -> Option<str> {
+    if f.name.trim().is_empty() { return .Some("Please enter a name") }
+    if f.name.len() > 50 { return .Some("Token name is too long") }
+    if !f.unlimited_quota && f.remain_quota < 0 { return .Some("Quota value cannot be negative") }
+    if !f.unlimited_quota && f.remain_quota > MAX_TOKEN_QUOTA { return .Some("Quota value exceeds valid range, maximum is $$1000000000") }
+    .None
+}
+
+pub fn add_token(user: User, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let f = std.json.decode_bytes<TokenForm>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    if token_problem(f) is .Some(why) { return refuse(why) }
+    let count = sql"SELECT count(*) FROM tokens WHERE user_id = ${user.id}".scalar<i64>()?
+    if count >= MAX_TOKENS { return refuse("Maximum number of tokens reached ($MAX_TOKENS)") }
+    let key = random_text(48)
+    let now = now_s()
+    let _ = sql"INSERT INTO tokens(user_id, key, name, created_time, accessed_time, expired_time, remain_quota, unlimited_quota, model_limits_enabled, model_limits, allow_ips, \"group\") VALUES(${user.id}, $key, ${f.name}, $now, $now, ${f.expired_time}, ${f.remain_quota}, ${f.unlimited_quota}, ${f.model_limits_enabled}, ${f.model_limits}, ${f.allow_ips ?? ""}, ${f.grp})".exec()?
+    ok_empty()
+}
+
+pub fn update_token(user: User, req: http.Request, status_only: bool) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let f = std.json.decode_bytes<TokenForm>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    let .Some(old) = Token.owned(f.id, user.id) else { return refuse("Token not found") }
+    let expires = if status_only { old.expired_time } else { f.expired_time }
+    let unlimited = if status_only { old.unlimited_quota } else { f.unlimited_quota }
+    let left = if status_only { old.remain_quota } else { f.remain_quota }
+    if f.status == TOKEN_ENABLED {
+        if expires != -1 && expires <= now_s() {
+            return refuse("Token has expired and cannot be enabled. Please modify the expiration time or set it to never expire")
+        }
+        if !unlimited && left <= 0 {
+            return refuse("Token quota is exhausted and cannot be enabled. Please modify the remaining quota or set it to unlimited")
+        }
+    }
+    if status_only {
+        let _ = sql"UPDATE tokens SET status = ${f.status} WHERE id = ${old.id}".exec()?
+    } else {
+        if token_problem(f) is .Some(why) { return refuse(why) }
+        let _ = sql"UPDATE tokens SET status = ${f.status}, name = ${f.name}, expired_time = $expires, remain_quota = $left, unlimited_quota = $unlimited, model_limits_enabled = ${f.model_limits_enabled}, model_limits = ${f.model_limits}, allow_ips = ${f.allow_ips ?? old.allow_ips}, \"group\" = ${f.grp} WHERE id = ${old.id}".exec()?
+    }
+    let .Some(now) = Token.owned(old.id, user.id) else { return refuse("Token not found") }
+    ok_data(now.json())
+}
+
+pub fn delete_token(user: User, id: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let n = sql"DELETE FROM tokens WHERE id = $id AND user_id = ${user.id}".exec()?
+    if n == 0 { refuse("Token not found") } else { ok_empty() }
+}
+
+/// The one place that returns a full key, to its owner only.
+pub fn reveal_token(user: User, id: i64) -> http.Response needs { sql.Db } {
+    let .Some(t) = Token.owned(id, user.id) else { return refuse("Token not found") }
+    ok_data("{\"key\":${jstr(t.key)}}")
+}

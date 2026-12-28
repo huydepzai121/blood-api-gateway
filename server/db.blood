@@ -1,0 +1,59 @@
+/// Database schema. Table and column names follow New API, so its SQLite data stays recognisable.
+namespace server
+
+priv const SCHEMA: str = r#"
+CREATE TABLE IF NOT EXISTS setups(id INTEGER PRIMARY KEY, version TEXT NOT NULL, initialized_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS options(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS users(
+  id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, password TEXT NOT NULL,
+  display_name TEXT NOT NULL DEFAULT '', role INTEGER NOT NULL DEFAULT 1, status INTEGER NOT NULL DEFAULT 1,
+  email TEXT NOT NULL DEFAULT '', quota INTEGER NOT NULL DEFAULT 0, used_quota INTEGER NOT NULL DEFAULT 0,
+  request_count INTEGER NOT NULL DEFAULT 0, "group" TEXT NOT NULL DEFAULT 'default',
+  aff_code TEXT NOT NULL DEFAULT '', setting TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL DEFAULT 0, last_login_at INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS auth_sessions(
+  sid TEXT PRIMARY KEY, user_id INTEGER NOT NULL, refresh_hash TEXT NOT NULL,
+  access_hash TEXT NOT NULL, access_expires_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+  ip TEXT NOT NULL DEFAULT '', user_agent TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL, last_active_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_auth_sessions_access ON auth_sessions(access_hash);
+CREATE TABLE IF NOT EXISTS channels(
+  id INTEGER PRIMARY KEY, type INTEGER NOT NULL DEFAULT 0, key TEXT NOT NULL, status INTEGER NOT NULL DEFAULT 1,
+  name TEXT NOT NULL DEFAULT '', weight INTEGER NOT NULL DEFAULT 0, created_time INTEGER NOT NULL DEFAULT 0,
+  test_time INTEGER NOT NULL DEFAULT 0, response_time INTEGER NOT NULL DEFAULT 0, base_url TEXT NOT NULL DEFAULT '',
+  models TEXT NOT NULL DEFAULT '', "group" TEXT NOT NULL DEFAULT 'default', used_quota INTEGER NOT NULL DEFAULT 0,
+  model_mapping TEXT, priority INTEGER NOT NULL DEFAULT 0, auto_ban INTEGER NOT NULL DEFAULT 1,
+  tag TEXT, remark TEXT, test_model TEXT, openai_organization TEXT);
+CREATE TABLE IF NOT EXISTS tokens(
+  id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, key TEXT NOT NULL UNIQUE, status INTEGER NOT NULL DEFAULT 1,
+  name TEXT NOT NULL DEFAULT '', created_time INTEGER NOT NULL DEFAULT 0, accessed_time INTEGER NOT NULL DEFAULT 0,
+  expired_time INTEGER NOT NULL DEFAULT -1, remain_quota INTEGER NOT NULL DEFAULT 0,
+  unlimited_quota INTEGER NOT NULL DEFAULT 0, model_limits_enabled INTEGER NOT NULL DEFAULT 0,
+  model_limits TEXT NOT NULL DEFAULT '', allow_ips TEXT NOT NULL DEFAULT '', used_quota INTEGER NOT NULL DEFAULT 0,
+  "group" TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS idx_tokens_user ON tokens(user_id);
+CREATE TABLE IF NOT EXISTS logs(
+  id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, created_at INTEGER NOT NULL, type INTEGER NOT NULL,
+  content TEXT NOT NULL DEFAULT '', username TEXT NOT NULL DEFAULT '', token_name TEXT NOT NULL DEFAULT '',
+  model_name TEXT NOT NULL DEFAULT '', quota INTEGER NOT NULL DEFAULT 0, prompt_tokens INTEGER NOT NULL DEFAULT 0,
+  completion_tokens INTEGER NOT NULL DEFAULT 0, use_time INTEGER NOT NULL DEFAULT 0, is_stream INTEGER NOT NULL DEFAULT 0,
+  channel_id INTEGER NOT NULL DEFAULT 0, token_id INTEGER NOT NULL DEFAULT 0, "group" TEXT NOT NULL DEFAULT '',
+  ip TEXT NOT NULL DEFAULT '', request_id TEXT NOT NULL DEFAULT '', other TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS idx_logs_created ON logs(created_at, id);
+CREATE INDEX IF NOT EXISTS idx_logs_user ON logs(user_id, id);
+"#
+
+pub fn create_schema() needs { sql.Db } fails { sql.Error } { sql.exec_script(SCHEMA)? }
+
+pub fn is_set_up() -> bool needs { sql.Db } {
+    (sql"SELECT count(*) FROM setups".scalar<i64>() ?? 0) > 0
+}
+
+pub fn option_value(key: str, fallback: str) -> str needs { sql.Db } {
+    let found: Option<str> = sql"SELECT value FROM options WHERE key = $key".scalar_opt<str>() ?? .None
+    found ?? fallback
+}
+
+pub fn set_option(key: str, value: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO options(key, value) VALUES($key, $value) ON CONFLICT(key) DO UPDATE SET value = excluded.value".exec()?
+}
