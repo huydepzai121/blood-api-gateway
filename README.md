@@ -10,7 +10,7 @@ It is a modified version, started in December 2026, and not an official New API 
 - Two-factor sign-in with backup codes, Turnstile, daily check-in, and menu entries an administrator hides.
 - The public home page and its footer, Rankings, and chat presets: pages inside the console, apps that open from an API key, CC Switch and AstrLink.
 - Overview and dashboards: balance, usage, charts by model and by user, announcements, API addresses, FAQ, Uptime Kuma status, model health.
-- Channels: list, filter, sort, create, edit, enable, disable, delete, connection test, and scheduled tests that switch channels off and on.
+- Channels: list, filters by status, provider and group, hidden columns, sort, create, edit, copy, enable, disable, delete, models fetched from the provider, balances of one or all channels, tests of one or many models on an endpoint of choice, and scheduled tests that switch channels off and on.
 - API keys: list, filter, create, edit, copy, enable, disable, delete, quota, expiry, group and model limits.
 - Models, their prices, and vendors. Model Square with filters, price table and a page for each model.
 - Users: list, create, edit, enable, disable, promote, delete, adjust quota.
@@ -31,11 +31,11 @@ It is a modified version, started in December 2026, and not an official New API 
 - Sign-in through Telegram, WeChat and custom OAuth providers, passkeys.
 - Payment through Creem or Waffo, and Epay with RSA signatures.
 - E-mail needs a server with TLS 1.3 and a valid certificate; there is no way to skip the check, and no NTLM sign-in.
-- Theme settings, site search, exports of tables other than the usage logs, batch and tag modes, model fetch, channel balance, model and price sync.
+- Theme settings, site search, exports of tables other than the usage logs, batch and tag modes of the channel list, upstream model updates, model and price sync.
 - Saved but without effect: SSRF filter, drawing, worker proxy, io.net, Grok, disk cache and performance monitor, keep-alive pings, display currency, dashboard defaults, model price table (prices are set under Models), group ratio exceptions, log files. Notices show as plain text, not Markdown.
 - Session affinity follows the two standard rules only, the thinking blacklist takes no `re:` patterns, and scheduled tests run one at a time.
 - `reasoning_effort` is not passed on to Claude and Gemini channels, the surcharge for writing Claude's cache is not billed, and Gemini embeddings are missing.
-- A channel test uses the channel's test model; choosing several models in one test is missing.
+- A channel test can use chat, Responses, Claude, Gemini and embeddings endpoints, but not image generation, reranking or response compaction. Redirects can't be set from a list of fetched models.
 - Model pages leave out the rate limit table, because the original fills it with example figures.
 - Buttons for unfinished features answer "Not part of this version yet".
 - Payment, e-mail, sign-in services, Claude, Gemini and Uptime Kuma were tested against stand-in servers only, never with real accounts.
@@ -68,7 +68,7 @@ python3 tools/effects.py ./gateway                  # settings that change what 
 RUN=folder node tools/settings-flow.cjs             # own database
 RUN=folder node tools/formats.mjs                   # official OpenAI, Claude and Gemini clients
 node tools/flow.cjs http://localhost:3000 shots     # empty database
-node tools/{account,auth,chat,playground,square,pay,stripe,twofa,checkin,audit,logs,system,plans}-flow.cjs # a test server; the first lines of each say what it needs
+node tools/{account,auth,chat,playground,square,pay,stripe,twofa,checkin,audit,logs,system,plans,channels}-flow.cjs # a test server; the first lines of each say what it needs
 ```
 
 The browser tests need Playwright. They change settings and balances, so never run them against a real server.

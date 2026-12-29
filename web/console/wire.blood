@@ -267,6 +267,8 @@ pub struct ChannelRow {
     pub group: str = ""
     pub used_quota: i64 = 0
     pub balance: f64 = 0.0
+    pub balance_updated_time: i64 = 0
+    pub balance_error: str = ""
     pub model_mapping: Option<str> = .None
     pub test_model: Option<str> = .None
     pub openai_organization: Option<str> = .None
@@ -276,7 +278,7 @@ pub struct ChannelRow {
 }
 
 @derive(std.Json)
-pub struct ChannelPage { pub total: i64 = 0, pub max_retries: i64 = 0, pub items: Vec<ChannelRow> = [] }
+pub struct ChannelPage { pub total: i64 = 0, pub type_counts: Map<str, i64> = Map.new(), pub max_retries: i64 = 0, pub items: Vec<ChannelRow> = [] }
 
 @derive(std.Json)
 pub struct ChannelsReply { pub success: bool = false, pub message: str = "", pub data: Option<ChannelPage> = .None }

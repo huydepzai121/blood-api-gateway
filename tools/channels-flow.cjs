@@ -128,7 +128,103 @@ const provider = http.createServer((q, s) => {
   r = await test('model=broken');
   ok('a failure says why', !r.success && /overloaded/.test(r.message), r);
   ok('an endpoint it cannot test', !(await test('model=gpt-4o&endpoint_type=image-generation')).success);
-//PAGE
+
+  // The page
+  const browser = await chromium.launch();
+  const page = await (await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: 'en-US' })).newPage();
+  page.setDefaultTimeout(5000);
+  const see = async (what, text, scope = 'body') => ok(what, await page.locator(scope).getByText(text).first().waitFor().then(() => true, () => false), await page.locator('[role=dialog], [data-sonner-toast]').allInnerTexts());
+  const click = (name, scope = 'body') => page.locator(scope).getByRole('button', { name, exact: true }).first().click();
+  const D = '[role=dialog]', A = '[role=alertdialog]';
+  const row = async (id, item) => { await page.locator(`#menu-channel-${id}`).click(); await page.getByRole('menuitem', { name: item }).click(); };
+  const more = async (item) => { await page.locator('#menu-channel-more').click(); await page.getByRole('menuitem', { name: item }).click(); };
+  await page.goto(base + '/sign-in');
+  await page.fill('input[name=username]', root); await page.fill('input[name=password]', rootPassword); await page.locator('button[type=submit]').click();
+  await page.waitForURL(/dashboard/);
+  await page.goto(base + '/channels');
+  await page.getByPlaceholder('Filter by name, ID, or key...').fill(tag);
+  await page.locator(`#menu-channel-${one}`).waitFor();
+
+  await row(one, 'Query Balance');
+  await see('the balance dialog', `${tag}-1`, D);
+  limit = 300; await click('Update Balance', D);
+  await see('asks the provider', '$279.5', D);
+  await page.locator(D).getByRole('button', { name: 'Close' }).first().click();
+
+  await row(one, 'Copy Channel');
+  await page.fill('#suffix', '-page');
+  await see('the copy dialog shows the name', `${tag}-1-page`, D);
+  await page.locator(D).getByRole('checkbox').click();
+  await click('Copy Channel', D);
+  await see('a copy is made', 'Channel copied successfully');
+  const twin = (await mine()).find((x) => x.name === `${tag}-1-page`);
+  ok('with its balance', twin?.balance === 279.5, twin);
+
+  await row(twin.id, 'Fetch Models');
+  await see('models of the provider', 'New Models (2)', D);
+  await page.locator(D).getByRole('checkbox', { name: 'gpt-4o-mini' }).click();
+  await page.locator(D).getByRole('tab', { name: 'Removed Models (1)' }).click();
+  await page.locator(D).getByRole('checkbox', { name: 'broken' }).click();
+  await see('counted', '2 model(s) selected', D);
+  await page.locator(D).getByRole('checkbox', { name: 'broken' }).click();
+  await click('Save Models', D);
+  await see('saved', 'Models updated successfully');
+  ok('on the channel', (await show(twin.id)).models === 'gpt-4o,gpt-4o-mini,broken', (await show(twin.id)).models);
+
+  await row(twin.id, 'Test Connection');
+  await click('Test all 3 models', D);
+  await see('all models are tested', 'Batch test completed: 2 succeeded, 1 failed');
+  await see('a failure shows why', 'overloaded', D);
+  await page.locator(D).getByRole('button', { name: /Select successful models \(2\)/ }).click();
+  ok('the good ones can be marked', /\b2\b/.test(await page.locator('[role=toolbar]').innerText()));
+  await page.locator('#endpoint-type').click();
+  await page.getByRole('option', { name: 'Anthropic (/v1/messages)' }).click();
+  await page.locator(D).getByRole('switch').click();
+  await page.locator(D).getByRole('button', { name: 'Test Connection' }).first().click();
+  await see('one model alone', 'model gpt-4o test succeeded');
+  ok('streaming', last().body?.stream === true, last());
+  await page.locator(D).getByRole('button', { name: /Delete failed models \(1\)/ }).click();
+  await click('Delete', A);
+  await see('the bad ones go', 'Deleted 1 failed models');
+  ok('from the channel', (await show(twin.id)).models === 'gpt-4o,gpt-4o-mini');
+  await page.keyboard.press('Escape');
+
+  await row(twin.id, 'Edit');
+  await page.getByRole('tab', { name: 'Models & Groups' }).click({ timeout: 1500 }).catch(() => {});
+  await page.getByRole('button', { name: 'Fetch from Upstream' }).click();
+  await see('models inside the form', 'New Models (1)', D);
+  await page.locator(D).getByRole('checkbox', { name: 'text-embedding-3-small' }).click();
+  ok('go into the form', (await page.locator(`${D} [data-slot=combobox-chip]`).allInnerTexts()).join().includes('text-embedding-3-small'));
+  await page.keyboard.press('Escape');
+
+  await page.locator('#menu-channel-kind').click();
+  await page.getByRole('option', { name: /^DeepSeek/ }).click();
+  await page.locator(`#menu-channel-${one}`).waitFor({ state: 'detached' });
+  ok('the list by provider', await page.locator('[id^=menu-channel-][data-slot=dropdown-menu-trigger]').count() >= 1);
+  await page.locator('#menu-channel-kind').click();
+  await page.getByRole('option', { name: /^All Types/ }).click();
+  await page.locator(`#menu-channel-${one}`).waitFor();
+  await page.locator('#menu-channel-group').click();
+  await page.getByRole('option', { name: 'vip', exact: true }).click();
+  await page.locator(`#menu-channel-${one}`).waitFor({ state: 'detached' });
+  ok('and by group', true);
+  await page.locator('#menu-channel-group').click();
+  await page.getByRole('option', { name: 'All Groups' }).click();
+  await page.locator(`#menu-channel-${one}`).waitFor();
+  await click('Table view');
+  await page.locator('#menu-columns').click();
+  await page.getByRole('menuitemcheckbox', { name: 'Tag' }).click();
+  await page.keyboard.press('Escape');
+  await see('a hidden column comes back', 'vip', 'table');
+
+  await more('Repair Channel Consistency');
+  await click('Repair', A);
+  await see('all channels are checked', /Channel consistency repaired: \d+ succeeded, 0 failed/);
+  await more('Update All Balances');
+  await see('all balances', 'Balances are updating in the background');
+  ok('until they are done', await page.getByText('All balances updated').waitFor({ timeout: 25000 }).then(() => true, () => false));
+  await browser.close();
+
   ok('many are deleted', (await call('POST', '/api/channel/batch', { ids: (await mine()).map((x) => x.id) }, boss)).success && (await mine()).length === 0);
   provider.close(); provider.closeAllConnections();
   console.log(bad ? `${bad} failed` : 'all passed');

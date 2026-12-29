@@ -267,16 +267,8 @@ pub fn draw_channel_sheet(s: State, id: i64, mut v: web.View<Msg>) {
                             v.text(if id == 0 { "Add a new channel by providing the necessary information." } else { "Update channel configuration and click save when you're done." })
                         }
                     }
-                    v.div { v =>
-                        v.class("flex flex-wrap items-center gap-2 sm:justify-end")
-                        v.attr("role", "group")
-                        v.attr("aria-label", "Quick options")
-                        quick_option("Pass Through Body", false, .Unavailable, mut v)
-                        quick_option("Pass Through Request Headers", false, .Unavailable, mut v)
-                        quick_option("Don't charge failures without output", false, .Unavailable, mut v)
-                        quick_option("Auto-disable channel", f.auto_ban, .ChannelAutoBan, mut v)
-                        quick_option("Detect model updates", false, .Unavailable, mut v)
-                        quick_option("Responses WebSocket", false, .Unavailable, mut v)
+                    if !s.mobile {
+                        quick_options(f, mut v)
                     }
                 }
             }
@@ -297,7 +289,7 @@ pub fn draw_channel_sheet(s: State, id: i64, mut v: web.View<Msg>) {
                         v.attr("data-variant", "line")
                         v.attr("aria-label", "Channel configuration")
                         form_tab(f.tab, 0, "Connection & Models", !f.name.is_empty() && !f.models.is_empty() && (id != 0 || !f.key.is_empty()), mut v)
-                        form_tab(f.tab, 1, "Routing & Mapping", false, mut v)
+                        form_tab(f.tab, 1, "Routing & Mapping", id != 0, mut v)
                         form_tab(f.tab, 2, "Request & Response", false, mut v)
                         form_tab(f.tab, 3, "Other Settings", false, mut v)
                     }
@@ -310,7 +302,7 @@ pub fn draw_channel_sheet(s: State, id: i64, mut v: web.View<Msg>) {
                     match f.tab {
                         0 => connection_tab(s, id, mut v),
                         1 => routing_tab(s, mut v),
-                        _ => later_tab(mut v),
+                        _ => later_tab(s, mut v),
                     }
                 }
             }
@@ -338,12 +330,33 @@ pub fn draw_channel_sheet(s: State, id: i64, mut v: web.View<Msg>) {
                 v.attr("data-slot", "button")
                 v.disabled(s.busy)
                 v.on_click(.SaveChannel)
-                v.text(title.replace("Edit", "Update"))
+                v.text(if id == 0 { "Create Channel" } else { "Update Channel" })
             }
         }
         sheet_x(mut v)
     }
 }
+
+priv fn quick_options(f: ChannelForm, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("flex flex-wrap items-center gap-2 sm:justify-end")
+        v.attr("role", "group")
+        v.attr("aria-label", "Quick options")
+        quick_option("Pass Through Body", false, .Unavailable, mut v)
+        quick_option("Pass Through Request Headers", false, .Unavailable, mut v)
+        quick_option("Don't charge failures without output", false, .Unavailable, mut v)
+        quick_option("Auto-disable channel", f.auto_ban, .ChannelAutoBan, mut v)
+        if lists_models(f.kind) {
+            quick_option("Detect model updates", false, .Unavailable, mut v)
+        }
+        if takes_sockets(f.kind) {
+            quick_option("Responses WebSocket", false, .Unavailable, mut v)
+        }
+    }
+}
+
+/// Kinds of provider the original can reach over a WebSocket.
+priv fn takes_sockets(kind: i64) -> bool { kind == 1 || kind == 3 || (kind >= 57 && kind <= 60) }
 
 priv fn quick_option(label: str, on: bool, msg: Msg, mut v: web.View<Msg>) {
     box(mut v, HEAD_SWITCH) { v =>
@@ -390,7 +403,10 @@ priv fn form_tab(now: u32, at: u32, label: str, ready: bool, mut v: web.View<Msg
     }
 }
 
-priv fn later_tab(mut v: web.View<Msg>) {
+priv fn later_tab(s: State, mut v: web.View<Msg>) {
+    if s.mobile && s.channel_form.tab == 2 {
+        quick_options(s.channel_form, mut v)
+    }
     box(mut v, "flex min-h-60 flex-col items-center justify-center gap-2 text-center") { v =>
         icon(mut v, "construction", "24", "text-muted-foreground size-6")
         leaf(mut v, "p", "text-sm font-medium", "Not part of this version yet")
@@ -415,58 +431,62 @@ priv fn connection_tab(s: State, id: i64, mut v: web.View<Msg>) {
     let f = s.channel_form
     box(mut v, "grid min-w-0 items-start gap-6 lg:grid-cols-2") { v =>
         box(mut v, "flex min-w-0 flex-col gap-5") { v =>
-            v.section { v =>
-                v.class(SECTION)
-                section_head(SECTION_ICON_INFO, "server", "Basic Information", "Name, provider type, and availability.", mut v)
-                v.div { v =>
-                    v.class("grid gap-2")
-                    v.attr("data-slot", "form-item")
-                    required_label("Name", "channel-name", mut v)
-                    v.input { v =>
-                        v.class(INPUT)
-                        v.attr("id", "channel-name")
-                        v.attr("type", "text")
-                        v.attr("autocomplete", "off")
-                        v.attr("placeholder", "e.g., OpenAI GPT-4 Production")
-                        v.attr("data-slot", "form-control")
-                        v.attr("aria-invalid", if f.name_error.is_empty() { "false" } else { "true" })
-                        v.prop_str("value", f.name)
-                        v.on_input(.Type(.ChannelName))
+            box(mut v, "scroll-mt-4") { v =>
+                v.section { v =>
+                    v.class(SECTION)
+                    section_head(SECTION_ICON_INFO, "server", "Basic Information", "Name, provider type, and availability.", mut v)
+                    v.div { v =>
+                        v.class("grid gap-2")
+                        v.attr("data-slot", "form-item")
+                        required_label("Name", "channel-name", mut v)
+                        v.input { v =>
+                            v.class(INPUT)
+                            v.attr("id", "channel-name")
+                            v.attr("type", "text")
+                            v.attr("autocomplete", "off")
+                            v.attr("placeholder", "e.g., OpenAI GPT-4 Production")
+                            v.attr("data-slot", "form-control")
+                            v.attr("aria-invalid", if f.name_error.is_empty() { "false" } else { "true" })
+                            v.prop_str("value", f.name)
+                            v.on_input(.Type(.ChannelName))
+                        }
+                        field_error(f.name_error, mut v)
                     }
-                    field_error(f.name_error, mut v)
-                }
-                if f.kind == 1 {
-                    input_field(s, .ChannelOrg, "channel-org", "OpenAI Organization", "org-...", "", "OpenAI Organization ID (optional)", mut v)
+                    if f.kind == 1 {
+                        input_field(s, .ChannelOrg, "channel-org", "OpenAI Organization", "org-...", "", "OpenAI Organization ID (optional)", mut v)
+                    }
                 }
             }
-            v.section { v =>
-                v.class(SECTION)
-                section_head(SECTION_ICON_OK, "key-round", "Credentials", "Authentication", mut v)
-                box(mut v, "border-border/60 bg-muted/10 rounded-lg border p-4") { v =>
-                    box(mut v, "space-y-4") { v =>
-                        input_field(s, .ChannelBase, "channel-base", "Base URL", "https://api.openai.com", "", "Custom API base URL. For official channels, New API has built-in addresses. Only fill this for third-party proxy sites or special endpoints. Do not add /v1 or trailing slash.", mut v)
-                        box(mut v, "border-border/60 flex flex-col gap-3 border-t pt-4") { v =>
-                            box(mut v, "flex items-center gap-2") { v =>
-                                icon(mut v, "key-round", "24", "text-muted-foreground h-3.5 w-3.5")
-                                leaf(mut v, "h4", AUTH_TITLE, "Authentication")
-                            }
-                            v.div { v =>
-                                v.class("grid gap-2")
-                                v.attr("data-slot", "form-item")
-                                required_label("API Key", "channel-key", mut v)
-                                v.textarea { v =>
-                                    v.class(KEY_AREA)
-                                    v.attr("id", "channel-key")
-                                    v.attr("rows", "4")
-                                    v.attr("autocomplete", "off")
-                                    v.attr("placeholder", if id == 0 { "Enter your API key" } else { "Leave empty to keep existing key" })
-                                    v.attr("data-slot", "form-control")
-                                    v.attr("aria-invalid", if f.key_error.is_empty() { "false" } else { "true" })
-                                    v.prop_str("value", f.key)
-                                    v.on_input(.Type(.ChannelKey))
+            box(mut v, "scroll-mt-4") { v =>
+                v.section { v =>
+                    v.class(SECTION)
+                    section_head(SECTION_ICON_OK, "key-round", "Credentials", "Authentication", mut v)
+                    box(mut v, "border-border/60 bg-muted/10 rounded-lg border p-4") { v =>
+                        box(mut v, "space-y-4") { v =>
+                            input_field(s, .ChannelBase, "channel-base", "Base URL", "https://api.openai.com", "", "Custom API base URL. For official channels, New API has built-in addresses. Only fill this for third-party proxy sites or special endpoints. Do not add /v1 or trailing slash.", mut v)
+                            box(mut v, "border-border/60 flex flex-col gap-3 border-t pt-4") { v =>
+                                box(mut v, "flex items-center gap-2") { v =>
+                                    icon(mut v, "key-round", "24", "text-muted-foreground h-3.5 w-3.5")
+                                    leaf(mut v, "h4", AUTH_TITLE, "Authentication")
                                 }
-                                field_error(f.key_error, mut v)
-                                help_text(if id == 0 { "Enter the upstream API key" } else { "Enter new key to update, or leave empty to keep current key" }, mut v)
+                                v.div { v =>
+                                    v.class("grid gap-2")
+                                    v.attr("data-slot", "form-item")
+                                    required_label("API Key", "channel-key", mut v)
+                                    v.textarea { v =>
+                                        v.class(KEY_AREA)
+                                        v.attr("id", "channel-key")
+                                        v.attr("rows", "4")
+                                        v.attr("autocomplete", "off")
+                                        v.attr("placeholder", if id == 0 { "Enter your API key" } else { "Leave empty to keep existing key" })
+                                        v.attr("data-slot", "form-control")
+                                        v.attr("aria-invalid", if f.key_error.is_empty() { "false" } else { "true" })
+                                        v.prop_str("value", f.key)
+                                        v.on_input(.Type(.ChannelKey))
+                                    }
+                                    field_error(f.key_error, mut v)
+                                    help_text(if id == 0 { "Enter the upstream API key" } else { "Enter new key to update, or leave empty to keep current key" }, mut v)
+                                }
                             }
                         }
                     }
@@ -474,129 +494,135 @@ priv fn connection_tab(s: State, id: i64, mut v: web.View<Msg>) {
             }
         }
         box(mut v, "flex min-w-0 flex-col gap-5") { v =>
-            v.section { v =>
-                v.class(SECTION)
-                section_head(SECTION_ICON_MODELS, "boxes", "Models & Groups", "Published models, groups, and model remapping rules.", mut v)
-                box(mut v, "space-y-5") { v =>
-                    box(mut v, "border-border/60 bg-muted/10 rounded-lg border p-4") { v =>
-                        v.div { v =>
-                            v.class("grid gap-2 space-y-3")
-                            v.attr("data-slot", "form-item")
-                            v.attr("role", "group")
-                            v.attr("aria-label", "Models")
-                            box(mut v, "flex items-start justify-between gap-3") { v =>
-                                box(mut v, "min-w-0 space-y-1") { v =>
-                                    required_label("Models", "channel-models", mut v)
-                                    help_text("List of models supported by this channel. Use comma to separate multiple models.", mut v)
-                                }
-                                v.button { v =>
-                                    v.class(BTN_SMALL)
-                                    v.attr("type", "button")
-                                    v.attr("data-slot", "button")
-                                    v.on_click(.Unavailable)
-                                    icon(mut v, "settings", "24", "mr-2 h-4 w-4")
-                                    v.text("Configure Models")
-                                }
-                            }
+            box(mut v, "scroll-mt-4") { v =>
+                v.section { v =>
+                    v.class(SECTION)
+                    section_head(SECTION_ICON_MODELS, "boxes", "Models & Groups", "Published models, groups, and model remapping rules.", mut v)
+                    box(mut v, "space-y-5") { v =>
+                        box(mut v, "border-border/60 bg-muted/10 rounded-lg border p-4") { v =>
                             v.div { v =>
-                                v.class(CHIPS)
-                                v.attr("data-slot", "combobox-chips")
-                                for i in 0..f.models.len() {
-                                    v.div { v =>
-                                        v.class(CHIP)
-                                        v.key("model-${f.models[i]}")
-                                        v.attr("data-slot", "combobox-chip")
-                                        leaf(mut v, "span", CHIP_TEXT, f.models[i])
-                                        v.button { v =>
-                                            v.class(CHIP_X)
-                                            v.attr("type", "button")
-                                            v.attr("data-slot", "combobox-chip-remove")
-                                            v.attr("aria-label", "Remove ${f.models[i]}")
-                                            v.on_click(.DropModel(i))
-                                            icon(mut v, "close", "24", "pointer-events-none")
-                                        }
+                                v.class("grid gap-2 space-y-3")
+                                v.attr("data-slot", "form-item")
+                                v.attr("role", "group")
+                                v.attr("aria-label", "Models")
+                                box(mut v, "flex items-start justify-between gap-3") { v =>
+                                    box(mut v, "min-w-0 space-y-1") { v =>
+                                        required_label("Models", "channel-models", mut v)
+                                        help_text("List of models supported by this channel. Use comma to separate multiple models.", mut v)
+                                    }
+                                    v.button { v =>
+                                        v.class(BTN_SMALL)
+                                        v.attr("type", "button")
+                                        v.attr("data-slot", "button")
+                                        v.on_click(.Unavailable)
+                                        icon(mut v, "settings", "24", "mr-2 h-4 w-4")
+                                        v.text("Configure Models")
                                     }
                                 }
-                                v.input { v =>
-                                    v.class("min-w-16 flex-1 outline-none")
-                                    v.attr("id", "channel-models")
-                                    v.key("model-input")
-                                    v.attr("type", "text")
-                                    v.attr("autocomplete", "off")
-                                    v.attr("data-slot", "combobox-chip-input")
-                                    v.attr("placeholder", if f.models.is_empty() { "Type a model name, then comma or Enter" } else { "" })
-                                    v.attr("aria-label", "Select models or add custom ones")
-                                    v.prop_str("value", f.typing)
-                                    v.on_input(.Type(.ChannelModels))
-                                }
-                            }
-                            field_error(f.models_error, mut v)
-                        }
-                        v.div { v =>
-                            v.class("bg-border shrink-0 h-px w-full my-4")
-                            v.attr("role", "separator")
-                        }
-                        box(mut v, "space-y-3") { v =>
-                            box(mut v, "") { v =>
-                                leaf(mut v, "p", "text-sm font-medium", "Quick actions")
-                                leaf(mut v, "p", "text-muted-foreground text-xs", "Use presets or upstream discovery to populate the model list faster.")
-                            }
-                            box(mut v, "flex flex-wrap gap-2") { v =>
-                                v.button { v =>
-                                    v.class(BTN_SMALL)
-                                    v.attr("type", "button")
-                                    v.attr("data-slot", "button")
-                                    v.on_click(.Unavailable)
-                                    icon(mut v, "file-text", "24", "mr-2 h-4 w-4")
-                                    v.text("Fill Related Models")
-                                }
-                                v.button { v =>
-                                    v.class(BTN_SMALL)
-                                    v.attr("type", "button")
-                                    v.attr("data-slot", "button")
-                                    v.on_click(.Unavailable)
-                                    icon(mut v, "sparkles", "24", "mr-2 h-4 w-4")
-                                    v.text("Fetch from Upstream")
-                                }
-                                v.button { v =>
-                                    v.class(BTN_SMALL)
-                                    v.attr("type", "button")
-                                    v.attr("data-slot", "button")
-                                    v.on_click(.CopyModels)
-                                    icon(mut v, "copy", "24", "mr-2 h-4 w-4")
-                                    v.text("Copy All")
-                                }
-                                v.button { v =>
-                                    v.class(BTN_SMALL_GHOST)
-                                    v.attr("type", "button")
-                                    v.attr("data-slot", "button")
-                                    v.on_click(.ClearModels)
-                                    icon(mut v, "eraser", "24", "mr-2 h-4 w-4")
-                                    v.text("Clear All")
-                                }
-                            }
-                        }
-                    }
-                    box(mut v, "border-border/60 rounded-lg border p-4") { v =>
-                        v.div { v =>
-                            v.class("grid gap-2 space-y-3")
-                            v.attr("data-slot", "form-item")
-                            box(mut v, "space-y-1") { v =>
                                 v.div { v =>
-                                    v.class(LABEL)
-                                    v.attr("data-slot", "form-label")
-                                    v.text("Groups")
+                                    v.class(CHIPS)
+                                    v.attr("data-slot", "combobox-chips")
+                                    for i in 0..f.models.len() {
+                                        v.div { v =>
+                                            v.class(CHIP)
+                                            v.key("model-${f.models[i]}")
+                                            v.attr("data-slot", "combobox-chip")
+                                            leaf(mut v, "span", CHIP_TEXT, f.models[i])
+                                            v.button { v =>
+                                                v.class(CHIP_X)
+                                                v.attr("type", "button")
+                                                v.attr("data-slot", "combobox-chip-remove")
+                                                v.attr("aria-label", "Remove ${f.models[i]}")
+                                                v.on_click(.DropModel(i))
+                                                icon(mut v, "close", "24", "pointer-events-none")
+                                            }
+                                        }
+                                    }
+                                    v.input { v =>
+                                        v.class("min-w-16 flex-1 outline-none")
+                                        v.attr("id", "channel-models")
+                                        v.key("model-input")
+                                        v.attr("type", "text")
+                                        v.attr("autocomplete", "off")
+                                        v.attr("data-slot", "combobox-chip-input")
+                                        v.attr("placeholder", if f.models.is_empty() { "Type a model name, then comma or Enter" } else { "" })
+                                        v.attr("aria-label", "Select models or add custom ones")
+                                        v.prop_str("value", f.typing)
+                                        v.on_input(.Type(.ChannelModels))
+                                    }
                                 }
-                                help_text("User groups that can access this channel.", mut v)
+                                field_error(f.models_error, mut v)
                             }
+                            form_models(s, mut v)
                             v.div { v =>
-                                v.class(CHIPS)
-                                v.attr("data-slot", "combobox-chips")
-                                for g in words(f.group) {
+                                v.class("bg-border shrink-0 h-px w-full my-4")
+                                v.attr("role", "separator")
+                            }
+                            box(mut v, "space-y-3") { v =>
+                                box(mut v, "") { v =>
+                                    leaf(mut v, "p", "text-sm font-medium", "Quick actions")
+                                    leaf(mut v, "p", "text-muted-foreground text-xs", "Use presets or upstream discovery to populate the model list faster.")
+                                }
+                                box(mut v, "flex flex-wrap gap-2") { v =>
+                                    v.button { v =>
+                                        v.class(BTN_SMALL)
+                                        v.attr("type", "button")
+                                        v.attr("data-slot", "button")
+                                        v.on_click(.Unavailable)
+                                        icon(mut v, "file-text", "24", "mr-2 h-4 w-4")
+                                        v.text("Fill Related Models")
+                                    }
+                                    if lists_models(f.kind) {
+                                        v.button { v =>
+                                            v.class(BTN_SMALL)
+                                            v.attr("type", "button")
+                                            v.attr("data-slot", "button")
+                                            v.disabled(s.desk.pick.busy)
+                                            v.on_click(.Desk(.FetchForm))
+                                            icon(mut v, "sparkles", "24", "mr-2 h-4 w-4")
+                                            v.text("Fetch from Upstream")
+                                        }
+                                    }
+                                    v.button { v =>
+                                        v.class(BTN_SMALL)
+                                        v.attr("type", "button")
+                                        v.attr("data-slot", "button")
+                                        v.on_click(.CopyModels)
+                                        icon(mut v, "copy", "24", "mr-2 h-4 w-4")
+                                        v.text("Copy All")
+                                    }
+                                    v.button { v =>
+                                        v.class(BTN_SMALL_GHOST)
+                                        v.attr("type", "button")
+                                        v.attr("data-slot", "button")
+                                        v.on_click(.ClearModels)
+                                        icon(mut v, "eraser", "24", "mr-2 h-4 w-4")
+                                        v.text("Clear All")
+                                    }
+                                }
+                            }
+                        }
+                        box(mut v, "border-border/60 rounded-lg border p-4") { v =>
+                            v.div { v =>
+                                v.class("grid gap-2 space-y-3")
+                                v.attr("data-slot", "form-item")
+                                box(mut v, "space-y-1") { v =>
                                     v.div { v =>
-                                        v.class(CHIP)
-                                        v.attr("data-slot", "combobox-chip")
-                                        leaf(mut v, "span", "max-w-[16rem] truncate", g)
+                                        v.class(LABEL)
+                                        v.attr("data-slot", "form-label")
+                                        v.text("Groups")
+                                    }
+                                    help_text("User groups that can access this channel.", mut v)
+                                }
+                                v.div { v =>
+                                    v.class(CHIPS)
+                                    v.attr("data-slot", "combobox-chips")
+                                    for g in words(f.group) {
+                                        v.div { v =>
+                                            v.class(CHIP)
+                                            v.attr("data-slot", "combobox-chip")
+                                            leaf(mut v, "span", "max-w-[16rem] truncate", g)
+                                        }
                                     }
                                 }
                             }

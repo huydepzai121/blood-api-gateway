@@ -34,6 +34,7 @@ priv const TIMER_DEMO: u32 = 800000002
 priv const TIMER_CLEAN: u32 = 800000003
 priv const TIMER_NODES: u32 = 800010000
 priv const TIMER_TASKS: u32 = 800020000
+priv const TIMER_WEIGH: u32 = 800030000
 priv const STORE_LANG: u32 = 12
 priv const STORE_THEME: u32 = 15
 priv const MEDIA_DARK: u32 = 16
@@ -108,6 +109,19 @@ pub enum Ask {
     ChannelStep
     DropChannel
     TestChannel
+    /// A model of the test dialog, by its place, and the number of the dialog.
+    TestModel(u32, u64)
+    DropFailed
+    TestAll
+    WeighAll
+    WeighTask
+    Weigh
+    CopyChannel
+    /// `true` for the open form.
+    FetchModels(bool)
+    SavePicked
+    DropOff
+    FixChannels
     Users
     Groups
     UserInfo
@@ -581,6 +595,7 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
         }
         .Channels => {
             s.loading = true
+            if s.groups.len() < 2 { send(mut s, .Groups, "GET", "/api/group/", "", mut cmds) }
             let word = web.percent_encode(s.channel_word.trim())
             let model = web.percent_encode(s.channel_model.trim())
             let status = match s.channel_status {
@@ -590,9 +605,11 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
             }
             let dir = if s.sort_up { "asc" } else { "desc" }
             let path = if word.is_empty() && model.is_empty() { "/api/channel/" } else { "/api/channel/search" }
+            let kind = if s.desk.kind < 0 { "" } else { "&type=${s.desk.kind}" }
+            let group = if s.desk.group.is_empty() { "" } else { "&group=${web.percent_encode(s.desk.group)}" }
             send(
                 mut s, .Channels, "GET",
-                "$path?$page&keyword=$word&model=$model$status&sort_by=${sort_key(s.sort)}&sort_order=$dir", "", mut cmds,
+                "$path?$page&keyword=$word&model=$model$status$kind$group&sort_by=${sort_key(s.sort)}&sort_order=$dir", "", mut cmds,
             )
         }
         .Logs => {
@@ -1066,6 +1083,9 @@ pub fn State.field_text(s: State, field: Field) -> str {
         .FilterKeyText => s.key_text.clone(),
         .FilterChannel => s.channel_word.clone(),
         .FilterChannelModel => s.channel_model.clone(),
+        .CopySuffix => s.desk.suffix.clone(),
+        .PickWord => s.desk.pick.word.clone(),
+        .TestWord => s.desk.trial.word.clone(),
         .LogModel => s.log.model.clone(),
         .LogGroup => s.log.group.clone(),
         .LogToken => s.log.token.clone(),
@@ -1291,6 +1311,12 @@ priv fn typed(mut s: State, field: Field, move text: str, mut cmds: web.Cmds<Msg
         .FilterChannel => {
             s.channel_word = text
             cmds.timeout(TIMER_SEARCH, 350)
+        }
+        .CopySuffix => s.desk.suffix = text,
+        .PickWord => s.desk.pick.word = text,
+        .TestWord => {
+            s.desk.trial.word = text
+            s.desk.trial.page = 1
         }
         .FilterChannelModel => {
             s.channel_model = text
@@ -1574,6 +1600,283 @@ priv fn channel_form_of(c: ChannelRow) -> ChannelForm {
         auto_ban: (c.auto_ban ?? 1) != 0,
         status: c.status,
     }
+}
+
+/// Opens a tool about channel `id`, or false when it is not on the page.
+priv fn open_tool(mut s: State, id: i64, to: Dialog, mut cmds: web.Cmds<Msg>) -> bool {
+    s.menu = .None
+    for c in s.channels {
+        if c.id == id {
+            s.desk.of = c.clone()
+            s.dialog = to
+            cmds.focus_sel("[role=dialog]")
+            return true
+        }
+    }
+    false
+}
+
+priv fn fetch_models(mut s: State, mut cmds: web.Cmds<Msg>) {
+    s.desk.pick.busy = true
+    if s.desk.pick.inside && s.editing_channel == 0 {
+        let f = s.channel_form
+        let body = "{\"type\":${f.kind},\"key\":${json_text(f.key.trim())},\"base_url\":${json_text(f.base_url.trim())}}"
+        send(mut s, .FetchModels(true), "POST", "/api/channel/fetch_models", body, mut cmds)
+    } else {
+        let id = if s.desk.pick.inside { s.editing_channel } else { s.desk.of.id }
+        send(mut s, .FetchModels(s.desk.pick.inside), "GET", "/api/channel/fetch_models/$id", "", mut cmds)
+    }
+}
+
+/// Closes the test dialog; what is still on its way no longer counts.
+priv fn leave_tests(mut s: State) {
+    if s.toast.going { s.toast.text = "" }
+    s.desk.trial = Trial { turn: s.desk.trial.turn + 1 }
+}
+
+priv fn test_model(mut s: State, i: u64, mut cmds: web.Cmds<Msg>) {
+    let t = s.desk.trial.clone()
+    if i >= t.models.len() || t.models[i].state == TestState.Going { return }
+    s.desk.trial.models[i].state = .Going
+    if s.desk.trial.why == .Some(i) { s.desk.trial.why = .None }
+    let end = ENDS[t.end.to_u64()].0
+    let query = "model=${web.percent_encode(t.models[i].name)}${if end.is_empty() { "" } else { "&endpoint_type=$end" }}${if t.stream && !t.is_still() { "&stream=true" } else { "" }}"
+    send(mut s, .TestModel(t.turn, i), "GET", "/api/channel/test/${s.desk.of.id}?$query", "", mut cmds)
+}
+
+/// Sends the next tests of a batch once the ones before are done, or ends the batch.
+priv fn next_tests(mut s: State, mut cmds: web.Cmds<Msg>) {
+    if s.desk.trial.total == 0 || s.desk.trial.count(.Going) > 0 { return }
+    if s.desk.trial.stopping || s.desk.trial.queue.is_empty() {
+        let t = s.desk.trial
+        let good = ("success", "${t.good}")
+        let bad = ("failed", "${t.bad}")
+        if t.good + t.bad < t.total {
+            toast(mut s, true, s.say("Batch test stopped: {{completed}}/{{total}} completed, {{success}} succeeded, {{failed}} failed", [("completed", "${t.good + t.bad}"), ("total", "${t.total}"), good, bad]), mut cmds)
+        } else if t.bad > 0 {
+            toast(mut s, false, s.say("Batch test completed: {{success}} succeeded, {{failed}} failed", [good, bad]), mut cmds)
+        } else {
+            toast(mut s, true, s.say("Batch test completed: {{count}} succeeded", [("count", "${t.good}")]), mut cmds)
+        }
+        s.desk.trial.total = 0
+        s.desk.trial.queue = []
+        s.desk.trial.stopping = false
+        for i in 0..s.desk.trial.models.len() { s.desk.trial.models[i].marked = false }
+        load(mut s, mut cmds)
+        return
+    }
+    let now: Vec<str> = []
+    while now.len() < TESTS_AT_ONCE && !s.desk.trial.queue.is_empty() { now.push(s.desk.trial.queue.remove(0) catch { _ => break }) }
+    for name in now {
+        for i in 0..s.desk.trial.models.len() { if s.desk.trial.models[i].name == name { test_model(mut s, i, mut cmds) } }
+    }
+}
+
+priv fn show_progress(mut s: State) {
+    let t = s.desk.trial
+    let done = s.say("{{completed}}/{{total}} completed", [("completed", "${t.good + t.bad}"), ("total", "${t.total}")])
+    let how = s.say("{{success}} succeeded, {{failed}} failed", [("success", "${t.good}"), ("failed", "${t.bad}")])
+    let id = if s.toast.going { s.toast.id } else { s.toast.id + 1 }
+    s.toast = Toast { id, going: true, text: if t.stopping { "Stopping batch test..." } else { "Batch testing models..." }, more: "$done · $how" }
+}
+
+priv fn tested_model(mut s: State, turn: u32, i: u64, got: TestReply, mut cmds: web.Cmds<Msg>) {
+    if turn != s.desk.trial.turn || i >= s.desk.trial.models.len() || s.dialog != Dialog.TestModels {
+        if s.route == Route.Channels { load(mut s, mut cmds) }
+        return
+    }
+    let name = s.desk.trial.models[i].name.clone()
+    let ms = (got.time * 1000.0 + 0.5).to_i64()
+    s.desk.trial.models[i] = ModelTest {
+        name: name.clone(), state: if got.success { .Fine } else { .Bad }, ms, marked: s.desk.trial.models[i].marked,
+        why: if got.success || !got.message.is_empty() { got.message.clone() } else { "Test failed" },
+    }
+    if s.desk.trial.total > 0 {
+        if got.success { s.desk.trial.good += 1 } else { s.desk.trial.bad += 1 }
+        show_progress(mut s)
+        next_tests(mut s, mut cmds)
+        return
+    }
+    let target = "Channel ${s.desk.of.name} model $name"
+    toast(mut s, got.success, s.say(if got.success { "{{target}} test succeeded" } else { "{{target}} test failed" }, [("target", target)]), mut cmds)
+    s.toast.more = if got.success { s.say("Response time: {{duration}}", [("duration", if ms < 1000 { "$ms ms" } else { "${trim_decimal(got.time, 2)} s" })]) } else { got.message.clone() }
+    load(mut s, mut cmds)
+}
+
+priv fn use_tool(mut s: State, tool: Tool, mut cmds: web.Cmds<Msg>) -> bool {
+    match tool {
+        .Kind(n) => {
+            s.desk.kind = if s.desk.kind == n { -1 } else { n }
+            s.menu = .None
+            reload_first(mut s, mut cmds)
+        }
+        .Group(i) => {
+            let name = if i == 0 || i > s.groups.len() { "" } else { s.groups[i - 1].clone() }
+            s.desk.group = if s.desk.group == name { "" } else { name }
+            s.menu = .None
+            reload_first(mut s, mut cmds)
+        }
+        .TestAll => {
+            s.menu = .None
+            send(mut s, .TestAll, "GET", "/api/channel/test", "", mut cmds)
+        }
+        .WeighAll => {
+            s.menu = .None
+            send(mut s, .WeighAll, "GET", "/api/channel/update_balance", "", mut cmds)
+        }
+        .Balance(id) => {
+            let _ = open_tool(mut s, id, .Balance, mut cmds)
+            s.desk.weighing = false
+        }
+        .Weigh => if !s.desk.weighing {
+            s.desk.weighing = true
+            send(mut s, .Weigh, "GET", "/api/channel/update_balance/${s.desk.of.id}", "", mut cmds)
+        },
+        .Copy(id) => {
+            let _ = open_tool(mut s, id, .CopyChannel, mut cmds)
+            s.desk.suffix = "_copy"
+            s.desk.reset = true
+            s.busy = false
+        }
+        .KeepUsed => s.desk.reset = !s.desk.reset,
+        .MakeCopy => {
+            cmds.prevent_default()
+            if s.busy { return false }
+            s.busy = true
+            send(mut s, .CopyChannel, "POST", "/api/channel/copy/${s.desk.of.id}?suffix=${web.percent_encode(s.desk.suffix)}&reset_balance=${s.desk.reset}", "", mut cmds)
+        }
+        .Fetch(id) => if open_tool(mut s, id, .PickModels, mut cmds) {
+            let had = clean_names(words(s.desk.of.models))
+            s.desk.pick = Pick { had: had.clone(), seen: had.clone(), picked: had }
+            s.busy = false
+            fetch_models(mut s, mut cmds)
+        },
+        .Refetch => if !s.desk.pick.busy { fetch_models(mut s, mut cmds) },
+        .FetchForm => {
+            if s.desk.pick.busy { return false }
+            if s.editing_channel == 0 && s.channel_form.key.trim().is_empty() {
+                s.channel_form.key_error = "Please enter an API key"
+                cmds.focus_sel("#channel-key")
+                return true
+            }
+            let had: Vec<str> = []
+            for c in s.channels { if c.id == s.editing_channel { had = clean_names(words(c.models)) } }
+            s.desk.pick = Pick { inside: true, compares: s.editing_channel != 0, seen: had.clone(), had }
+            read_form_models(mut s)
+            fetch_models(mut s, mut cmds)
+        }
+        .Tab(n) => s.desk.pick.tab = n,
+        .Fold(i) => {
+            let list = s.desk.pick.shelves()
+            if i >= list.len() { return false }
+            let name = list[i].name.clone()
+            if s.desk.pick.folded.contains(name) {
+                let left: Vec<str> = []
+                for one in s.desk.pick.folded { if one != name { left.push(one.clone()) } }
+                s.desk.pick.folded = left
+            } else {
+                s.desk.pick.folded.push(name)
+            }
+        }
+        .Shelf(i) => {
+            read_form_models(mut s)
+            let list = s.desk.pick.shelves()
+            if i >= list.len() { return false }
+            s.desk.pick.flip(list[i].models)
+            fill_form_models(mut s)
+        }
+        .Model(i, n) => {
+            read_form_models(mut s)
+            let list = s.desk.pick.shelves()
+            if i >= list.len() || n >= list[i].models.len() { return false }
+            s.desk.pick.flip([list[i].models[n].clone()])
+            fill_form_models(mut s)
+        }
+        .Matching => {
+            read_form_models(mut s)
+            for one in s.desk.pick.names(0) { if !s.desk.pick.picked.contains(one) { s.desk.pick.flip([one.clone()]) } }
+            fill_form_models(mut s)
+        }
+        .SaveModels => {
+            if s.busy { return false }
+            s.busy = true
+            let list = json_text(joined(s.desk.pick.picked, ","))
+            send(mut s, .SavePicked, "PUT", "/api/channel/", "{\"id\":${s.desk.of.id},\"models\":$list}", mut cmds)
+        }
+        .Test(id) => {
+            if open_tool(mut s, id, .TestModels, mut cmds) { s.desk.trial = Trial.of(s.desk.of.models, s.desk.trial.turn + 1) }
+            s.busy = false
+        }
+        .End(n) => {
+            s.menu = .None
+            s.desk.trial.end = n
+            if s.desk.trial.is_still() { s.desk.trial.stream = false }
+        }
+        .Stream => if !s.desk.trial.is_still() { s.desk.trial.stream = !s.desk.trial.stream },
+        .One(i) => if s.desk.trial.total == 0 { test_model(mut s, i, mut cmds) },
+        .Every => {
+            if s.desk.trial.total > 0 || s.desk.trial.count(.Going) > 0 { return false }
+            let names: Vec<str> = []
+            for i in s.desk.trial.found() { names.push(s.desk.trial.models[i].name.clone()) }
+            if names.is_empty() { return false }
+            s.desk.trial.total = names.len().to_i64()
+            s.desk.trial.queue = names
+            s.desk.trial.good = 0
+            s.desk.trial.bad = 0
+            s.desk.trial.stopping = false
+            show_progress(mut s)
+            next_tests(mut s, mut cmds)
+        }
+        .Stop => {
+            s.desk.trial.stopping = true
+            show_progress(mut s)
+            next_tests(mut s, mut cmds)
+        }
+        .Mark(i) => if i < s.desk.trial.models.len() { s.desk.trial.models[i].marked = !s.desk.trial.models[i].marked },
+        .MarkAll => {
+            let all = s.desk.trial.found()
+            let on = s.desk.trial.marked() < all.len().to_i64()
+            for i in all { s.desk.trial.models[i].marked = on }
+        }
+        .Unmark => for i in 0..s.desk.trial.models.len() { s.desk.trial.models[i].marked = false },
+        .Good => for i in 0..s.desk.trial.models.len() { s.desk.trial.models[i].marked = s.desk.trial.models[i].state == TestState.Fine },
+        .CopyMarked => {
+            let names: Vec<str> = []
+            for i in s.desk.trial.found() { if s.desk.trial.models[i].marked { names.push(s.desk.trial.models[i].name.clone()) } }
+            cmds.clipboard_write(joined(names, ","))
+            toast(mut s, true, "Copied to clipboard", mut cmds)
+        }
+        .AskDrop => {
+            s.desk.trial.asking = true
+            cmds.focus_sel("#confirm-delete")
+        }
+        .Why(i) => s.desk.trial.why = .Some(i),
+        .HideWhy => s.desk.trial.why = .None,
+        .CopyWhy => if s.desk.trial.why is .Some(i) {
+            cmds.clipboard_write(s.desk.trial.models[i].why)
+            toast(mut s, true, "Copied to clipboard", mut cmds)
+        },
+        .Page(n) => s.desk.trial.page = n,
+        .Size(n) => {
+            s.menu = .None
+            s.desk.trial.size = n
+            s.desk.trial.page = 1
+        }
+    }
+    true
+}
+
+/// The list inside the form shows the form's own models as chosen.
+priv fn read_form_models(mut s: State) {
+    if !s.desk.pick.inside { return }
+    s.desk.pick.picked = s.channel_form.models.clone()
+    for one in s.channel_form.models { if !s.desk.pick.seen.contains(one) { s.desk.pick.seen.push(one.clone()) } }
+}
+
+priv fn fill_form_models(mut s: State) {
+    if !s.desk.pick.inside { return }
+    s.channel_form.models = s.desk.pick.picked.clone()
+    s.channel_form.models_error = ""
 }
 
 priv fn save_channel(mut s: State, mut cmds: web.Cmds<Msg>) {
@@ -2067,6 +2370,11 @@ priv fn menu_selector(m: Menu, s_mobile: bool) -> str {
         .ChannelRow(id) => "#menu-channel-$id",
         .ChannelStatus => "#menu-channel-status",
         .ChannelSort => "#menu-sort",
+        .ChannelKind => "#menu-channel-kind",
+        .ChannelGroup => "#menu-channel-group",
+        .ChannelMore => "#menu-channel-more",
+        .TestEnd => "#endpoint-type",
+        .TestSize => "#menu-test-size",
         .LogType => "#menu-log-type",
         .AuditResult => "#menu-audit-result",
         .AuditCategory => "#menu-audit-category",
@@ -2665,6 +2973,13 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             cmds.focus_sel("#confirm-delete, #confirm-ask, #buy-balance")
         }
         .CloseDialog => {
+            if s.desk.trial.why.is_some() || s.desk.trial.asking {
+                s.desk.trial.why = .None
+                s.desk.trial.asking = false
+                s.busy = false
+                return true
+            }
+            if s.dialog == Dialog.TestModels { leave_tests(mut s) }
             if s.dialog == Dialog.Orders && s.wallet.finishing != 0 {
                 s.wallet.finishing = 0
                 s.busy = false
@@ -2709,6 +3024,14 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                 }
                 .DeleteKey(id) => send(mut s, .DropKey, "DELETE", "/api/token/$id/", "", mut cmds),
                 .DeleteChannel(id) => send(mut s, .DropChannel, "DELETE", "/api/channel/$id/", "", mut cmds),
+                .DropOff => send(mut s, .DropOff, "DELETE", "/api/channel/disabled", "", mut cmds),
+                .FixChannels => send(mut s, .FixChannels, "POST", "/api/channel/fix", "", mut cmds),
+                .TestModels => {
+                    // The question over the test dialog: whether to drop the models that failed.
+                    let list = json_text(joined(s.desk.trial.left(), ","))
+                    send(mut s, .DropFailed, "PUT", "/api/channel/", "{\"id\":${s.desk.of.id},\"models\":$list}", mut cmds)
+                }
+                .Balance | .CopyChannel | .PickModels => s.busy = false,
                 .DeleteUser(id) => ask_proof(mut s, .DeleteUser(id), mut cmds),
                 .StepCodes => ask_proof(mut s, .StepCodes, mut cmds),
                 .StepOff => if s.two.sure { ask_proof(mut s, .StepOff, mut cmds) } else { s.busy = false },
@@ -3174,6 +3497,7 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             s.busy = true
             send(mut s, .SavePrice(true), "POST", "/api/models/price", "{\"model_name\":${json_text(s.model_form.row_name)},\"reset\":true}", mut cmds)
         }
+        .Desk(tool) => return use_tool(mut s, tool, mut cmds),
         .TestChannel(id) => {
             s.menu = .None
             if s.testing > 0 { return false }
@@ -3276,6 +3600,7 @@ priv fn open_sheet(mut s: State, sheet: Sheet, mut cmds: web.Cmds<Msg>) {
             s.channel_form = ChannelForm {}
             for c in s.channels { if c.id == id { s.channel_form = channel_form_of(c) } }
             s.editing_channel = id
+            s.desk.pick = Pick {}
             cmds.focus_sel("[role=dialog]")
         }
         .PickProvider => {
@@ -3392,7 +3717,12 @@ pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool 
             } else if s.dialog == Dialog.Orders && s.wallet.finishing != 0 {
                 s.wallet.finishing = 0
                 s.busy = false
+            } else if s.desk.trial.why.is_some() || s.desk.trial.asking {
+                s.desk.trial.why = .None
+                s.desk.trial.asking = false
+                s.busy = false
             } else if s.dialog != Dialog.None {
+                if s.dialog == Dialog.TestModels { leave_tests(mut s) }
                 s.dialog = .None
                 s.busy = false
             } else if s.sheet != Sheet.None {
@@ -3417,6 +3747,9 @@ pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool 
             } else if id >= TIMER_NODES && id < TIMER_NODES + 10_000 {
                 if id != TIMER_NODES + s.sys.nodes_turn || s.route != Route.System { return false }
                 load_nodes(mut s, mut cmds)
+            } else if id >= TIMER_WEIGH && id < TIMER_WEIGH + 10_000 {
+                if id == TIMER_WEIGH + s.desk.turn { send(mut s, .WeighTask, "GET", "/api/channel/update_balance/task/${s.desk.task}", "", mut cmds) }
+                return false
             } else if id == TIMER_CLEAN {
                 if s.clean_task is .Some(t) { send(mut s, .CleanTask, "GET", "/api/system-task/${t.task_id}", "", mut cmds) }
             } else if id == TIMER_SEARCH {
@@ -3666,6 +3999,8 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
             if got.data is .Some(page) {
                 s.paging.total = page.total
                 s.channels = page.items.clone()
+                s.desk.counts = page.type_counts.clone()
+                for c in s.channels { if c.id == s.desk.of.id { s.desk.of = c.clone() } }
                 s.max_retries = page.max_retries
             } else {
                 toast(mut s, false, got.message, mut cmds)
@@ -4353,6 +4688,89 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
                 toast(mut s, false, "$name test failed: ${if got.message.is_empty() { "the channel did not answer" } else { got.message.clone() }}", mut cmds)
             }
             if s.route == Route.Channels { load(mut s, mut cmds) }
+        }
+        .TestModel(turn, i) => {
+            let got = std.json.decode<TestReply>(body) ?? TestReply { message: r.message.clone() }
+            tested_model(mut s, turn, i, got, mut cmds)
+        }
+        .DropFailed => {
+            let n = s.desk.trial.count(.Bad)
+            if worked(mut s, r, "Deleted $n failed models", mut cmds) {
+                s.desk.trial.asking = false
+                let left: Vec<ModelTest> = []
+                for one in s.desk.trial.models { if one.state != TestState.Bad { left.push(one.clone()) } }
+                s.desk.trial.models = left
+                load(mut s, mut cmds)
+            }
+        }
+        .TestAll => if worked(mut s, r, "Testing all enabled channels started. Please refresh to see results.", mut cmds) { load(mut s, mut cmds) },
+        .WeighAll => {
+            let got = (std.json.decode<WeighReply>(body) ?? WeighReply {}).data
+            if !worked(mut s, r, if got.started { "Balances are updating in the background. The list will refresh on its own." } else { "A balance update is already running" }, mut cmds) { return }
+            if got.task_id.is_empty() || got.task_id == s.desk.task { return }
+            s.desk.task = got.task_id.clone()
+            s.desk.seen = 0
+            s.desk.turn = (s.desk.turn + 1) % 10_000
+            cmds.timeout(TIMER_WEIGH + s.desk.turn, 5000)
+        }
+        .WeighTask => {
+            let got = (std.json.decode<WeighReply>(body) ?? WeighReply {}).data
+            let done = got.state ?? WeighState {}
+            let goes = got.status == "pending" || got.status == "running"
+            if goes {
+                cmds.timeout(TIMER_WEIGH + s.desk.turn, 5000)
+            } else {
+                s.desk.task = ""
+                if got.status == "succeeded" { toast(mut s, true, "All balances updated", mut cmds) } else if r.success { toast(mut s, false, "Balance update failed", mut cmds) }
+            }
+            if s.route == Route.Channels && (!goes || done.processed > s.desk.seen) { load(mut s, mut cmds) }
+            s.desk.seen = done.processed
+        }
+        .Weigh => {
+            s.desk.weighing = false
+            let got = std.json.decode<BalanceReply>(body) ?? BalanceReply {}
+            if worked(mut s, r, "Balance updated successfully", mut cmds) {
+                s.desk.of.balance = got.balance
+                s.desk.of.balance_updated_time = s.now
+                s.desk.of.balance_error = ""
+            }
+            load(mut s, mut cmds)
+        }
+        .CopyChannel => if worked(mut s, r, "Channel copied successfully", mut cmds) {
+            s.dialog = .None
+            load(mut s, mut cmds)
+        },
+        .FetchModels(inside) => {
+            // The dialog or the form may be gone, or show the other list.
+            if inside != s.desk.pick.inside || !s.desk.pick.busy { return }
+            let got = std.json.decode<ListReply>(body) ?? ListReply {}
+            s.desk.pick.busy = false
+            if inside { s.desk.pick.compares = s.editing_channel != 0 }
+            if r.success {
+                s.desk.pick.problem = ""
+                s.desk.pick.take(got.data)
+                if !inside { toast(mut s, true, "Fetched ${got.data.len()} models", mut cmds) }
+            } else {
+                s.desk.pick.fetched = []
+                s.desk.pick.problem = if r.message.is_empty() { "Failed to fetch models" } else { r.message.clone() }
+                if !inside { toast(mut s, false, s.desk.pick.problem, mut cmds) }
+            }
+        }
+        .SavePicked => if worked(mut s, r, "Models updated successfully", mut cmds) {
+            s.dialog = .None
+            load(mut s, mut cmds)
+        },
+        .DropOff => {
+            let n = (std.json.decode<CountReply>(body) ?? CountReply {}).data
+            let ok = worked(mut s, r, s.say("{{count}} disabled channel(s) deleted", [("count", "$n")]), mut cmds)
+            s.dialog = .None
+            if ok { load(mut s, mut cmds) }
+        }
+        .FixChannels => {
+            let n = (std.json.decode<FixReply>(body) ?? FixReply {}).data
+            let ok = worked(mut s, r, s.say("Channel consistency repaired: {{success}} succeeded, {{fails}} failed", [("success", "${n.success}"), ("fails", "${n.fails}")]), mut cmds)
+            s.dialog = .None
+            if ok { load(mut s, mut cmds) }
         }
         .DropChannel => {
             let ok = worked(mut s, r, "Channel deleted successfully", mut cmds)

@@ -45,7 +45,7 @@ pub fn State.preset_range(s: State, n: u64) -> (i64, i64) {
 }
 
 /// What stands before the dot in `State.columns_off` for the open page.
-pub fn State.column_page(s: State) -> str { if s.route == Route.Audit { "audit" } else { "log" } }
+pub fn State.column_page(s: State) -> str { match s.route { .Audit => "audit", .Channels => "channel", _ => "log" } }
 
 pub fn State.hides_column(s: State, page: str, name: str) -> bool { s.columns_off.contains("$page.$name") }
 
@@ -54,6 +54,8 @@ pub fn State.column_names(s: State) -> Vec<str> {
     let out: Vec<str> = []
     if s.route == Route.Audit {
         for (name, _) in AUDIT_COLUMNS { if name != "Details" { out.push(name.clone()) } }
+    } else if s.route == Route.Channels {
+        for name in CHANNEL_COLUMNS { out.push(name.clone()) }
     } else {
         let admin = s.is_admin() && !s.log.mine
         for (name, _) in LOG_COLUMNS { if name != "Time" && (admin || (name != "Channel" && name != "User")) { out.push(name.clone()) } }
