@@ -25,6 +25,7 @@ pub fn main() -> u8 {
                 set_option("kept.stripe_url", std.os.env("STRIPE_URL") ?? "")?
                 set_option("kept.everywhere", if everywhere { "1" } else { "" })?
                 set_option("kept.turnstile_url", std.os.env("TURNSTILE_URL") ?? "")?
+                return_holds()?
                 introduce(std.os.env("NODE_NAME") ?? "", std.sys.Env.hostname() ?? "localhost", match std.os.host_cpu() { .X86_64 => "amd64", .Aarch64 => "arm64" })?
                 let options = http.ServeOptions {
                     addr: if everywhere { http.ANY_ADDR } else { http.LOOPBACK },

@@ -62,6 +62,10 @@ priv fn respond(req: http.Request, path: str, web_dir: str, started: i64, rid: s
         "GET /api/rankings" => return if may_see(req, "nav.rankings") { rankings(query)? } else { forbidden() },
         "GET /api/user/epay/notify" => return payment_news(query)?,
         "POST /api/user/epay/notify" => return payment_news(std.text.from_utf8_lossy(req.body_bytes()))?,
+        "GET /api/subscription/epay/notify" => return sub_news(query)?,
+        "POST /api/subscription/epay/notify" => return sub_news(std.text.from_utf8_lossy(req.body_bytes()))?,
+        "GET /api/subscription/epay/return" => return sub_return(query)?,
+        "POST /api/subscription/epay/return" => return sub_return(std.text.from_utf8_lossy(req.body_bytes()))?,
         "POST /api/stripe/webhook" => return stripe_news(req)?,
         "POST /api/user/login" => return sign_in(req)?,
         "POST /api/user/register" => return register(req)?,
@@ -78,6 +82,11 @@ priv fn respond(req: http.Request, path: str, web_dir: str, started: i64, rid: s
     match route {
         "GET /api/audit/self" => return list_audit(query, user, true)?,
         "GET /api/audit" => return if user.role >= ROLE_ADMIN { list_audit(query, user, false)? } else { forbidden() },
+        "GET /api/subscription/plans" => return list_plans(false)?,
+        "GET /api/subscription/self" => return own_subs(user)?,
+        "PUT /api/subscription/self/preference" => return choose_payer(user, req)?,
+        "POST /api/subscription/balance/pay" => return buy_with_balance(user, req)?,
+        "POST /api/subscription/epay/pay" => return buy_with_epay(user, req)?,
         "GET /api/user/checkin" => return checkin_status(user, query)?,
         "POST /api/user/checkin" => return check_in(user)?,
         "GET /api/user/self" => return ok_data(user.json()),
@@ -131,6 +140,26 @@ priv fn respond(req: http.Request, path: str, web_dir: str, started: i64, rid: s
     if parts.len() >= 5 && parts[2] == "user" && parts[3] == "sessions" {
         let sid = parts[4]
         if route == "DELETE /api/user/sessions/$sid" || route == "POST /api/user/sessions/$sid/revoke" { return end_session(user, sid)? }
+    }
+    if parts.len() >= 4 && parts[2] == "subscription" && parts[3] == "admin" {
+        if user.role < ROLE_ADMIN { return forbidden() }
+        let id = if parts.len() >= 6 { id_of(parts[5]) } else { 0 }
+        if parts.len() >= 6 && id <= 0 { return refuse("Invalid ID") }
+        let shape = if id > 0 { route.replace("/$id", "/:id") } else { route.clone() }
+        return match shape {
+            "GET /api/subscription/admin/plans" => list_plans(true)?,
+            "POST /api/subscription/admin/plans" => save_plan(req, 0)?,
+            "PUT /api/subscription/admin/plans/:id" => save_plan(req, id)?,
+            "PATCH /api/subscription/admin/plans/:id" | "POST /api/subscription/admin/plans/:id/status" => switch_plan(req, id)?,
+            "POST /api/subscription/admin/plans/:id/subscriptions/reset" => refill(user, req, 0, id)?,
+            "POST /api/subscription/admin/bind" => grant_plan(req, 0)?,
+            "GET /api/subscription/admin/users/:id/subscriptions" => subs_of(id)?,
+            "POST /api/subscription/admin/users/:id/subscriptions" => grant_plan(req, id)?,
+            "POST /api/subscription/admin/users/:id/subscriptions/reset" => refill(user, req, id, 0)?,
+            "POST /api/subscription/admin/user_subscriptions/:id/invalidate" => end_sub(id, false)?,
+            "DELETE /api/subscription/admin/user_subscriptions/:id" | "POST /api/subscription/admin/user_subscriptions/:id/delete" => end_sub(id, true)?,
+            _ => missing(route),
+        }
     }
     if parts.len() >= 4 && (parts[2] == "system-task" || parts[2] == "system-info") {
         if user.role != ROLE_ROOT { return forbidden() }

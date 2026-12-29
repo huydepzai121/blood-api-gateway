@@ -1,0 +1,517 @@
+/// Subscriptions: plans that administrators offer, what people bought, and orders for them. A subscription holds a quota
+/// of its own that may fill up again every day, week or month, and may move its owner to another group while it lasts.
+namespace server
+
+priv const BALANCE: str = "balance"
+priv const PLAN_COLUMNS: str = "id, title, subtitle, price_amount, duration_unit, duration_value, custom_seconds, enabled, sort_order, allow_balance_pay, allow_wallet_overflow, stripe_price_id, creem_product_id, waffo_pancake_product_id, max_purchase_per_user, upgrade_group, downgrade_group, total_amount, quota_reset_period, quota_reset_custom_seconds, created_at, updated_at"
+priv const SUB_COLUMNS: str = "id, user_id, plan_id, amount_total, amount_used, start_time, end_time, status, source, last_reset_time, next_reset_time, upgrade_group, prev_user_group, downgrade_group, allow_wallet_overflow, created_at, updated_at"
+
+@derive(sql.Row)
+pub struct Plan {
+    id: i64 = 0, title: str = "", subtitle: str = "", price_amount: f64 = 0.0, duration_unit: str = "month", duration_value: i64 = 1,
+    custom_seconds: i64 = 0, enabled: bool = false, sort_order: i64 = 0, allow_balance_pay: bool = true, allow_wallet_overflow: bool = true,
+    stripe_price_id: str = "", creem_product_id: str = "", waffo_pancake_product_id: str = "", max_purchase_per_user: i64 = 0,
+    upgrade_group: str = "", downgrade_group: str = "", total_amount: i64 = 0, quota_reset_period: str = "never",
+    quota_reset_custom_seconds: i64 = 0, created_at: i64 = 0, updated_at: i64 = 0,
+}
+
+@derive(sql.Row)
+pub struct Sub {
+    id: i64, user_id: i64, plan_id: i64, amount_total: i64, amount_used: i64, start_time: i64, end_time: i64, status: str, source: str,
+    last_reset_time: i64, next_reset_time: i64, upgrade_group: str, prev_user_group: str, downgrade_group: str,
+    allow_wallet_overflow: bool, created_at: i64, updated_at: i64,
+}
+
+priv fn Plan.json(p: Plan) -> str {
+    let out = "{\"id\":${p.id},\"title\":${jstr(p.title)},\"subtitle\":${jstr(p.subtitle)},\"price_amount\":${jnum(p.price_amount)},\"currency\":\"USD\","
+    out.push("\"duration_unit\":${jstr(p.duration_unit)},\"duration_value\":${p.duration_value},\"custom_seconds\":${p.custom_seconds},\"enabled\":${p.enabled},")
+    out.push("\"sort_order\":${p.sort_order},\"allow_balance_pay\":${p.allow_balance_pay},\"allow_wallet_overflow\":${p.allow_wallet_overflow},")
+    out.push("\"stripe_price_id\":${jstr(p.stripe_price_id)},\"creem_product_id\":${jstr(p.creem_product_id)},\"waffo_pancake_product_id\":${jstr(p.waffo_pancake_product_id)},")
+    out.push("\"max_purchase_per_user\":${p.max_purchase_per_user},\"upgrade_group\":${jstr(p.upgrade_group)},\"downgrade_group\":${jstr(p.downgrade_group)},")
+    out.push("\"total_amount\":${p.total_amount},\"quota_reset_period\":${jstr(p.quota_reset_period)},\"quota_reset_custom_seconds\":${p.quota_reset_custom_seconds},")
+    out.push("\"created_at\":${p.created_at},\"updated_at\":${p.updated_at}}")
+    out
+}
+
+priv fn Sub.json(s: Sub) -> str {
+    let out = "{\"subscription\":{\"id\":${s.id},\"user_id\":${s.user_id},\"plan_id\":${s.plan_id},\"amount_total\":${s.amount_total},\"amount_used\":${s.amount_used},"
+    out.push("\"start_time\":${s.start_time},\"end_time\":${s.end_time},\"status\":${jstr(s.status)},\"source\":${jstr(s.source)},")
+    out.push("\"last_reset_time\":${s.last_reset_time},\"next_reset_time\":${s.next_reset_time},\"upgrade_group\":${jstr(s.upgrade_group)},")
+    out.push("\"prev_user_group\":${jstr(s.prev_user_group)},\"downgrade_group\":${jstr(s.downgrade_group)},\"allow_wallet_overflow\":${s.allow_wallet_overflow},")
+    out.push("\"created_at\":${s.created_at},\"updated_at\":${s.updated_at}}}")
+    out
+}
+
+// ── Time ─────────────────────────────────────────────────────────────────────
+
+priv const DAY_S: i64 = 86_400
+
+priv fn date_at(at: i64) -> std.time.Date { std.time.utc(std.time.Timestamp { ns: at * 1_000_000_000 }).date }
+
+/// The same day and hour `n` months on. A day that the month lacks runs into the next one, as in the original.
+priv fn months_on(at: i64, n: i64) -> i64 {
+    let day = std.time.days_from_civil(date_at(at))
+    let first = std.time.civil_from_days(day - ((std.num.parse_i64(std.time.format_civil(std.time.utc(std.time.Timestamp { ns: at * 1_000_000_000 }), "%d")) ?? 1) - 1))
+    let into = day - std.time.days_from_civil(first)
+    (std.time.days_from_civil(std.time.add_months(first, n)) + into) * DAY_S + at % DAY_S
+}
+
+/// When a subscription that starts at `from` ends, or none when the plan has no sensible length.
+priv fn Plan.end_from(p: Plan, from: i64) -> Option<i64> {
+    if p.duration_unit != "custom" && p.duration_value <= 0 { return .None }
+    // Ten centuries are enough, and keep the clock's arithmetic from overflowing.
+    let end = match p.duration_unit {
+        "year" => if p.duration_value > 1000 { 0 } else { months_on(from, p.duration_value * 12) },
+        "month" => if p.duration_value > 12_000 { 0 } else { months_on(from, p.duration_value) },
+        "day" => if p.duration_value > 365_000 { 0 } else { from + p.duration_value * DAY_S },
+        "hour" => if p.duration_value > 8_760_000 { 0 } else { from + p.duration_value * 3600 },
+        "custom" => if p.custom_seconds > 31_536_000_000 { 0 } else { from + p.custom_seconds },
+        _ => 0,
+    }
+    if end > from { .Some(end) } else { .None }
+}
+
+/// When the quota fills up next after `from`, or 0 when it never does before `end`.
+priv fn Plan.next_reset(p: Plan, from: i64, end: i64) -> i64 {
+    let today = from - from % DAY_S
+    let next = match p.quota_reset_period {
+        "daily" => today + DAY_S,
+        // 1970-01-01 was a Thursday; the week starts on Monday.
+        "weekly" => today + (7 - (today / DAY_S + 3) % 7) * DAY_S,
+        "monthly" => {
+            let day = std.num.parse_i64(std.time.format_civil(std.time.utc(std.time.Timestamp { ns: from * 1_000_000_000 }), "%d")) ?? 1
+            months_on(today - (day - 1) * DAY_S, 1)
+        },
+        "custom" => if p.quota_reset_custom_seconds > 0 && p.quota_reset_custom_seconds < 31_536_000_000 { from + p.quota_reset_custom_seconds } else { 0 },
+        _ => 0,
+    }
+    if end > 0 && next > end { 0 } else { next }
+}
+
+priv fn reset_period(text: str) -> str {
+    let t = text.trim()
+    match t { "daily" | "weekly" | "monthly" | "custom" => t.clone(), _ => "never" }
+}
+
+test "when subscriptions end and fill up" {
+    let at: i64 = 1_798_509_600 // Tuesday 2026-12-29 02:00
+    assert (Plan { duration_unit: "month", duration_value: 1 }.end_from(at) ?? 0) == at + 31 * DAY_S
+    assert (Plan { duration_unit: "year", duration_value: 1 }.end_from(at) ?? 0) == at + 365 * DAY_S
+    // 31 January and one month is 3 March.
+    assert (Plan { duration_unit: "month", duration_value: 1 }.end_from(1_801_353_600) ?? 0) == 1_801_353_600 + 31 * DAY_S
+    assert (Plan { duration_unit: "custom", custom_seconds: 90 }.end_from(at) ?? 0) == at + 90
+    assert Plan { duration_unit: "custom" }.end_from(at) is .None
+    assert Plan { duration_unit: "day", duration_value: 0 }.end_from(at) is .None
+    let today = at - 7200
+    assert Plan { quota_reset_period: "daily" }.next_reset(at, 0) == today + DAY_S
+    assert Plan { quota_reset_period: "weekly" }.next_reset(at, 0) == today + 6 * DAY_S
+    assert Plan { quota_reset_period: "weekly" }.next_reset(today + 6 * DAY_S, 0) == today + 13 * DAY_S
+    assert Plan { quota_reset_period: "monthly" }.next_reset(at, 0) == today + 3 * DAY_S
+    assert Plan { quota_reset_period: "monthly" }.next_reset(at, today + DAY_S) == 0
+    assert Plan { quota_reset_period: "custom", quota_reset_custom_seconds: 60 }.next_reset(at, 0) == at + 60
+    assert Plan {}.next_reset(at, 0) == 0
+}
+
+// ── Reading ──────────────────────────────────────────────────────────────────
+
+pub fn Plan.find(id: i64) -> Option<Plan> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${sql.unsafe_raw(PLAN_COLUMNS)} FROM subscription_plans WHERE id = $id".query_opt<Plan>()?
+}
+
+/// Plans as the console lists them: all of them, or only those on offer.
+pub fn list_plans(all: bool) -> http.Response needs { sql.Db } fails { sql.Error } {
+    if !all && !agreed() { return ok_data("[]") }
+    let rows = sql"SELECT ${sql.unsafe_raw(PLAN_COLUMNS)} FROM subscription_plans WHERE enabled OR $all ORDER BY sort_order DESC, id DESC".query_as<Plan>()?
+    let out: Vec<str> = []
+    for p in rows { out.push("{\"plan\":${p.json()}}") }
+    ok_data(jlist(out))
+}
+
+priv fn subs_json(user_id: i64, active: bool) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = if active { now_s() } else { 0 }
+    let rows = sql"SELECT ${sql.unsafe_raw(SUB_COLUMNS)} FROM user_subscriptions WHERE user_id = $user_id AND ($now = 0 OR (status = 'active' AND end_time > $now)) ORDER BY end_time DESC, id DESC".query_as<Sub>()?
+    let out: Vec<str> = []
+    for s in rows { out.push(s.json()) }
+    jlist(out)
+}
+
+@derive(std.Json)
+priv struct PayChoice { billing_preference: str = "" }
+
+priv fn known_choice(text: str) -> str {
+    let t = text.trim()
+    match t { "subscription_first" | "wallet_first" | "subscription_only" | "wallet_only" => t.clone(), _ => "subscription_first" }
+}
+
+/// `GET /api/subscription/self`
+pub fn own_subs(me: User) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let choice = known_choice((std.json.decode<PayChoice>(me.setting) ?? PayChoice {}).billing_preference)
+    ok_data("{\"billing_preference\":${jstr(choice)},\"subscriptions\":${subs_json(me.id, true)?},\"all_subscriptions\":${subs_json(me.id, false)?}}")
+}
+
+/// `PUT /api/subscription/self/preference`: what requests are paid with first.
+pub fn choose_payer(me: User, req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let f = std.json.decode_bytes<PayChoice>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    let choice = known_choice(f.billing_preference)
+    let _ = sql"UPDATE users SET setting = json_set(CASE WHEN setting = '' THEN '{}' ELSE setting END, '$$.billing_preference', $choice) WHERE id = ${me.id}".exec()?
+    ok_data("{\"billing_preference\":${jstr(choice)}}")
+}
+
+// ── Plans, for administrators ────────────────────────────────────────────────
+
+@derive(std.Json)
+priv struct PlanForm {
+    title: str = "", subtitle: str = "", price_amount: f64 = 0.0, duration_unit: str = "", duration_value: i64 = 0, custom_seconds: i64 = 0,
+    enabled: bool = false, sort_order: i64 = 0, allow_balance_pay: Option<bool> = .None, allow_wallet_overflow: Option<bool> = .None,
+    stripe_price_id: str = "", creem_product_id: str = "", waffo_pancake_product_id: str = "", max_purchase_per_user: i64 = 0,
+    upgrade_group: str = "", downgrade_group: str = "", total_amount: i64 = 0, quota_reset_period: str = "", quota_reset_custom_seconds: i64 = 0,
+}
+
+@derive(std.Json)
+priv struct PlanBody { plan: PlanForm = PlanForm {} }
+
+priv fn is_group(name: str) -> bool needs { sql.Db } {
+    for g in all_groups() { if g.name == name { return true } }
+    false
+}
+
+/// Creates a plan, or changes plan `id` when it is not 0.
+pub fn save_plan(req: http.Request, id: i64) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if !agreed() { return refuse(NOT_AGREED) }
+    let f = (std.json.decode_bytes<PlanBody>(req.body_bytes()) ?? return refuse("Invalid parameters")).plan
+    if f.title.trim().is_empty() { return refuse("Subscription plan title cannot be empty") }
+    if f.price_amount < 0.0 { return refuse("Price cannot be negative") }
+    if f.price_amount > 9999.0 { return refuse("Price cannot exceed 9999") }
+    if f.max_purchase_per_user < 0 { return refuse("Purchase limit cannot be negative") }
+    if f.total_amount < 0 { return refuse("Total quota cannot be negative") }
+    let up = f.upgrade_group.trim().clone()
+    let down = f.downgrade_group.trim().clone()
+    if !up.is_empty() && !is_group(up) { return refuse("Upgrade group does not exist") }
+    if !down.is_empty() && !is_group(down) { return refuse("Downgrade group does not exist") }
+    let period = reset_period(f.quota_reset_period)
+    if period == "custom" && f.quota_reset_custom_seconds <= 0 { return refuse("Custom reset cycle must be greater than 0 seconds") }
+    let unit = if f.duration_unit.is_empty() { "month" } else { f.duration_unit.clone() }
+    let long = if f.duration_value <= 0 && unit != "custom" { 1 } else { f.duration_value }
+    let now = now_s()
+    if id > 0 {
+        let old = Plan.find(id)? ?? return ok_empty()
+        let pay = f.allow_balance_pay ?? old.allow_balance_pay
+        let over = f.allow_wallet_overflow ?? old.allow_wallet_overflow
+        let _ = sql"UPDATE subscription_plans SET title = ${f.title}, subtitle = ${f.subtitle}, price_amount = ${f.price_amount}, duration_unit = $unit, duration_value = $long, custom_seconds = ${f.custom_seconds}, enabled = ${f.enabled}, sort_order = ${f.sort_order}, allow_balance_pay = $pay, allow_wallet_overflow = $over, stripe_price_id = ${f.stripe_price_id}, creem_product_id = ${f.creem_product_id}, waffo_pancake_product_id = ${f.waffo_pancake_product_id}, max_purchase_per_user = ${f.max_purchase_per_user}, upgrade_group = $up, downgrade_group = $down, total_amount = ${f.total_amount}, quota_reset_period = $period, quota_reset_custom_seconds = ${f.quota_reset_custom_seconds}, updated_at = $now WHERE id = $id".exec()?
+        return ok_empty()
+    }
+    let made = sql"INSERT INTO subscription_plans(title, subtitle, price_amount, duration_unit, duration_value, custom_seconds, enabled, sort_order, allow_balance_pay, allow_wallet_overflow, stripe_price_id, creem_product_id, waffo_pancake_product_id, max_purchase_per_user, upgrade_group, downgrade_group, total_amount, quota_reset_period, quota_reset_custom_seconds, created_at, updated_at) VALUES(${f.title}, ${f.subtitle}, ${f.price_amount}, $unit, $long, ${f.custom_seconds}, ${f.enabled}, ${f.sort_order}, ${f.allow_balance_pay ?? true}, ${f.allow_wallet_overflow ?? true}, ${f.stripe_price_id}, ${f.creem_product_id}, ${f.waffo_pancake_product_id}, ${f.max_purchase_per_user}, $up, $down, ${f.total_amount}, $period, ${f.quota_reset_custom_seconds}, $now, $now) RETURNING ${sql.unsafe_raw(PLAN_COLUMNS)}".query_one<Plan>()?
+    ok_data(made.json())
+}
+
+@derive(std.Json)
+priv struct SwitchForm { enabled: Option<bool> = .None }
+
+pub fn switch_plan(req: http.Request, id: i64) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if !agreed() { return refuse(NOT_AGREED) }
+    let on = (std.json.decode_bytes<SwitchForm>(req.body_bytes()) ?? SwitchForm {}).enabled ?? return refuse("Invalid parameters")
+    let _ = sql"UPDATE subscription_plans SET enabled = $on, updated_at = ${now_s()} WHERE id = $id".exec()?
+    ok_empty()
+}
+
+// ── Giving, ending and refilling subscriptions ───────────────────────────────
+
+priv const LIMIT_REACHED: str = "Purchase limit for this plan has been reached"
+
+/// Gives the plan to a person inside a transaction. The error says why it can't be given.
+priv fn give_plan(mut tx: sql.Tx, p: Plan, user_id: i64, source: str, now: i64) -> Result<bool, str> needs { sql.Db } fails { sql.Error } {
+    if p.max_purchase_per_user > 0 {
+        let had = tx.query_one<Tally>(sql"SELECT count(*) AS n FROM user_subscriptions WHERE user_id = $user_id AND plan_id = ${p.id}")?.n
+        if had >= p.max_purchase_per_user { return .Err(LIMIT_REACHED) }
+    }
+    let .Some(end) = p.end_from(now) else { return .Err("The duration of this plan is not valid") }
+    let .Some(who) = tx.query_opt<GroupRow>(sql"SELECT \"group\" AS grp FROM users WHERE id = $user_id")? else { return .Err("User does not exist") }
+    let next = p.next_reset(now, end)
+    let last = if next > 0 { now } else { 0 }
+    let moves = !p.upgrade_group.is_empty() && p.upgrade_group != who.grp
+    let was = if moves { who.grp.clone() } else { "" }
+    if moves { let _ = tx.exec(sql"UPDATE users SET \"group\" = ${p.upgrade_group} WHERE id = $user_id")? }
+    let _ = tx.exec(sql"INSERT INTO user_subscriptions(user_id, plan_id, amount_total, amount_used, start_time, end_time, status, source, last_reset_time, next_reset_time, upgrade_group, prev_user_group, downgrade_group, allow_wallet_overflow, created_at, updated_at) VALUES($user_id, ${p.id}, ${p.total_amount}, 0, $now, $end, 'active', $source, $last, $next, ${p.upgrade_group}, $was, ${p.downgrade_group}, ${p.allow_wallet_overflow}, $now, $now)")?
+    .Ok(moves)
+}
+
+@derive(sql.Row)
+priv struct Tally { n: i64 }
+
+@derive(sql.Row)
+priv struct GroupRow { grp: str }
+
+/// The group a person falls back to when `s` ends, or "" when the group stays.
+priv fn group_after(mut tx: sql.Tx, s: Sub, now: i64) -> str needs { sql.Db } fails { sql.Error } {
+    if s.downgrade_group.is_empty() && s.upgrade_group.is_empty() { return "" }
+    let others = tx.query_one<Tally>(sql"SELECT count(*) AS n FROM user_subscriptions WHERE user_id = ${s.user_id} AND status = 'active' AND end_time > $now AND id <> ${s.id} AND upgrade_group <> ''")?.n
+    if others > 0 { return "" }
+    let .Some(who) = tx.query_opt<GroupRow>(sql"SELECT \"group\" AS grp FROM users WHERE id = ${s.user_id}")? else { return "" }
+    let to = if !s.downgrade_group.is_empty() { s.downgrade_group.clone() } else if who.grp == s.upgrade_group { s.prev_user_group.clone() } else { "" }
+    if to.is_empty() || to == who.grp { return "" }
+    let _ = tx.exec(sql"UPDATE users SET \"group\" = $to WHERE id = ${s.user_id}")?
+    to
+}
+
+/// Answers a change that may have moved the person to another group.
+priv fn changed(sentence: str, group: str) -> http.Response {
+    if group.is_empty() { return ok_empty() }
+    ok_data("{\"message\":${jstr("$sentence $group")},\"message_key\":${jstr("$sentence {{group}}")},\"message_params\":{\"group\":${jstr(group)}}}")
+}
+
+@derive(std.Json)
+priv struct SubForm { user_id: i64 = 0, plan_id: i64 = 0, advance_reset_time: bool = true }
+
+/// Gives a plan without payment. `user_id` is 0 when the body names the person.
+pub fn grant_plan(req: http.Request, user_id: i64) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if !agreed() { return refuse(NOT_AGREED) }
+    let f = std.json.decode_bytes<SubForm>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    let who = if user_id > 0 { user_id } else { f.user_id }
+    if who <= 0 || f.plan_id <= 0 { return refuse("Invalid parameters") }
+    let .Some(p) = Plan.find(f.plan_id)? else { return refuse("Subscription plan does not exist") }
+    let now = now_s()
+    match sql.tx_write<Result<bool, str>>({ mut tx: sql.Tx => give_plan(mut tx, p, who, "admin", now)? })? {
+        .Ok(moved) => changed("User group will be upgraded to", if moved { p.upgrade_group } else { "" }),
+        .Err(why) => refuse(why),
+    }
+}
+
+/// Ends a subscription at once, or removes it altogether.
+pub fn end_sub(id: i64, gone: bool) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if id <= 0 { return refuse("Invalid subscription ID") }
+    let now = now_s()
+    let left = sql.tx_write<Option<str>>({ mut tx: sql.Tx =>
+        match tx.query_opt<Sub>(sql"SELECT ${sql.unsafe_raw(SUB_COLUMNS)} FROM user_subscriptions WHERE id = $id")? {
+            .None => .None,
+            .Some(s) => {
+                let _ = if gone { tx.exec(sql"DELETE FROM user_subscriptions WHERE id = $id")? } else { tx.exec(sql"UPDATE user_subscriptions SET status = 'cancelled', end_time = $now, updated_at = $now WHERE id = $id")? }
+                .Some(group_after(mut tx, s, now)?)
+            }
+        }
+    })?
+    let .Some(group) = left else { return refuse("Subscription does not exist") }
+    changed("User group will be reverted to", group)
+}
+
+/// Refills the running subscriptions of a plan: of one person, or of everyone when `user_id` is 0.
+pub fn refill(me: User, req: http.Request, user_id: i64, plan_id: i64) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let f = std.json.decode_bytes<SubForm>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    let id = if plan_id > 0 { plan_id } else { f.plan_id }
+    if id <= 0 { return refuse("Invalid parameters") }
+    let .Some(p) = Plan.find(id)? else { return refuse("Subscription plan does not exist") }
+    let now = now_s()
+    let push_on = f.advance_reset_time
+    let rows = sql.tx_write<Vec<Sub>>({ mut tx: sql.Tx =>
+        let rows = tx.query_as<Sub>(sql"SELECT ${sql.unsafe_raw(SUB_COLUMNS)} FROM user_subscriptions WHERE plan_id = $id AND ($user_id = 0 OR user_id = $user_id) AND status = 'active' AND end_time > $now ORDER BY user_id, end_time, id")?
+        for s in rows {
+            let next = if push_on { p.next_reset(now, s.end_time) } else { s.next_reset_time }
+            let last = if !push_on { s.last_reset_time } else if next > 0 { now } else { 0 }
+            let _ = tx.exec(sql"UPDATE user_subscriptions SET amount_used = 0, next_reset_time = $next, last_reset_time = $last, updated_at = $now WHERE id = ${s.id}")?
+        }
+        rows
+    })?
+    if user_id > 0 && rows.is_empty() { return refuse("This user has no active subscription to this plan") }
+    let people: Vec<i64> = []
+    for s in rows { if !people.contains(s.user_id) { people.push(s.user_id) } }
+    let about = "{\"op\":{\"action\":\"subscription.user_quota_reset\",\"params\":{\"plan_id\":$id,\"plan_title\":${jstr(p.title)}}},\"admin_info\":{\"admin_id\":${me.id},\"admin_username\":${jstr(me.username)}}}"
+    for who in people {
+        if User.find(who) is .Some(u) { note(u, LOG_MANAGE, "Administrator reset the quota of subscription plan ${p.title} (ID: $id)", about)? }
+    }
+    ok_data("{\"plan_id\":$id,\"matched_count\":${rows.len()},\"reset_count\":${rows.len()},\"user_count\":${people.len()},\"advance_reset_time\":$push_on}")
+}
+
+pub fn subs_of(user_id: i64) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if user_id <= 0 { return refuse("Invalid user ID") }
+    ok_data(subs_json(user_id, false)?)
+}
+
+// ── The clock's work ─────────────────────────────────────────────────────────
+
+/// Refills `s` if its time has come, and returns how it stands now.
+priv fn refill_due(mut tx: sql.Tx, s: Sub, now: i64) -> Sub needs { sql.Db } fails { sql.Error } {
+    let out = s.clone()
+    if s.next_reset_time > now { return out }
+    let .Some(p) = tx.query_opt<Plan>(sql"SELECT ${sql.unsafe_raw(PLAN_COLUMNS)} FROM subscription_plans WHERE id = ${s.plan_id}")? else { return out }
+    if p.quota_reset_period == "never" { return out }
+    let from = if s.last_reset_time > 0 { s.last_reset_time } else { s.start_time }
+    let next = p.next_reset(from, s.end_time)
+    let steps: i64 = 0
+    // A short cycle after a long pause is skipped over in one step.
+    if p.quota_reset_period == "custom" && next > 0 && next <= now {
+        steps = 1
+        from += (now - from) / p.quota_reset_custom_seconds * p.quota_reset_custom_seconds
+        next = p.next_reset(from, s.end_time)
+    }
+    while next > 0 && next <= now { steps += 1; from = next; next = p.next_reset(from, s.end_time) }
+    if steps == 0 && !(s.next_reset_time == 0 && next > 0) { return out }
+    if steps > 0 { out.amount_used = 0 }
+    out.last_reset_time = from
+    out.next_reset_time = next
+    let _ = tx.exec(sql"UPDATE user_subscriptions SET amount_used = ${out.amount_used}, last_reset_time = $from, next_reset_time = $next, updated_at = $now WHERE id = ${s.id}")?
+    out
+}
+
+/// Ends the subscriptions whose time is up and refills those that are due. Cheap when there is nothing to do.
+pub fn tend_subs() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_s()
+    let over = sql"SELECT DISTINCT user_id AS n FROM user_subscriptions WHERE status = 'active' AND end_time <= $now LIMIT 200".query_as<Tally>()?
+    for t in over {
+        let who = t.n
+        let _ = sql.tx_write<i64>({ mut tx: sql.Tx =>
+            let _ = tx.exec(sql"UPDATE user_subscriptions SET status = 'expired', updated_at = $now WHERE user_id = $who AND status = 'active' AND end_time <= $now")?
+            // The last one to end decides the group.
+            if tx.query_opt<Sub>(sql"SELECT ${sql.unsafe_raw(SUB_COLUMNS)} FROM user_subscriptions WHERE user_id = $who AND status = 'expired' AND (downgrade_group <> '' OR upgrade_group <> '') ORDER BY end_time DESC, id DESC LIMIT 1")? is .Some(s) {
+                let _ = group_after(mut tx, s, now)?
+            }
+            0
+        })?
+    }
+    let due = sql"SELECT ${sql.unsafe_raw(SUB_COLUMNS)} FROM user_subscriptions WHERE status = 'active' AND next_reset_time > 0 AND next_reset_time <= $now LIMIT 200".query_as<Sub>()?
+    for s in due { let _ = sql.tx_write<Sub>({ mut tx: sql.Tx => refill_due(mut tx, s, now)? })? }
+}
+
+// ── Buying ───────────────────────────────────────────────────────────────────
+
+@derive(std.Json)
+priv struct PlanPay { plan_id: i64 = 0, payment_method: str = "" }
+
+/// The plan a person wants to pay for from outside, or why they can't.
+priv fn plan_on_sale(me: User, id: i64) -> Result<Plan, str> needs { sql.Db } fails { sql.Error } {
+    let .Some(p) = Plan.find(id)? else { return .Err("Subscription plan does not exist") }
+    if !p.enabled { return .Err("Subscription plan is not enabled") }
+    if p.max_purchase_per_user > 0 {
+        let had = sql"SELECT count(*) FROM user_subscriptions WHERE user_id = ${me.id} AND plan_id = $id".scalar<i64>()?
+        if had >= p.max_purchase_per_user { return .Err(LIMIT_REACHED) }
+    }
+    .Ok(p)
+}
+
+/// `POST /api/subscription/balance/pay`: buys a plan with the wallet.
+pub fn buy_with_balance(me: User, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if !agreed() { return refuse(NOT_AGREED) }
+    let f = std.json.decode_bytes<PlanPay>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    if f.plan_id <= 0 { return refuse("Invalid parameters") }
+    let p = match plan_on_sale(me, f.plan_id)? { .Ok(p) => p, .Err(why) => return refuse(why) }
+    if !p.allow_balance_pay { return refuse("This plan does not allow balance redemption") }
+    let exact = p.price_amount * QUOTA_PER_UNIT.to_f64()
+    // Rounded up, without charging a unit for what a fraction in binary leaves over.
+    let cost = (exact + 0.999999).to_i64()
+    let now = now_s()
+    let trade_no = "SUBBALUSR${me.id}NO${random_text(6)}${std.time.wall_ns()}"
+    let problem = sql.tx_write<Option<str>>({ mut tx: sql.Tx =>
+        let paid = cost == 0 || tx.exec(sql"UPDATE users SET quota = quota - $cost WHERE id = ${me.id} AND quota >= $cost")? == 1
+        if !paid { .Some("Insufficient balance") } else {
+            match give_plan(mut tx, p, me.id, BALANCE, now)? {
+                .Err(why) => {
+                    if cost > 0 { let _ = tx.exec(sql"UPDATE users SET quota = quota + $cost WHERE id = ${me.id}")? }
+                    .Some(why)
+                },
+                .Ok(_) => {
+                    let _ = tx.exec(sql"INSERT INTO subscription_orders(user_id, plan_id, money, trade_no, payment_method, payment_provider, status, create_time, complete_time) VALUES(${me.id}, ${p.id}, ${p.price_amount}, $trade_no, $BALANCE, $BALANCE, $PAID, $now, $now)")?
+                    .None
+                },
+            }
+        }
+    })?
+    if problem is .Some(why) { return refuse(why) }
+    note(me, LOG_TOPUP, "Subscription purchased with balance, plan: ${p.title}, payment amount: ${std.text.fmt_f64_fixed(p.price_amount, 2)}, quota deducted: $cost", "")?
+    ok_empty()
+}
+
+/// `POST /api/subscription/epay/pay`: writes the order down and answers the signed form for the gateway.
+pub fn buy_with_epay(me: User, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if !agreed() { return refuse(NOT_AGREED) }
+    let f = std.json.decode_bytes<PlanPay>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    if f.plan_id <= 0 { return refuse("Invalid parameters") }
+    let p = match plan_on_sale(me, f.plan_id)? { .Ok(p) => p, .Err(why) => return refuse(why) }
+    if p.price_amount < 0.01 { return refuse("Plan amount is too low") }
+    if !ways_to_pay().contains(f.payment_method) { return refuse("Payment method does not exist") }
+    let .Some(g) = gateway() else { return refuse("Payment information has not been configured by administrator") }
+    let now = now_s()
+    let trade_no = "SUBUSR${me.id}NO${random_text(6)}$now"
+    let back = trimmed_base(setting("CustomCallbackAddress"))
+    let callback = if back.is_empty() { trimmed_base(setting("ServerAddress")) } else { back }
+    let money = std.text.fmt_f64_fixed(p.price_amount, 2)
+    let .Some(form) = epay_form(g, "SUB:${p.title}", money, trade_no, f.payment_method, "$callback/api/subscription/epay/notify", "$callback/api/subscription/epay/return") else { return refuse("Failed to start payment") }
+    let _ = sql"INSERT INTO subscription_orders(user_id, plan_id, money, trade_no, payment_method, payment_provider, status, create_time) VALUES(${me.id}, ${p.id}, ${p.price_amount}, $trade_no, ${f.payment_method}, $EPAY, $UNPAID, $now)".exec()?
+    json_reply(200, form)
+}
+
+/// `POST /api/subscription/stripe/pay`: asks Stripe for a checkout page for the plan's price.
+pub fn plan_stripe_sub(req: http.Request, rid: str) -> Planned needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(me) = current_user(req) else { return .Refuse(unauthorized("Sign in to continue")) }
+    if !agreed() { return .Refuse(refuse(NOT_AGREED)) }
+    let f = std.json.decode_bytes<PlanPay>(req.body_bytes()) ?? return .Refuse(refuse("Invalid parameters"))
+    if f.plan_id <= 0 { return .Refuse(refuse("Invalid parameters")) }
+    let p = match plan_on_sale(me, f.plan_id)? { .Ok(p) => p, .Err(why) => return .Refuse(refuse(why)) }
+    if p.stripe_price_id.is_empty() { return .Refuse(refuse("StripePriceId is not configured for this plan")) }
+    let key = setting("StripeApiSecret").trim().clone()
+    if !key.starts_with("sk_") && !key.starts_with("rk_") { return .Refuse(refuse("Stripe is not configured or key is invalid")) }
+    if setting("StripeWebhookSecret").trim().is_empty() { return .Refuse(refuse("Stripe webhook is not configured")) }
+    let .Some(call) = sub_checkout_call(me, p.stripe_price_id) else { return .Refuse(pay_error("Failed to start payment")) }
+    .Send { flight: Flight.for_errand(Errand { step: .Checkout, user_id: me.id, plan_id: p.id }, rid), upstream: call }
+}
+
+/// Files the order once Stripe has made the checkout page.
+pub fn file_stripe_sub(me: User, plan_id: i64, trade_no: str, link: str) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(p) = Plan.find(plan_id)? else { return pay_error("Failed to create order") }
+    let _ = sql"INSERT INTO subscription_orders(user_id, plan_id, money, trade_no, payment_method, payment_provider, status, create_time) VALUES(${me.id}, $plan_id, ${p.price_amount}, $trade_no, $STRIPE, $STRIPE, $UNPAID, ${now_s()})".exec()?
+    json_reply(200, "{\"data\":{\"pay_link\":${jstr(link)}},\"message\":\"success\"}")
+}
+
+@derive(sql.Row)
+priv struct PlanOrder { id: i64, user_id: i64, plan_id: i64, money: f64, payment_method: str, payment_provider: str, status: str, create_time: i64 }
+
+pub enum SubPaid { NotMine, Given, Already, Refused(str) }
+
+/// Marks a plan's order paid and gives the plan in one transaction, so it happens once or not at all.
+pub fn settle_sub_order(trade_no: str, method: str, provider: str) -> SubPaid needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_s()
+    let (end, found) = sql.tx_write<(SubPaid, Option<PlanOrder>)>({ mut tx: sql.Tx =>
+        match tx.query_opt<PlanOrder>(sql"SELECT id, user_id, plan_id, money, payment_method, payment_provider, status, create_time FROM subscription_orders WHERE trade_no = $trade_no")? {
+            .None => (.NotMine, .None),
+            .Some(o) => if o.payment_provider != provider { (.NotMine, .None) } else if o.status == PAID { (.Already, .None) } else if o.status != UNPAID { (.NotMine, .None) } else {
+                match tx.query_opt<Plan>(sql"SELECT ${sql.unsafe_raw(PLAN_COLUMNS)} FROM subscription_plans WHERE id = ${o.plan_id}")? {
+                    .None => (.Refused("Subscription plan does not exist"), .None),
+                    .Some(p) => match give_plan(mut tx, p, o.user_id, "order", now)? {
+                        .Err(why) => (.Refused(why), .None),
+                        .Ok(_) => {
+                            let paid_with = if method.is_empty() { o.payment_method.clone() } else { method.clone() }
+                            let _ = tx.exec(sql"INSERT INTO top_ups(user_id, amount, credit_quota, money, trade_no, payment_method, payment_provider, create_time, complete_time, status) VALUES(${o.user_id}, 0, 0, ${o.money}, $trade_no, ${o.payment_method}, '', ${o.create_time}, $now, $PAID)")?
+                            let _ = tx.exec(sql"UPDATE subscription_orders SET status = $PAID, complete_time = $now, payment_method = $paid_with WHERE id = ${o.id}")?
+                            let done = PlanOrder { id: o.id, user_id: o.user_id, plan_id: o.plan_id, money: o.money, payment_method: paid_with, payment_provider: "", status: "", create_time: 0 }
+                            (.Given, .Some(done))
+                        },
+                    },
+                }
+            },
+        }
+    })?
+    if found is .Some(o) {
+        if User.find(o.user_id) is .Some(u) {
+            let title = if Plan.find(o.plan_id)? is .Some(p) { p.title.clone() } else { "" }
+            note(u, LOG_TOPUP, "Subscription purchased, plan: $title, payment amount: ${std.text.fmt_f64_fixed(o.money, 2)}, payment method: ${o.payment_method}", "")?
+        }
+    }
+    end
+}
+
+/// The gateway's call about a plan's order.
+pub fn sub_news(query: str) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    http.Response.text(200, if sub_outcome(query)? == "success" { "success" } else { "fail" })
+}
+
+/// Where the buyer lands after paying: the order is completed here too, in case the gateway's own call is late.
+pub fn sub_return(query: str) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let to = "${trimmed_base(setting("ServerAddress"))}/wallet?pay=${sub_outcome(query)?}"
+    http.Response.status(302).with_header("Location", to)
+}
+
+priv fn sub_outcome(query: str) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if !agreed() || !is_epay_call(query) { return "fail" }
+    if query_value(query, "trade_status") != "TRADE_SUCCESS" { return "pending" }
+    match settle_sub_order(query_value(query, "out_trade_no"), query_value(query, "type"), EPAY)? {
+        .Given | .Already => "success",
+        .NotMine | .Refused(_) => "fail",
+    }
+}

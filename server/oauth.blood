@@ -125,6 +125,8 @@ pub struct Errand {
     agent: str = "",
     /// What a card payment is for.
     sale: StripeSale = StripeSale {},
+    /// The subscription plan it is for, or 0.
+    plan_id: i64 = 0,
     /// A request that waits for Turnstile.
     held: Option<http.Request> = .None,
     /// For the audit log.

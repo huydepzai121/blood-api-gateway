@@ -2,9 +2,9 @@
 /// gateway, and the gateway calls back once the money arrived. Prices are never taken from the browser.
 namespace server
 
-priv const PAID: str = "success"
-priv const UNPAID: str = "pending"
-priv const EPAY: str = "epay"
+pub const PAID: str = "success"
+pub const UNPAID: str = "pending"
+pub const EPAY: str = "epay"
 priv const ORDER_COLUMNS: str = "id, user_id, amount, credit_quota, money, trade_no, payment_method, payment_provider, create_time, complete_time, status"
 /// People see their own orders of the last 30 days; administrators see all.
 priv const OWN_ORDERS_S: i64 = 2_592_000
@@ -128,20 +128,26 @@ pub fn start_payment(me: User, req: http.Request) -> http.Response needs { sql.D
     let home = trimmed_base(setting("ServerAddress"))
     let back = trimmed_base(setting("CustomCallbackAddress"))
     let callback = if back.is_empty() { home.clone() } else { back }
-    let params: Vec<(str, str)> = [
-        ("device", "pc"), ("money", money.clone()), ("name", "TUC${f.amount}"), ("notify_url", "$callback/api/user/epay/notify"),
-        ("out_trade_no", trade_no.clone()), ("pid", g.id.clone()), ("return_url", "$home/usage-logs"), ("type", f.payment_method.clone()),
-    ]
-    let .Some(sign) = signature(params, g.key) else { return pay_error("Failed to start payment") }
-    params.push(("sign", sign))
-    params.push(("sign_type", "MD5"))
+    let .Some(form) = epay_form(g, "TUC${f.amount}", money, trade_no, f.payment_method, "$callback/api/user/epay/notify", "$home/usage-logs") else { return pay_error("Failed to start payment") }
     let price = std.num.parse_f64(money) ?? 0.0
     let quota = f.amount * QUOTA_PER_UNIT.to_i64()
     let _ = sql"INSERT INTO top_ups(user_id, amount, credit_quota, money, trade_no, payment_method, payment_provider, create_time, status) VALUES(${me.id}, ${f.amount}, $quota, $price, $trade_no, ${f.payment_method}, $EPAY, $now, $UNPAID)".exec()?
+    json_reply(200, form)
+}
+
+/// The signed form that the buyer's browser posts to the gateway, as the console gets it.
+pub fn epay_form(g: Gateway, name: str, money: str, trade_no: str, method: str, notify: str, back: str) -> Option<str> {
+    let params: Vec<(str, str)> = [
+        ("device", "pc"), ("money", money.clone()), ("name", name.clone()), ("notify_url", notify.clone()),
+        ("out_trade_no", trade_no.clone()), ("pid", g.id.clone()), ("return_url", back.clone()), ("type", method.clone()),
+    ]
+    let .Some(sign) = signature(params, g.key) else { return .None }
+    params.push(("sign", sign))
+    params.push(("sign_type", "MD5"))
     let fields: Vec<str> = []
     for (name, value) in params { fields.push("${jstr(name)}:${jstr(value)}") }
     let data = jlist(fields)
-    json_reply(200, "{\"message\":\"success\",\"data\":{${data[1..data.len() - 1]}},\"url\":${jstr("${trimmed_base(g.address)}/submit.php")}}")
+    .Some("{\"message\":\"success\",\"data\":{${data[1..data.len() - 1]}},\"url\":${jstr("${trimmed_base(g.address)}/submit.php")}}")
 }
 
 pub fn trimmed_base(address: str) -> str {
@@ -192,18 +198,7 @@ pub fn payment_news(query: str) -> http.Response needs { sql.Db, std.sys.Clock }
 }
 
 priv fn payment_accepted(query: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    if !agreed() || query.len() > 8192 { return false }
-    let .Some(g) = gateway() else { return false }
-    let params: Vec<(str, str)> = []
-    for pair in query.split("&") {
-        let name = pair[0..(try pair.find("=")).ok() ?? pair.len()].clone()
-        if name.is_empty() { continue }
-        for p in params { if p.0 == name { return false } }
-        let value = query_value(query, name)
-        params.push((name, value))
-    }
-    let .Some(sign) = signature(params, g.key) else { return false }
-    if !same_text(sign, query_value(query, "sign")) { return false }
+    if !agreed() || !is_epay_call(query) { return false }
     if query_value(query, "trade_status") != "TRADE_SUCCESS" { return true }
     match settle_order(query_value(query, "out_trade_no"), query_value(query, "type"), EPAY)? {
         .Credited(o) => {
@@ -215,6 +210,22 @@ priv fn payment_accepted(query: str) -> bool needs { sql.Db, std.sys.Clock } fai
         .Already => true,
         .Refused(_) => false,
     }
+}
+
+/// Whether the gateway signed these parameters.
+pub fn is_epay_call(query: str) -> bool needs { sql.Db } {
+    if query.len() > 8192 { return false }
+    let .Some(g) = gateway() else { return false }
+    let params: Vec<(str, str)> = []
+    for pair in query.split("&") {
+        let name = pair[0..(try pair.find("=")).ok() ?? pair.len()].clone()
+        if name.is_empty() { continue }
+        for p in params { if p.0 == name { return false } }
+        let value = query_value(query, name)
+        params.push((name, value))
+    }
+    let .Some(sign) = signature(params, g.key) else { return false }
+    same_text(sign, query_value(query, "sign"))
 }
 
 priv enum Settled { Credited(Order), Already, Refused(str) }

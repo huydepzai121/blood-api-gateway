@@ -9,6 +9,7 @@ const seen = [], sessions = {};
 let twist = '', count = 0;
 const prices = {
   price_plain: { id: 'price_plain', active: true, type: 'one_time', billing_scheme: 'per_unit', currency: 'usd', product: 'prod_1', unit_amount: 800, unit_amount_decimal: '800', tax_behavior: 'exclusive', custom_unit_amount: null, transform_quantity: null },
+  price_monthly: { id: 'price_monthly', active: true, type: 'recurring', recurring: { interval: 'month' }, currency: 'usd', product: 'prod_2', unit_amount: 100 },
 };
 const tell = async (type, session, secret = SECRET) => {
   const body = JSON.stringify({ id: `evt_${++count}`, object: 'event', type, data: { object: session } });
@@ -45,6 +46,9 @@ http.createServer((req, res) => {
     if (path.startsWith('/v1/prices/')) { const p = prices[path.slice(11)]; return p ? json(p) : json({ error: {} }, 404); }
     if (path.endsWith('/expire')) { const s = sessions[path.split('/')[4]]; s.status = 'expired'; return json(s); }
     if (path === '/v1/checkout/sessions') {
+      // As the real one: a subscription makes its customer by itself and needs a recurring price.
+      const again = form.mode === 'subscription', known = prices[form['line_items[0][price]']];
+      if (again && (form.customer_creation || !known?.recurring) || !again && known?.recurring) return json({ error: { message: 'Invalid request' } }, 400);
       const id = `cs_test_${Date.now()}_${++count}`;
       const direct = form['line_items[0][price]'];
       const total = (direct ? prices[direct].unit_amount : Number(form['line_items[0][price_data][unit_amount]'])) * Number(form['line_items[0][quantity]']);

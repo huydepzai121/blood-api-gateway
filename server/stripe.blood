@@ -133,15 +133,32 @@ priv fn checkout_call(me: User, item: [(str, str)]) -> Option<http.ClientRequest
         ("allow_promotion_codes", if setting_on("StripePromotionCodesEnabled") { "true" } else { "false" }),
     ]
     for (name, value) in item { form.push((name.clone(), value.clone())) }
+    add_customer(me, mut form)
+    stripe_call("checkout/sessions", form_text(form))
+}
+
+/// The checkout page of a subscription plan, whose price at Stripe recurs.
+pub fn sub_checkout_call(me: User, price: str) -> Option<http.ClientRequest> needs { sql.Db } {
+    let home = trimmed_base(setting("ServerAddress"))
+    let form: Vec<(str, str)> = [
+        ("mode", "subscription"), ("success_url", "$home/wallet"), ("cancel_url", "$home/wallet"),
+        ("line_items[0][price]", price.clone()), ("line_items[0][quantity]", "1"),
+    ]
+    add_customer(me, mut form)
+    stripe_call("checkout/sessions", form_text(form))
+}
+
+priv fn add_customer(me: User, mut form: Vec<(str, str)>) needs { sql.Db } {
+    let is_payment = form[0].1 == "payment"
     let customer = sql"SELECT stripe_customer FROM users WHERE id = ${me.id}".scalar_opt<str>() ?? .None
     let known = customer ?? ""
     if known.is_empty() {
         if !me.email.is_empty() { form.push(("customer_email", me.email.clone())) }
-        form.push(("customer_creation", "always"))
+        // Stripe makes a customer for every subscription, and refuses to be asked for one.
+        if is_payment { form.push(("customer_creation", "always")) }
     } else {
         form.push(("customer", known))
     }
-    stripe_call("checkout/sessions", form_text(form))
 }
 
 @derive(std.Json)
@@ -175,6 +192,12 @@ pub fn stripe_step(mut e: Errand, status: u16, reply: str) -> Next needs { sql.D
     let failed = "Failed to start payment"
     if status != 200 || e.step is .Expire { return .Done(pay_error(failed)) }
     let .Some(me) = User.find(e.user_id) else { return .Done(pay_error("User does not exist")) }
+    if e.plan_id > 0 {
+        let made = std.json.decode<StripeSession>(reply) ?? return .Done(pay_error(failed))
+        let link = made.url ?? ""
+        if made.id.is_empty() || !link.starts_with("http") { return .Done(pay_error(failed)) }
+        return .Done(file_stripe_sub(me, e.plan_id, stripe_trade_no(made.id), link)?)
+    }
     if e.step is .Price {
         let p = std.json.decode<StripePrice>(reply) ?? return .Done(pay_error(failed))
         let usable = p.active && p.kind == "one_time" && p.billing_scheme == "per_unit" && p.custom_unit_amount is .None && p.transform_quantity is .None && !p.product.is_empty()
@@ -282,12 +305,19 @@ pub fn stripe_news(req: http.Request) -> http.Response needs { sql.Db, std.sys.C
     }
 }
 
-priv fn stripe_over(trade_no: str, state: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+priv fn stripe_over(trade_no: str, state: str) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = sql"UPDATE subscription_orders SET status = 'expired', complete_time = ${now_s()} WHERE trade_no = $trade_no AND payment_provider = $STRIPE AND status = $UNPAID".exec()?
     let _ = sql"UPDATE top_ups SET status = $state WHERE trade_no = $trade_no AND payment_provider = $STRIPE AND status = $UNPAID".exec()?
     http.Response.status(200)
 }
 
 priv fn stripe_paid(trade_no: str, customer: str) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    match settle_sub_order(trade_no, "", STRIPE)? {
+        .NotMine => {},
+        .Given | .Already => return http.Response.status(200),
+        // The money arrived but the plan can't be given: Stripe tries again, and the order stays open for an administrator.
+        .Refused(_) => return http.Response.status(503),
+    }
     match settle_order(trade_no, STRIPE, STRIPE)? {
         .Credited(o) => {
             if !customer.is_empty() { let _ = sql"UPDATE users SET stripe_customer = $customer WHERE id = ${o.user_id}".exec()? }

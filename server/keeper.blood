@@ -74,6 +74,7 @@ pub layer Ticker.Keeper(desk: std.sync.Shared<std.sync.Mutex<Desk>>, pulse: std.
     fn on_tick(_now_ms: u64) -> http.TickAction {
         post_mails(outbox) catch { e => std.sys.Stdio.eprintln("the mail queue could not be read: $e") }
         report(desk, pulse) catch { e => std.sys.Stdio.eprintln("the state of this server could not be noted: $e") }
+        tend_subs() catch { e => std.sys.Stdio.eprintln("subscriptions could not be looked after: $e") }
         do_chores() catch { e => std.sys.Stdio.eprintln("a system task failed: $e") }
         look_around(desk) catch { e => std.sys.Stdio.eprintln("background work failed: $e") }
         .Continue

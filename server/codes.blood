@@ -2,6 +2,7 @@
 namespace server
 
 pub const LOG_TOPUP: i64 = 1
+pub const LOG_MANAGE: i64 = 3
 
 priv const CODE_COLUMNS: str = "id, user_id, key, status, name, quota, created_time, redeemed_time, used_user_id, expired_time"
 priv const CODE_UNUSED: i64 = 1

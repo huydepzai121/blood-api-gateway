@@ -47,6 +47,8 @@ pub struct Flight {
     beta: str = "",
     /// Set for calls that aren't about models: signing in through another service, and card payments.
     errand: Option<Errand> = .None,
+    /// What was set aside to pay for it.
+    hold: Hold = Hold {},
 }
 
 /// A flight that carries an errand.
@@ -250,7 +252,6 @@ pub fn relay_token(req: http.Request, request_id: str) -> Result<(Token, User), 
     }
     let .Some(user) = User.find(token.user_id) else { return .Err(relay_refusal(way, 401, "", "Invalid token", request_id)) }
     if user.status != 1 { return .Err(relay_refusal(way, 403, "", "User has been banned", request_id)) }
-    if user.quota <= 0 { return .Err(relay_refusal(way, 403, "insufficient_user_quota", "User quota is not enough", request_id)) }
     .Ok((token, user))
 }
 
@@ -334,7 +335,6 @@ priv fn guess_prompt(body: [u8]) -> u64 {
 /// The signed-in user of a playground call, with a stand-in for the API key.
 priv fn playground_caller(req: http.Request, request_id: str) -> Result<(Token, User), http.Response> needs { sql.Db, std.sys.Clock } {
     let .Some(user) = current_user(req) else { return .Err(relay_refusal(.OpenAi, 401, "", "Unauthorized, invalid access token", request_id)) }
-    if user.quota <= 0 { return .Err(relay_refusal(.OpenAi, 403, "insufficient_user_quota", "User quota is not enough", request_id)) }
     let asked = std.json.Cursor.new(req.body_bytes()).str_or("group", "") ?? ""
     if !may_use_group(user, asked) { return .Err(relay_refusal(.OpenAi, 403, "", "You can't use the group $asked", request_id)) }
     let grp = if asked.is_empty() || asked == "auto" { user.grp.clone() } else { asked }
@@ -371,19 +371,31 @@ pub fn plan_relay(req: http.Request, asked_path: str, request_id: str) -> Planne
     if options.is_empty() {
         return .Refuse(relay_refusal(way, 404, "model_not_found", "Model $model is not configured for any group available to this request", request_id))
     }
-    if price_in_force(model).is_none() && option_value("SelfUseModeEnabled", "false") != "true" {
+    let price = price_in_force(model)
+    if price.is_none() && option_value("SelfUseModeEnabled", "false") != "true" {
         return .Refuse(relay_refusal(way, 500, "model_price_error", "Model $model has no price. Turn on self-use mode or set one.", request_id))
+    }
+    let prompt_guess = guess_prompt(body)
+    let guess = estimate(price ?? UNKNOWN_PRICE, group_factor(group), prompt_guess)
+    let free = guess == 0 && !setting_on("quota_setting.enable_free_model_pre_consume")
+    let hold = match set_aside(user, token, guess, free, request_id)? {
+        .Ready(h) => h,
+        .Short(why) => return .Refuse(relay_refusal(way, 403, "insufficient_user_quota", why, request_id)),
     }
     let flight = Flight {
         username: user.username.clone(), channel_id: 0, model, group, path: path.clone(), request_id: request_id.clone(),
         stream, started_ns: std.sys.Clock.now(),
-        prompt_guess: guess_prompt(body), token, way, heard: way, beta: req.header("anthropic-beta") ?? "",
+        prompt_guess, token, hold, way, heard: way, beta: req.header("anthropic-beta") ?? "",
         voice: Voice { way, stream, model: model.clone(), created: now_s(), id: "chatcmpl-$request_id", tell_usage: wants_usage(root) },
         body: body.to_vec(), rest: options, tries: 1 + setting_int("RetryTimes"), retry_on: setting("AutomaticRetryStatusCodes"), session: tie.key.clone(),
     }
     match flight.next_call(std.rand.below(1_000_000_007) ?? 0) {
         .Ok(upstream) => .Send { flight, upstream },
-        .Err(why) => .Refuse(relay_refusal(way, 500, "channel_error", why, request_id)),
+        .Err(why) => {
+            let at = now_s()
+            let _ = sql.tx_write<i64>({ mut tx: sql.Tx => flight.hold.settle(mut tx, flight.token.user_id, flight.token.id, 0, flight.request_id, at)? })?
+            .Refuse(relay_refusal(way, 500, "channel_error", why, request_id))
+        },
     }
 }
 
@@ -520,11 +532,21 @@ priv fn Flight.tried_json(f: Flight) -> str {
     jlist(out)
 }
 
+/// For a model without a price in self-use mode.
+priv const UNKNOWN_PRICE: Price = Price { per_call: -1.0, model: 37.5, completion: 1.0, cache: 1.0 }
+
+/// The price to set aside for a request: its input, times a factor from the settings, or the price of one call.
+priv fn estimate(p: Price, factor: f64, prompt: u64) -> i64 needs { sql.Db } {
+    if p.per_call >= 0.0 { return (p.per_call * factor * QUOTA_PER_UNIT.to_f64() + 0.5).to_i64() }
+    let margin = std.num.parse_f64(setting("quota_setting.pre_consume_multiplier").trim()) ?? 1.0
+    (prompt.to_f64() * margin * p.model * factor).to_i64()
+}
+
 /// Charges the user, the key and the channel, and writes the log, all in one transaction.
 pub fn settle(f: Flight) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let ended = std.sys.Clock.now()
     let used_ms = (ended - f.started_ns) / 1_000_000
-    let price = price_in_force(f.model) ?? Price { per_call: -1.0, model: 37.5, completion: 1.0, cache: 1.0 }
+    let price = price_in_force(f.model) ?? UNKNOWN_PRICE
     let ok = f.status == 200
     let silent = f.stream && f.usage.prompt + f.usage.completion == 0 && f.events > 0
     let usage = if silent {
@@ -539,16 +561,18 @@ pub fn settle(f: Flight) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let kind = if ok { LOG_CONSUME } else { LOG_ERROR }
     let frt: i64 = if f.stream && f.first_ns > 0 { ((f.first_ns - f.started_ns) / 1_000_000).to_i64() } else { -1000 }
     let talk = if f.heard == f.way { "[${jstr(f.way.label())}]" } else { "[${jstr(f.way.label())},${jstr(f.heard.label())}]" }
-    let other = "{\"admin_info\":{\"usage_billing_path\":\"${if silent { "local" } else { "upstream" }}\",\"use_channel\":${f.tried_json()}},\"request_conversion\":$talk,${if f.heard is .Claude { "\"claude\":true," } else { "" }}\"billing_source\":\"wallet\",\"cache_ratio\":${jnum(price.cache)},\"cache_tokens\":${usage.cached},\"completion_ratio\":${jnum(price.completion)},\"frt\":$frt,\"group_ratio\":${jnum(factor)},\"model_price\":${jnum(price.per_call)},\"model_ratio\":${jnum(price.model)},\"request_path\":${jstr(f.path)},\"user_group_ratio\":-1}"
+    let head = "{\"admin_info\":{\"usage_billing_path\":\"${if silent { "local" } else { "upstream" }}\",\"use_channel\":${f.tried_json()}},\"request_conversion\":$talk,${if f.heard is .Claude { "\"claude\":true," } else { "" }}"
+    let tail = "\"cache_ratio\":${jnum(price.cache)},\"cache_tokens\":${usage.cached},\"completion_ratio\":${jnum(price.completion)},\"frt\":$frt,\"group_ratio\":${jnum(factor)},\"model_price\":${jnum(price.per_call)},\"model_ratio\":${jnum(price.model)},\"request_path\":${jstr(f.path)},\"user_group_ratio\":-1}"
     let content = if ok { "" } else { "The upstream answered with status ${f.status}" }
     let at = now_s()
     let keep = !ok || setting_on("LogConsumeEnabled")
     let _ = sql.tx_write<i64>({ mut tx: sql.Tx =>
+        let moved = f.hold.settle(mut tx, f.token.user_id, f.token.id, quota, f.request_id, at)?
+        let other = "$head${f.hold.about(moved)}$tail"
         if ok { let _ = tx.exec(sql"UPDATE relay_hits SET ok = 1 WHERE id = (SELECT max(id) FROM relay_hits WHERE user_id = ${f.token.user_id} AND NOT ok)")? }
         if keep { let _ = tx.exec(sql"INSERT INTO logs(user_id, created_at, type, content, username, token_name, model_name, quota, prompt_tokens, completion_tokens, use_time, is_stream, channel_id, token_id, \"group\", request_id, other) VALUES(${f.token.user_id}, $at, $kind, $content, ${f.username}, ${f.token.name}, ${f.model}, $quota, ${usage.prompt.to_i64()}, ${usage.completion.to_i64()}, ${(used_ms / 1000).to_i64()}, ${f.stream}, ${f.channel_id}, ${f.token.id}, ${f.group}, ${f.request_id}, $other)")? }
         if ok {
-            let _ = tx.exec(sql"UPDATE users SET quota = quota - $quota, used_quota = used_quota + $quota, request_count = request_count + 1 WHERE id = ${f.token.user_id}")?
-            let _ = tx.exec(sql"UPDATE tokens SET used_quota = used_quota + $quota, remain_quota = remain_quota - CASE WHEN unlimited_quota THEN 0 ELSE $quota END, accessed_time = $at WHERE id = ${f.token.id}")?
+            let _ = tx.exec(sql"UPDATE users SET used_quota = used_quota + $quota, request_count = request_count + 1 WHERE id = ${f.token.user_id}")?
             let _ = tx.exec(sql"UPDATE channels SET used_quota = used_quota + $quota WHERE id = ${f.channel_id}")?
         }
         0
