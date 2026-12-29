@@ -1,7 +1,9 @@
+// The three official client libraries against three kinds of channel. Needs @anthropic-ai/sdk, openai and @google/genai.
+// Usage: RUN=folder node tools/formats.mjs   The folder holds the built server (gateway) and console (web); r.db in it is thrown away.
 import Anthropic from '@anthropic-ai/sdk'; import OpenAI from 'openai'; import {GoogleGenAI} from '@google/genai'; import {spawn} from 'child_process'; import fs from 'fs';
-let bad=0;const ok=(n,x,i='')=>{if(!x)bad++;console.log((x?'ok   ':'FAIL ')+n+(x?'':'  '+JSON.stringify(i).slice(0,500)))};
-for(const f of ['r.db','r.db-wal','r.db-shm'])fs.rmSync('/home/user/run/'+f,{force:true});
-const M=spawn('node',['/home/user/ref/mock3.cjs'],{stdio:'inherit'}); const S=spawn('./gateway',{cwd:'/home/user/run',stdio:'inherit',env:{...process.env,PORT:'3203',SQLITE_PATH:'r.db',WEB_DIR:'web'}}); await new Promise(r=>setTimeout(r,900));
+const RUN=process.env.RUN||'.'; let bad=0;const ok=(n,x,i='')=>{if(!x)bad++;console.log((x?'ok   ':'FAIL ')+n+(x?'':'  '+JSON.stringify(i).slice(0,500)))};
+for(const f of ['r.db','r.db-wal','r.db-shm'])fs.rmSync(RUN+'/'+f,{force:true});
+const M=spawn('node',[new URL('upstream-formats.cjs',import.meta.url).pathname],{stdio:'inherit'}); const S=spawn('./gateway',{cwd:RUN,stdio:'inherit',env:{...process.env,PORT:'3203',SQLITE_PATH:'r.db',WEB_DIR:'web'}}); await new Promise(r=>setTimeout(r,900));
 const B='http://127.0.0.1:3203',J={'content-type':'application/json'}; const post=(u,d,h={},m='POST')=>fetch(B+u,{method:m,headers:{...J,...h},body:JSON.stringify(d)}).then(r=>r.json());
 await post('/api/setup',{username:'root',password:'rootpass123',confirmPassword:'rootpass123'}); const T=(await post('/api/user/login',{username:'root',password:'rootpass123'})).data.access_token,A={Authorization:'Bearer '+T};
 await post('/api/option/',{key:'SelfUseModeEnabled',value:'true'},A,'PUT');

@@ -5,28 +5,35 @@ It is a modified version, started in December 2026, and not an official New API 
 
 ## What works
 
-- First-run setup, sign in, sign up, sign out, session refresh, list of signed-in devices.
-- Overview and dashboards: balance, usage, charts by model and by user, announcements, API addresses, FAQ.
-- Channels: list, filter, sort, create, edit, enable, disable, delete, connection test.
+- First-run setup, sign in, sign up, sign out, session refresh, list of signed-in devices, consent to the user agreement and privacy policy.
+- Overview and dashboards: balance, usage, charts by model and by user, announcements, API addresses, FAQ, Uptime Kuma status, model health.
+- Channels: list, filter, sort, create, edit, enable, disable, delete, connection test, and scheduled tests that switch channels off and on.
 - API keys: list, filter, create, edit, copy, enable, disable, delete, quota, expiry, group and model limits.
-- Models, their prices, and vendors.
+- Models, their prices, and vendors. Model Square with filters, price table and a page for each model.
 - Users: list, create, edit, enable, disable, promote, delete, adjust quota.
-- Redemption codes and the wallet that takes them.
+- Redemption codes, the wallet, invitation rewards, and online top-up through an Epay gateway with MD5 signatures.
+- Playground: streamed replies, editing, asking again, parameters, reasoning, export.
 - Usage logs.
+- The console in seven languages: English, Vietnamese, Chinese (simplified and traditional), French, Japanese and Russian.
 - System settings: all 39 pages open and save. Settings that nothing uses yet say so when saved.
-- `POST /v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/responses` and `/v1/moderations`, plain and streaming, billed by token and group ratio.
-- A failed request goes on to the next channel, as set under Request policies. New API may ask the same channel twice; this version never does.
-- Rate limits per user and per group, and switching off channels whose account stopped working.
+- `POST /v1/chat/completions`, `/v1/messages` (Claude) and `/v1beta/models/...:generateContent` (Gemini), to channels that speak any of the three, plain and streaming, with tools, images and thinking.
+- `/v1/completions`, `/v1/embeddings`, `/v1/responses` and `/v1/moderations`, to channels in the OpenAI format only.
+- Billing by token and group ratio. A failed request goes on to the next channel, as set under Request policies. New API may ask the same channel twice; this version never does.
+- A conversation stays on the channel that answered it (session affinity), rate limits per user and per group, and switching off channels whose account stopped working.
 
 ## What does not work yet
 
-- Pages: public home page, Playground, Chat, Model Square, Rankings, Audit, Task and Drawing Logs, Deployments, Subscriptions, System Info, Plugins, Request processing.
-- Upstreams that do not speak the OpenAI format, such as Claude and Gemini in their own formats.
-- Online payment, invitation rewards, check-in, e-mail, sign-in through other sites, passkeys, two-factor sign-in.
-- Console languages other than English, themes, exports, batch and tag modes, model fetch, channel balance, model and price sync.
-- In the settings: session affinity rules, scheduled channel checks, model price table (prices are set under Models), group ratio exceptions, performance figures and log files. Notices show as plain text, not Markdown.
+- Pages: public home page and its footer, Chat, Rankings, Audit, Task and Drawing Logs, Deployments, Subscriptions, System Info, Plugins, Request processing.
+- E-mail, sign-in through other sites, passkeys, two-factor sign-in, Turnstile, check-in.
+- Payment through Stripe, Creem or Waffo, and Epay with RSA signatures.
+- Theme settings, site search, exports of tables, batch and tag modes, model fetch, channel balance, model and price sync.
+- Saved but without effect: SSRF filter, drawing, worker proxy, io.net, Grok, disk cache and performance monitor, pre-consumed quota, keep-alive pings, display currency, chat presets, header and sidebar modules, dashboard defaults, model price table (prices are set under Models), group ratio exceptions, log files. Notices show as plain text, not Markdown.
+- Session affinity follows the two standard rules only, the thinking blacklist takes no `re:` patterns, and scheduled tests run one at a time.
+- `reasoning_effort` is not passed on to Claude and Gemini channels, the surcharge for writing Claude's cache is not billed, and Gemini embeddings are missing.
 - A channel test uses the channel's test model; choosing several models in one test is missing.
+- Model pages leave out the rate limit table, because the original fills it with example figures.
 - Buttons for unfinished features answer "Not part of this version yet".
+- Payment, Claude, Gemini and Uptime Kuma were tested against stand-in servers only, never with real accounts.
 - Blood is pre-alpha and its TLS code has not been audited. Do not put this on the public internet with real keys yet.
 
 ## Run
@@ -46,8 +53,15 @@ Then open http://localhost:3000. The server listens on this computer only, unles
 ```sh
 blood check --all-errors
 blood test
-node tools/flow.cjs http://localhost:3000 shots   # needs Playwright and an empty database
+python3 tools/effects.py ./gateway                  # settings that change what the server does; own database
+RUN=folder node tools/settings-flow.cjs             # own database
+RUN=folder node tools/formats.mjs                   # official OpenAI, Claude and Gemini clients
+node tools/flow.cjs http://localhost:3000 shots     # empty database
+node tools/{account,playground,square,pay}-flow.cjs # a test server; the first lines of each say what it needs
 ```
+
+The browser tests need Playwright. They change settings and balances, so never run them against a real server.
+The texts in `web/public/locales` come from New API: `python3 tools/locales.py PATH_TO_NEW_API` renews them.
 
 ## Licence
 

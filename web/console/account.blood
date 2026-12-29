@@ -139,9 +139,9 @@ pub fn draw_wallet(s: State, mut v: web.View<Msg>) {
                         }
                     }
                     box(mut v, "grid grid-cols-3 gap-1.5 text-center") { v =>
-                        referral_stat("Pending", "$$0", mut v)
-                        referral_stat("Total Earned", "$$0", mut v)
-                        referral_stat("Invites", "0", mut v)
+                        referral_stat("Pending", "$$${dollars(s.user.aff_quota, 4)}", mut v)
+                        referral_stat("Total Earned", "$$${dollars(s.user.aff_history_quota, 4)}", mut v)
+                        referral_stat("Invites", "${s.user.aff_count}", mut v)
                     }
                     box(mut v, "flex items-center gap-2") { v =>
                         v.input { v =>
@@ -160,6 +160,20 @@ pub fn draw_wallet(s: State, mut v: web.View<Msg>) {
                             v.on_click(.CopyInvite)
                             icon(mut v, "copy", "24", "size-4")
                         }
+                        if s.user.aff_quota > 0 {
+                            v.button { v =>
+                                v.class(TRANSFER_BUTTON)
+                                v.attr("type", "button")
+                                v.attr("id", "transfer")
+                                v.attr("data-slot", "button")
+                                v.disabled(!s.wallet.info.enable_redemption)
+                                v.on_click(.OpenTransfer)
+                                v.text("Transfer to Balance")
+                            }
+                        }
+                    }
+                    if s.wallet.ready && !s.wallet.info.enable_redemption {
+                        leaf(mut v, "p", "text-muted-foreground text-xs lg:col-span-3", "Referral reward transfer is disabled until the administrator confirms compliance terms.")
                     }
                 }
             }
@@ -435,6 +449,111 @@ pub fn draw_pay_confirm(s: State, mut v: web.View<Msg>) {
                 }
                 v.text("Confirm Payment")
             }
+        }
+    }
+}
+
+pub fn draw_transfer(s: State, mut v: web.View<Msg>) {
+    let off = s.busy || !s.can_transfer()
+    v.div { v =>
+        v.class(OVERLAY_DIALOG)
+        if true { v.attr("data-open", "") }
+        v.attr("role", "presentation")
+        v.attr("data-slot", "dialog-overlay")
+        v.on_click(.CloseDialog)
+    }
+    v.form { v =>
+        v.class(TRANSFER_DIALOG)
+        if true { v.attr("data-open", "") }
+        v.attr("role", "dialog")
+        v.attr("aria-modal", "true")
+        v.attr("aria-label", "Transfer Rewards")
+        v.attr("tabindex", "-1")
+        v.attr("data-slot", "dialog-content")
+        v.attr("style", "--dialog-content-height: auto;")
+        v.on_submit(.SendTransfer)
+        v.div { v =>
+            v.class("flex flex-col gap-2 flex-shrink-0 text-start")
+            v.attr("data-slot", "dialog-header")
+            v.h2 { v =>
+                v.class("text-xl font-semibold")
+                v.attr("data-slot", "dialog-title")
+                v.text("Transfer Rewards")
+            }
+            v.p { v =>
+                v.class("text-muted-foreground text-sm")
+                v.attr("data-slot", "dialog-description")
+                v.text("Move affiliate rewards to your main balance")
+            }
+        }
+        box(mut v, "-mx-1 min-h-0 overflow-x-hidden overflow-y-auto overscroll-contain h-[var(--dialog-content-height)]") { v =>
+            box(mut v, DIALOG_BODY_WIDE) { v =>
+                box(mut v, "space-y-4 py-3 sm:space-y-6 sm:py-4") { v =>
+                    box(mut v, "space-y-2") { v =>
+                        v.div { v =>
+                            v.class(REDEEM_LABEL)
+                            v.attr("data-slot", "label")
+                            v.text("Available Rewards")
+                        }
+                        leaf(mut v, "div", "text-2xl font-semibold", "$$${dollars(s.user.aff_quota, 4)}")
+                    }
+                    box(mut v, "space-y-3") { v =>
+                        v.label { v =>
+                            v.class(REDEEM_LABEL)
+                            v.attr("data-slot", "label")
+                            v.attr("for", "transfer-amount")
+                            v.text("Transfer Amount")
+                        }
+                        v.input { v =>
+                            v.class(TRANSFER_INPUT)
+                            v.attr("id", "transfer-amount")
+                            v.attr("type", "number")
+                            v.attr("data-slot", "input")
+                            v.attr("min", "1")
+                            v.attr("max", dollars(s.user.aff_quota, 4))
+                            v.attr("step", "any")
+                            v.prop_str("value", s.transfer)
+                            v.on_input(.Type(.TransferAmount))
+                        }
+                        v.p { v =>
+                            v.class("text-muted-foreground text-xs")
+                            v.text("Minimum:")
+                            v.text(" $$1")
+                        }
+                    }
+                }
+            }
+        }
+        v.div { v =>
+            v.class(DIALOG_BAR_GRID)
+            v.attr("data-slot", "dialog-footer")
+            v.button { v =>
+                v.class(BTN_OUTLINE)
+                v.attr("type", "button")
+                v.attr("data-slot", "button")
+                v.disabled(s.busy)
+                v.on_click(.CloseDialog)
+                v.text("Cancel")
+            }
+            v.button { v =>
+                v.class(BTN_PRIMARY)
+                v.attr("id", "transfer-now")
+                v.attr("type", "submit")
+                v.attr("data-slot", "button")
+                v.disabled(off)
+                if s.busy {
+                    icon(mut v, "loader-circle", "24", "mr-2 h-4 w-4 animate-spin")
+                }
+                v.text("Transfer")
+            }
+        }
+        v.button { v =>
+            v.class(DIALOG_X)
+            v.attr("type", "button")
+            v.attr("data-slot", "dialog-close")
+            v.on_click(.CloseDialog)
+            icon(mut v, "close", "24", "")
+            leaf(mut v, "span", "sr-only", "Close")
         }
     }
 }

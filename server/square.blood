@@ -268,8 +268,15 @@ pub fn health_summary(query: str, user: Option<User>) -> http.Response needs { s
         if !series[last].is_empty() { series[last].push(",") }
         series[last].push("{\"ts\":${r.ts},\"success_rate\":${jnum(two_places(r.rate()))}}")
     }
+    // Busiest first.
+    let order: Vec<u64> = []
+    for i in 0..models.len() {
+        let at = order.len()
+        while at > 0 && models[order[at - 1]].requests < models[i].requests { at -= 1 }
+        let _ = try order.insert(at, i)
+    }
     let items: Vec<str> = []
-    for i in 0..models.len() { items.push("{\"model_name\":${jstr(models[i].name)},${models[i].json(false)},\"recent_success_series\":[${series[i]}]}") }
+    for i in order { items.push("{\"model_name\":${jstr(models[i].name)},${models[i].json(false)},\"recent_success_series\":[${series[i]}]}") }
     ok_data("{\"summary\":{${all.json(false)}},\"window_start\":$from,\"window_end\":$to,\"models\":${jlist(items)}}")
 }
 

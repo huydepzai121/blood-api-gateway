@@ -29,6 +29,10 @@ pub struct Site {
     pub logo: str = ""
     pub docs_link: str = "https://docs.newapi.pro"
     pub register_enabled: bool = true
+    pub user_agreement_enabled: bool = false
+    pub privacy_policy_enabled: bool = false
+    pub enable_data_export: bool = true
+    pub data_export_default_time: str = "hour"
     /// What a dollar of quota costs here, and the exchange rate, both in the local currency.
     pub price: f64 = 1.0
     pub usd_exchange_rate: f64 = 1.0
@@ -100,6 +104,9 @@ pub struct User {
     pub quota: i64 = 0
     pub used_quota: i64 = 0
     pub request_count: i64 = 0
+    pub aff_count: i64 = 0
+    pub aff_quota: i64 = 0
+    pub aff_history_quota: i64 = 0
     /// The person's own choices, as JSON.
     pub setting: str = ""
 }
@@ -322,6 +329,16 @@ pub struct SavedPrefs {
 
 @derive(std.Json)
 pub struct MeReply { pub data: Option<User> = .None }
+
+/// Monitors of one status page, as the dashboard shows them.
+@derive(std.Json)
+pub struct UptimeGroup { @std.Json(rename: "categoryName") pub category: str = "", pub monitors: Vec<Monitor> = [] }
+
+@derive(std.Json)
+pub struct Monitor { pub name: str = "", pub group: str = "", pub uptime: f64 = 0.0, pub status: i64 = 0 }
+
+@derive(std.Json)
+pub struct UptimeReply { pub data: Vec<UptimeGroup> = [] }
 
 @derive(std.Json)
 pub struct TopupInfo {

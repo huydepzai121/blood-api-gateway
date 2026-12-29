@@ -109,6 +109,9 @@ pub enum Ask {
     Notice
     Options
     SaveOptions
+    Uptime
+    PageText
+    Transfer
     CleanLogs
     ConfirmTerms
 }
@@ -127,7 +130,7 @@ pub struct Call {
 
 priv fn is_list(ask: Ask) -> bool {
     match ask {
-        .Catalog | .HealthAll | .HealthOne | .Keys | .Channels | .Logs | .Stat | .Users | .Groups | .Codes | .Me | .Sessions | .Orders | .Quote(_) | .Usage | .Models | .Vendors | .Options => true,
+        .Catalog | .HealthAll | .HealthOne | .Keys | .Channels | .Logs | .Stat | .Users | .Groups | .Codes | .Me | .Sessions | .Orders | .Quote(_) | .Usage | .Models | .Vendors | .Options | .Uptime | .PageText => true,
         _ => false,
     }
 }
@@ -231,10 +234,22 @@ priv fn visit(mut s: State, to: Route, mut cmds: web.Cmds<Msg>) {
     s.dialog = .None
     s.nav_open = false
     s.auth_error = ""
+    s.agree = false
     s.show_password = false
     cmds.set_title(s.site.system_name)
-    if s.auth == Auth.In || is_square(s.route) { load(mut s, mut cmds) }
+    if s.auth == Auth.In || is_square(s.route) || is_text_page(s.route) { load(mut s, mut cmds) }
 }
+
+/// Whether the visitor still has to agree to the legal texts, and says so.
+priv fn must_agree(mut s: State, mut cmds: web.Cmds<Msg>) -> bool {
+    if s.agree || !(s.site.user_agreement_enabled || s.site.privacy_policy_enabled) { return false }
+    toast(mut s, false, "Please agree to the legal terms first", mut cmds)
+    true
+}
+
+priv fn units_of(text: str) -> i64 { ((std.num.parse_f64(text.trim()) ?? 0.0) * 500_000.0 + 0.5).to_i64() }
+
+pub fn State.can_transfer(s: State) -> bool { units_of(s.transfer) >= 500_000 && units_of(s.transfer) <= s.user.aff_quota }
 
 priv fn go(mut s: State, to: Route, mut cmds: web.Cmds<Msg>) {
     visit(mut s, to, mut cmds)
@@ -248,6 +263,12 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
     cmds.clock(CLOCK_ID)
     let page = "p=${s.paging.page}&page_size=${s.paging.size}"
     match s.route {
+        .About | .Agreement | .Privacy => {
+            s.page_ready = false
+            s.page_text = ""
+            let at = match s.route { .Agreement => "/api/user-agreement", .Privacy => "/api/privacy-policy", _ => "/api/about" }
+            send(mut s, .PageText, "GET", at, "", mut cmds)
+        }
         .Square | .SquareModel => {
             send(mut s, .Catalog, "GET", "/api/pricing", "", mut cmds)
             send(mut s, .HealthAll, "GET", "/api/perf-metrics/summary?hours=24", "", mut cmds)
@@ -307,6 +328,8 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
         .Overview => {
             send(mut s, .Me, "GET", "/api/user/self", "", mut cmds)
             load_usage(mut s, "/api/data/self", s.now + 3600 - DAY, s.now + 3600, "", mut cmds)
+            send(mut s, .Uptime, "GET", "/api/uptime/status", "", mut cmds)
+            if s.is_admin() { send(mut s, .HealthAll, "GET", "/api/data/perf-metrics/summary?hours=24", "", mut cmds) }
         }
         .Dash => {
             if s.dash.from == 0 { s.default_dash() }
@@ -661,6 +684,7 @@ pub fn State.field_text(s: State, field: Field) -> str {
         .CodeCount => s.code_form.count.clone(),
         .RedeemCode => s.redeem_text.clone(),
         .TopupAmount => s.wallet.amount.clone(),
+        .TransferAmount => s.transfer.clone(),
         .OrderSearch => s.wallet.word.clone(),
         .OldPassword => s.old_password.clone(),
         .DashFromDay => s.dash_form.from_day.clone(),
@@ -714,6 +738,7 @@ priv fn typed(mut s: State, field: Field, move text: str, mut cmds: web.Cmds<Msg
             s.password_error = ""
         }
         .RedeemCode => s.redeem_text = text,
+        .TransferAmount => s.transfer = text,
         .TopupAmount => {
             s.wallet.amount = text
             s.wallet.preset = 0
@@ -957,7 +982,8 @@ priv fn signed_out(mut s: State, mut cmds: web.Cmds<Msg>) {
     let square = s.square.clone()
     let lang = s.lang.clone()
     let texts = s.texts.clone()
-    s = State { theme, device_dark, square, lang, texts, route: here, auth: .Out, mobile: phone, narrow: thin, last_call: last, now, tz_min: tz, origin, site, seen }
+    let came_by = s.came_by.clone()
+    s = State { came_by, theme, device_dark, square, lang, texts, route: here, auth: .Out, mobile: phone, narrow: thin, last_call: last, now, tz_min: tz, origin, site, seen }
     s.toast.id = toast_id
     visit(mut s, here, mut cmds)
     cmds.replace_state(s.path())
@@ -1629,6 +1655,7 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                 toast(mut s, false, "Please enter your username and password", mut cmds)
                 return true
             }
+            if must_agree(mut s, mut cmds) { return true }
             s.busy = true
             s.auth_error = ""
             let body = json_object([("username", json_text(s.username.trim())), ("password", json_text(s.password))])
@@ -1642,8 +1669,9 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                 toast(mut s, false, problem, mut cmds)
                 return true
             }
+            if must_agree(mut s, mut cmds) { return true }
             s.busy = true
-            let body = json_object([("username", json_text(s.username.trim())), ("password", json_text(s.password))])
+            let body = json_object([("username", json_text(s.username.trim())), ("password", json_text(s.password)), ("aff_code", json_text(s.came_by))])
             send(mut s, .SignUp, "POST", "/api/user/register", body, mut cmds)
         }
         .SignOut => {
@@ -1806,7 +1834,7 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                     for o in s.wallet.orders { if o.id == s.wallet.finishing { no = o.trade_no.clone() } }
                     send(mut s, .FinishOrder, "POST", "/api/user/topup/complete", json_object([("trade_no", json_text(no))]), mut cmds)
                 }
-                .PayConfirm => s.busy = false,
+                .PayConfirm | .Transfer => s.busy = false,
                 .CleanLogs => send(mut s, .CleanLogs, "DELETE", "/api/log/?target_timestamp=${s.now - s.clean_days * 86_400}", "", mut cmds),
                 .DeleteModel(id) => {
                     let how = "remove_from_channels=${s.drop_from_channels}&remove_pricing=${s.drop_price}"
@@ -1953,6 +1981,21 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
         .FinishOrder(id) => {
             s.wallet.finishing = id
             cmds.focus_sel("#confirm-delete")
+        }
+        .OpenTransfer => {
+            s.transfer = "1"
+            s.dialog = .Transfer
+            cmds.focus_sel("#transfer-amount")
+        }
+        .SendTransfer => {
+            cmds.prevent_default()
+            if s.busy || !s.can_transfer() { return false }
+            s.busy = true
+            send(mut s, .Transfer, "POST", "/api/user/aff_transfer", "{\"quota\":${units_of(s.transfer)}}", mut cmds)
+        }
+        .UptimeAgain => {
+            s.uptime_busy = true
+            send(mut s, .Uptime, "GET", "/api/uptime/status", "", mut cmds)
         }
         .CopyInvite => {
             cmds.clipboard_write(s.invite_link())
@@ -2370,7 +2413,11 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
                 toast(mut s, false, r.message, mut cmds)
             }
         }
-        .HealthAll => s.square.health = (std.json.decode<HealthReply>(body) ?? HealthReply {}).data.models.clone(),
+        .HealthAll => {
+            let got = (std.json.decode<HealthReply>(body) ?? HealthReply {}).data
+            s.square.health = got.models.clone()
+            s.health = got.summary.clone()
+        }
         .HealthOne => {
             let got = (std.json.decode<HealthReply>(body) ?? HealthReply {}).data
             if got.model_name == s.square.open { s.square.detail = got.clone() }
@@ -2640,6 +2687,21 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
             }
         }
         .Invite => s.invite = (std.json.decode<TextReply>(body) ?? TextReply {}).data,
+        .Transfer => {
+            s.busy = false
+            if worked(mut s, r, "Transfer successful", mut cmds) {
+                s.dialog = .None
+                send(mut s, .Me, "GET", "/api/user/self", "", mut cmds)
+            }
+        }
+        .Uptime => {
+            s.uptime_busy = false
+            s.uptime = (std.json.decode<UptimeReply>(body) ?? UptimeReply {}).data.clone()
+        }
+        .PageText => {
+            s.page_ready = true
+            s.page_text = (std.json.decode<TextReply>(body) ?? TextReply {}).data.trim().clone()
+        }
         .TopupInfo => {
             s.wallet.info = (std.json.decode<TopupReply>(body) ?? TopupReply {}).data.clone()
             s.wallet.ready = true

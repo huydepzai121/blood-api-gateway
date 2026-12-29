@@ -66,7 +66,9 @@ pub fn draw_sign_in(s: State, mut v: web.View<Msg>) {
                             icon(mut v, if s.busy { "loader-circle" } else { "log-in" }, "24", if s.busy { "animate-spin" } else { "" })
                             v.text("Sign in")
                         }
+                        consent(s, "mt-1", mut v)
                     }
+                    consent_note(s, "By clicking sign in, you agree to our", mut v)
                 }
             }
         }
@@ -116,16 +118,101 @@ pub fn draw_sign_up(s: State, mut v: web.View<Msg>) {
                             password_input(s, .Password2, "confirmPassword", "Confirm password", "new-password", mut v)
                             password_match(s.password, s.password2, mut v)
                         }
+                        consent(s, "mt-1", mut v)
+                        let off = s.busy || (!s.agree && (s.site.user_agreement_enabled || s.site.privacy_policy_enabled))
                         v.button { v =>
                             v.class(AUTH_SUBMIT)
                             v.attr("type", "submit")
                             v.attr("data-slot", "button")
-                            v.disabled(s.busy)
+                            v.disabled(off)
                             v.text("Create account")
                         }
                     }
+                    consent_note(s, "By creating an account, you agree to our", mut v)
                 }
             }
+        }
+    }
+}
+
+/// The box to tick before signing in, when there are legal texts.
+priv fn consent(s: State, more: str, mut v: web.View<Msg>) {
+    let (terms, policy) = (s.site.user_agreement_enabled, s.site.privacy_policy_enabled)
+    if terms || policy {
+        box(mut v, "border-border/60 bg-muted/40 flex items-start gap-3 rounded-md border p-3 $more") { v =>
+            v.button { v =>
+                v.class(LEGAL_BOX)
+                v.attr("id", "legal-consent")
+                v.attr("type", "button")
+                v.attr("role", "checkbox")
+                v.attr("aria-checked", if s.agree { "true" } else { "false" })
+                v.attr("aria-labelledby", "legal-text")
+                v.attr("data-slot", "checkbox")
+                if s.agree { v.attr("data-checked", "") }
+                if !s.agree { v.attr("data-unchecked", "") }
+                v.on_click(.AgreeTerms)
+                if s.agree {
+                    v.span { v =>
+                        v.class("grid place-content-center text-current transition-none [&>svg]:size-3.5")
+                        v.attr("data-slot", "checkbox-indicator")
+                        icon(mut v, "check", "24", "")
+                    }
+                }
+            }
+            v.label { v =>
+                v.class(LEGAL_LABEL)
+                v.attr("id", "legal-text")
+                v.attr("data-slot", "label")
+                v.attr("for", "legal-consent")
+                span(mut v, "") { v =>
+                    v.text("I have read and agree to the")
+                    v.text(" ")
+                    if terms {
+                        legal_link("/user-agreement", "User Agreement", "text-primary hover:underline", mut v)
+                    }
+                    if terms && policy {
+                        v.text(" ")
+                        v.text("and")
+                        v.text(" ")
+                    }
+                    if policy {
+                        legal_link("/privacy-policy", "Privacy Policy", "text-primary hover:underline", mut v)
+                    }
+                    v.text(".")
+                }
+            }
+        }
+    }
+}
+
+priv fn legal_link(path: str, label: str, look: str, mut v: web.View<Msg>) {
+    v.a(path) { v =>
+        v.class(look)
+        v.attr("target", "_blank")
+        v.attr("rel", "noopener noreferrer")
+        v.text(label)
+    }
+}
+
+priv fn consent_note(s: State, text: str, mut v: web.View<Msg>) {
+    let (terms, policy) = (s.site.user_agreement_enabled, s.site.privacy_policy_enabled)
+    if terms || policy {
+        v.p { v =>
+            v.class("text-muted-foreground text-xs text-center")
+            v.text(text)
+            v.text(" ")
+            if terms {
+                legal_link("/user-agreement", "User Agreement", "hover:text-primary underline underline-offset-4", mut v)
+            }
+            if terms && policy {
+                v.text(" ")
+                v.text("and")
+                v.text(" ")
+            }
+            if policy {
+                legal_link("/privacy-policy", "Privacy Policy", "hover:text-primary underline underline-offset-4", mut v)
+            }
+            v.text(".")
         }
     }
 }

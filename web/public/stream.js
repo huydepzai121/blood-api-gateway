@@ -71,6 +71,10 @@
 
   // Port message: the server's answer {url, data}. Posts the signed order to the payment gateway, in a new
   // tab where the browser allows that after a request (Safari does not).
+  // Shows someone's own HTML (`data-page`) in a frame that may not run scripts.
+  const show = (el) => { if (el.sandbox?.length && !el.sandbox.contains("allow-scripts") && el.srcdoc !== el.dataset.page) el.srcdoc = el.dataset.page || ""; };
+  hooks.page = { mounted: show, updated: show };
+
   hooks.pay = {
     onPort(_el, message) {
       const { url, data } = JSON.parse(message);

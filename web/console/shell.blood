@@ -16,7 +16,8 @@ priv fn draw_page(s: State, mut v: web.View<Msg>) {
             .Setup => draw_setup(s, mut v),
             .SignUp => draw_sign_up(s, mut v),
             .Square | .SquareModel => draw_square_page(s, mut v),
-            .About => if s.auth == Auth.In { draw_shell(s, mut v) } else { draw_about(mut v) },
+            .About => if s.auth == Auth.In { draw_shell(s, mut v) } else { draw_text_page(s, mut v) },
+            .Agreement | .Privacy => draw_text_page(s, mut v),
             _ => draw_sign_in(s, mut v),
         }
     } else {
@@ -68,7 +69,7 @@ priv fn draw_shell(s: State, mut v: web.View<Msg>) {
                             .Wallet => draw_wallet(s, mut v),
                             .Profile => draw_profile(s, mut v),
                             .Security => draw_security(s, mut v),
-                            .About => draw_about(mut v),
+                            .About => draw_about(s, mut v),
                             _ => draw_later(s, mut v),
                         }
                     }
@@ -80,7 +81,7 @@ priv fn draw_shell(s: State, mut v: web.View<Msg>) {
 }
 
 pub fn draw_layers(s: State, mut v: web.View<Msg>) {
-    if s.nav_open && s.mobile && !is_square(s.route) {
+    if s.nav_open && s.mobile && !(is_public(s.route) && (s.route != Route.About || s.auth != Auth.In)) {
         draw_nav_sheet(s, mut v)
     }
     match s.sheet {
@@ -114,6 +115,7 @@ pub fn draw_layers(s: State, mut v: web.View<Msg>) {
         .DeleteVendor(id) => draw_delete_vendor(s, id, mut v),
         .PayConfirm => draw_pay_confirm(s, mut v),
         .Orders => draw_orders(s, mut v),
+        .Transfer => draw_transfer(s, mut v),
         .DashFilter => draw_dash_filter(s, mut v),
         .DashPrefs => draw_dash_prefs(s, mut v),
     }
@@ -605,7 +607,28 @@ priv fn later_text(r: Route) -> str {
 }
 
 /// What this program is, who made the original, and where its source is.
-priv fn draw_about(mut v: web.View<Msg>) {
+pub fn draw_about(s: State, mut v: web.View<Msg>) {
+    if !s.page_text.is_empty() {
+        box(mut v, "mx-auto w-full max-w-4xl px-6 pt-10") { v =>
+            if is_web_address(s.page_text) {
+                v.a(s.page_text) { v =>
+                    v.class(BTN_PRIMARY)
+                    v.attr("target", "_blank")
+                    v.attr("rel", "noopener noreferrer")
+                    v.attr("data-slot", "button")
+                    v.text("View document")
+                }
+            } else if s.page_text.starts_with("<") {
+                own_html(s.page_text, "About", mut v)
+            } else {
+                v.div { v =>
+                    v.class("legal-text $LEGAL_PROSE")
+                    v.attr("translate", "no")
+                    draw_markdown(s.page_text, 0, mut v)
+                }
+            }
+        }
+    }
     box(mut v, "mx-auto flex w-full max-w-2xl flex-col gap-4 px-6 py-10 text-sm leading-6") { v =>
         leaf(mut v, "h2", "text-xl font-semibold tracking-tight", "About")
         leaf(mut v, "p", "", "This console and gateway are a modified version of New API, rewritten in the Blood language. It is not an official New API release.")

@@ -24,6 +24,8 @@ pub enum Route {
     Profile
     Security
     About
+    Agreement
+    Privacy
     Square
     /// The details of the model named in `Square.open`.
     SquareModel
@@ -136,6 +138,8 @@ pub enum Dialog {
     DeleteVendor(i64)
     CleanLogs
     PayConfirm
+    /// Moves invitation rewards into the balance.
+    Transfer
     Orders
 }
 
@@ -268,6 +272,7 @@ pub enum Field {
     CodeCount
     RedeemCode
     TopupAmount
+    TransferAmount
     OrderSearch
     OldPassword
     DashFromDay
@@ -438,6 +443,9 @@ pub enum Msg {
     /// Asks before order number … counts as paid.
     FinishOrder(i64)
     CopyInvite
+    OpenTransfer
+    SendTransfer
+    UptimeAgain
     CopyUserId
     OpenPassword
     SavePassword
@@ -820,6 +828,17 @@ pub struct State {
     /// `https://host` of this page, for links to it.
     pub origin: str = ""
     pub invite: str = ""
+    /// The invitation code this visitor came with.
+    pub came_by: str = ""
+    /// Dollars of invitation rewards to move into the balance.
+    pub transfer: str = ""
+    pub uptime: Vec<UptimeGroup> = []
+    pub uptime_busy: bool = false
+    /// Speed and success of the last day, all models together. For administrators.
+    pub health: Health = Health {}
+    /// Text of the open agreement, policy or about page.
+    pub page_text: str = ""
+    pub page_ready: bool = false
     pub wallet: Wallet = Wallet {}
     pub redeem_text: str = ""
     pub sessions: Vec<LoginSession> = []
@@ -834,7 +853,7 @@ pub fn State.open(init_state: str) -> State {
     let route = route_of(form.get("path") ?? "/")
     let narrow = form.get("narrow") is .Some(_)
     let square = Square { open: model_in(form.get("path") ?? "/"), word: (form.get("search") ?? "").clone() }
-    State { route, square, paging: first_page(route, narrow), narrow, origin: (form.get("origin") ?? "").clone(), lang: known_lang(form.get("lang") ?? "en") }
+    State { route, square, paging: first_page(route, narrow), narrow, origin: (form.get("origin") ?? "").clone(), came_by: (form.get("aff") ?? "").clone(), lang: known_lang(form.get("lang") ?? "en") }
 }
 
 /// Logs show 100 lines a page, the admin lists 10 on a phone, and other lists 20.
@@ -900,6 +919,8 @@ pub fn route_of(target: str) -> Route {
         "/profile" => return .Profile,
         "/security" => return .Security,
         "/about" => return .About,
+        "/user-agreement" => return .Agreement,
+        "/privacy-policy" => return .Privacy,
         "/pricing" => return .Square,
         _ => {},
     }
@@ -934,6 +955,8 @@ pub fn route_path(r: Route) -> str {
         .Profile => "/profile",
         .Security => "/security",
         .About => "/about",
+        .Agreement => "/user-agreement",
+        .Privacy => "/privacy-policy",
         .Square | .SquareModel => "/pricing",
         .Later(i) => nav_items()[i].path.clone(),
         .NotFound => "/404",
@@ -945,6 +968,9 @@ pub fn model_in(target: str) -> str {
     let cut = (try target.find("?")).ok() ?? target.len()
     if target.starts_with("/pricing/") { web.percent_decode(target[9..cut], false) } else { "" }
 }
+
+/// Public pages whose text comes from the settings.
+pub fn is_text_page(r: Route) -> bool { r == Route.About || r == Route.Agreement || r == Route.Privacy }
 
 pub fn is_square(r: Route) -> bool { r == Route.Square || r == Route.SquareModel }
 
@@ -977,6 +1003,8 @@ pub fn route_title(r: Route) -> str {
         .Profile => "Profile",
         .Security => "Security & Access",
         .About => "About",
+        .Agreement => "User Agreement",
+        .Privacy => "Privacy Policy",
         .Square | .SquareModel => "Model Square",
         .Later(i) => nav_items()[i].label.clone(),
         .NotFound => "Page not found",
@@ -985,7 +1013,7 @@ pub fn route_title(r: Route) -> str {
 
 pub fn is_public(r: Route) -> bool {
     match r {
-        .Setup | .SignIn | .SignUp | .About | .Square | .SquareModel => true,
+        .Setup | .SignIn | .SignUp | .About | .Agreement | .Privacy | .Square | .SquareModel => true,
         _ => false,
     }
 }

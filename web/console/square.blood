@@ -25,6 +25,110 @@ pub fn draw_square_page(s: State, mut v: web.View<Msg>) {
     draw_layers(s, mut v)
 }
 
+/// The agreement, the policy, and the about page of someone who isn't signed in.
+pub fn draw_text_page(s: State, mut v: web.View<Msg>) {
+    let title = route_title(s.route)
+    box(mut v, "bg-background text-foreground relative min-h-svh overflow-x-clip") { v =>
+        public_header(s, mut v)
+        v.main_el { v =>
+            v.class("container px-4 py-6 pt-20 md:px-4")
+            if s.route == Route.About {
+                draw_about(s, mut v)
+            } else if !s.page_ready {
+                v.div { v =>
+                    v.class("flex min-h-60 items-center justify-center")
+                    v.attr("role", "status")
+                    icon(mut v, "loader-circle", "24", "text-muted-foreground size-5 animate-spin")
+                }
+            } else if s.page_text.is_empty() {
+                box(mut v, "mx-auto max-w-2xl py-12") { v =>
+                    v.div { v =>
+                        v.class(PANEL_GAP)
+                        v.attr("data-slot", "card")
+                        v.attr("data-size", "default")
+                        v.div { v =>
+                            v.class(PANEL_GAP_HEAD)
+                            v.attr("data-slot", "card-header")
+                            box(mut v, "flex flex-row items-center gap-4") { v =>
+                                box(mut v, "bg-muted rounded-lg p-2") { v =>
+                                    icon(mut v, "file-warning", "24", "text-muted-foreground h-5 w-5")
+                                }
+                                box(mut v, "space-y-1") { v =>
+                                    v.div { v =>
+                                        v.class("text-lg font-semibold")
+                                        v.attr("data-slot", "card-title")
+                                        v.text(title)
+                                    }
+                                    leaf(mut v, "p", "text-muted-foreground text-sm", if s.route == Route.Agreement { "The administrator has not configured a user agreement yet." } else { "The administrator has not configured a privacy policy yet." })
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if is_web_address(s.page_text) {
+                box(mut v, "mx-auto max-w-2xl py-12") { v =>
+                    v.div { v =>
+                        v.class(PANEL_GAP)
+                        v.attr("data-slot", "card")
+                        v.attr("data-size", "default")
+                        v.div { v =>
+                            v.class(PANEL_GAP_HEAD)
+                            v.attr("data-slot", "card-header")
+                            v.div { v =>
+                                v.class("text-base leading-snug font-medium group-data-[size=sm]/card:text-sm")
+                                v.attr("data-slot", "card-title")
+                                v.text(title)
+                            }
+                        }
+                        v.div { v =>
+                            v.class("px-4 group-data-[size=sm]/card:px-3 space-y-4")
+                            v.attr("data-slot", "card-content")
+                            leaf(mut v, "p", "text-muted-foreground text-sm", "The administrator configured an external link for this document.")
+                            v.a(s.page_text) { v =>
+                                v.class(BTN_PRIMARY)
+                                v.attr("target", "_blank")
+                                v.attr("rel", "noopener noreferrer")
+                                v.attr("data-slot", "button")
+                                v.text("View document")
+                            }
+                        }
+                    }
+                }
+            } else if s.page_text.starts_with("<") {
+                own_html(s.page_text, title, mut v)
+            } else {
+                box(mut v, "mx-auto max-w-4xl space-y-6 py-12") { v =>
+                    box(mut v, "space-y-2") { v =>
+                        leaf(mut v, "h1", "text-3xl font-semibold tracking-tight", title)
+                    }
+                    v.div { v =>
+                        v.class("legal-text $LEGAL_PROSE")
+                        v.attr("translate", "no")
+                        draw_markdown(s.page_text, 0, mut v)
+                    }
+                }
+            }
+        }
+    }
+    draw_layers(s, mut v)
+}
+
+/// Someone's own HTML, shut in a frame that can run nothing and reach nothing. The framework refuses
+/// `srcdoc`, so a hook in stream.js sets it, and only on a frame that is sandboxed without scripts.
+pub fn own_html(text: str, title: str, mut v: web.View<Msg>) {
+    v.el("iframe") { v =>
+        v.class("h-[75vh] w-full border-0 bg-white")
+        v.attr("sandbox", "allow-popups")
+        v.attr("title", title)
+        v.attr("data-bw-hook", "page")
+        v.attr("data-page", text)
+    }
+}
+
+pub fn is_web_address(text: str) -> bool {
+    (text.starts_with("https://") || text.starts_with("http://")) && !text.contains(" ") && !text.contains("\n")
+}
+
 priv fn public_header(s: State, mut v: web.View<Msg>) {
     v.header { v =>
         v.class("pointer-events-none fixed inset-x-0 top-0 z-50")
@@ -76,9 +180,8 @@ priv fn public_header(s: State, mut v: web.View<Msg>) {
                     }
                     if !s.hides("nav.pricing") {
                         v.a("/pricing") { v =>
-                            v.class(PUB_LINK_ON)
+                            v.class(if is_square(s.route) { PUB_LINK_ON } else { PUB_LINK })
                             v.attr("title", "Model Square")
-                            v.attr("aria-current", "page")
                             v.on_click(.Go(.Square))
                             v.text("Model Square")
                         }
@@ -102,7 +205,7 @@ priv fn public_header(s: State, mut v: web.View<Msg>) {
                     }
                     if !s.hides("nav.about") {
                         v.a("/about") { v =>
-                            v.class(PUB_LINK)
+                            v.class(if s.route == Route.About { PUB_LINK_ON } else { PUB_LINK })
                             v.attr("title", "About")
                             v.on_click(.Go(.About))
                             v.text("About")

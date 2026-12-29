@@ -130,6 +130,7 @@ pub fn answer(req: http.Request, path: str, web_dir: str, started: i64, rid: str
         "POST /api/redemption/batch" => return delete_codes(req)?,
         "DELETE /api/redemption/invalid" | "POST /api/redemption/invalid/clear" => return delete_dead_codes()?,
         "GET /api/data" => return hourly(query, .None, false)?,
+        "GET /api/data/perf-metrics/summary" => return health_summary(query, .Some(user))?,
         "GET /api/data/users" => return hourly(query, .None, true)?,
         "POST /api/option/payment_compliance" => return if user.role == ROLE_ROOT { confirm_terms(user, req)? } else { forbidden() },
         "GET /api/models" | "GET /api/models/search" => return list_models(query)?,

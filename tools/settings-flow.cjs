@@ -1,8 +1,9 @@
+// Usage: RUN=folder node tools/settings-flow.cjs   The folder holds the built server (gateway) and console (web); r.db in it is thrown away.
 // functional check of settings, bell, channel tests on a throw-away database (port 3201)
 const { chromium } = require('playwright'); const {spawn}=require('child_process'); const fs=require('fs');
-const w=(p,t=350)=>p.waitForTimeout(t); let bad=0; const ok=(n,x,i='')=>{console.log((x?'ok   ':'FAIL ')+n+(x?'':' '+i)); if(!x)bad++};
-(async()=>{ for(const f of ['r.db','r.db-wal','r.db-shm']) fs.rmSync('/home/user/run/'+f,{force:true});
- const S=spawn('./gateway',{cwd:'/home/user/run',env:{...process.env,PORT:'3201',SQLITE_PATH:'r.db',WEB_DIR:'web'}}); await new Promise(r=>setTimeout(r,900));
+const RUN=process.env.RUN||'.'; const w=(p,t=350)=>p.waitForTimeout(t); let bad=0; const ok=(n,x,i='')=>{console.log((x?'ok   ':'FAIL ')+n+(x?'':' '+i)); if(!x)bad++};
+(async()=>{ for(const f of ['r.db','r.db-wal','r.db-shm']) fs.rmSync(RUN+'/'+f,{force:true});
+ const S=spawn('./gateway',{cwd:RUN,env:{...process.env,PORT:'3201',SQLITE_PATH:'r.db',WEB_DIR:'web'}}); await new Promise(r=>setTimeout(r,900));
  const B='http://127.0.0.1:3201', J={'content-type':'application/json'};
  const post=(u,d,h={})=>fetch(B+u,{method:'POST',headers:{...J,...h},body:JSON.stringify(d)}).then(r=>r.json());
  await post('/api/setup',{username:'root',password:'rootpass123',confirmPassword:'rootpass123'});
@@ -30,7 +31,7 @@ const w=(p,t=350)=>p.waitForTimeout(t); let bad=0; const ok=(n,x,i='')=>{console
  await p.reload();await w(p,700); ok('bell stays read',(await p.innerText('#menu-bell')).trim()==='');
  await go('/system-settings/billing/group-pricing'); await p.click('#add-row'); const g=p.locator('tbody tr').last().locator('input'); await g.nth(0).fill('pro'); await g.nth(1).fill('2'); await p.click('#save-settings');await w(p,600); await p.reload();await w(p,700); ok('group kept',await p.locator('tbody tr').count()===4,await p.locator('tbody tr').count());
  await p.locator('tbody tr').last().locator('input').nth(1).fill('abc'); await p.click('#save-settings');await w(p,500); const t1=await p.innerText('body'); ok('bad ratio refused',!t1.includes('Settings saved'),''); 
- await go('/system-settings/models/gemini'); const ta=p.locator('textarea').first(); await ta.fill('{"a":'); await p.click('#save-settings');await w(p,300); ok('bad JSON refused',(await body()).includes('is not valid JSON')); await ta.fill('{"a":1}'); await p.getByRole('button',{name:'Format JSON'}).first().click(); ok('JSON formatted',await ta.inputValue()==='{\n  "a": 1\n}'); await p.click('#save-settings');await w(p,500); ok('unused setting says so',(await body()).includes('does not use these yet'));
+ await go('/system-settings/models/gemini'); const ta=p.locator('textarea').first(); await ta.fill('{"a":'); await p.click('#save-settings');await w(p,300); ok('bad JSON refused',(await body()).includes('is not valid JSON')); await ta.fill('{"a":1}'); await p.getByRole('button',{name:'Format JSON'}).first().click(); ok('JSON formatted',await ta.inputValue()==='{\n  "a": 1\n}'); await p.click('#save-settings');await w(p,500); ok('a used setting saves quietly',!(await body()).includes('does not use these yet')); await go('/system-settings/operations/email'); await p.getByPlaceholder('smtp.example.com').fill('mail.test'); await p.click('#save-settings');await w(p,500); ok('unused setting says so',(await body()).includes('does not use these yet'));
  await go('/system-settings/request-policies/health'); await p.getByRole('switch',{name:'Disable on failure'}).click(); ok('health text follows the switch',(await body()).includes('disabled automatically.')); 
  await p.locator('[id^=menu-opt-]').first().click();await w(p); const o=p.locator('[role=listbox] [role=option], [role=listbox] button'); ok('choice opens',await o.count()>1); const last=(await o.last().innerText()).trim(); await o.last().click();await w(p,200); ok('choice picked',(await p.locator('[id^=menu-opt-]').first().innerText()).includes(last));
  await go('/system-settings/billing/payment'); ok('confirm needs the tick',await p.isDisabled('#confirm-terms')); await p.click('#agree-terms'); await p.click('#confirm-terms');await w(p,700); ok('terms confirmed',(await body()).includes('Compliance confirmed'));

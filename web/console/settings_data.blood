@@ -70,7 +70,7 @@ pub const SECTIONS: [Section; 39] = [
 ]
 
 /// Settings the gateway or the console acts on. The others are kept, and used by nothing yet.
-pub const WORKING: [str; 46] = [
+pub const WORKING: [str; 79] = [
     "SystemName",
     "Logo",
     "Notice",
@@ -117,6 +117,39 @@ pub const WORKING: [str; 46] = [
     "perf_metrics_setting.enabled",
     "perf_metrics_setting.bucket_time",
     "perf_metrics_setting.retention_days",
+    "QuotaForInviter",
+    "QuotaForInvitee",
+    "console_setting.uptime_kuma_enabled",
+    "list.uptime",
+    "monitor_setting.auto_test_channel_enabled",
+    "monitor_setting.auto_test_channel_minutes",
+    "monitor_setting.channel_test_mode",
+    "ChannelDisableThreshold",
+    "AutomaticEnableChannelEnabled",
+    "channel_affinity_setting.enabled",
+    "channel_affinity_setting.session_mode",
+    "channel_affinity_setting.switch_on_success",
+    "channel_affinity_setting.keep_on_channel_disabled",
+    "channel_affinity_setting.max_entries",
+    "channel_affinity_setting.default_ttl_seconds",
+    "claude.model_headers_settings",
+    "claude.thinking_adapter_enabled",
+    "claude.thinking_adapter_budget_tokens_percentage",
+    "gemini.safety_settings",
+    "gemini.version_settings",
+    "gemini.thinking_adapter_enabled",
+    "gemini.thinking_adapter_budget_tokens_percentage",
+    "gemini.supported_imagine_models",
+    "gemini.function_call_thought_signature_enabled",
+    "gemini.remove_function_response_id_enabled",
+    "global.pass_through_request_enabled",
+    "global.thinking_model_blacklist",
+    "DataExportEnabled",
+    "log_setting.max_range_days",
+    "DisplayTokenStatEnabled",
+    "legal.user_agreement",
+    "legal.privacy_policy",
+    "About",
 ]
 
 priv fn open(class: str) -> Item { Item { part: .Open, options: class.clone() } }

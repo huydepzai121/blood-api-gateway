@@ -83,7 +83,9 @@ pub fn draw_overview(s: State, mut v: web.View<Msg>) {
             }
             box(mut v, "grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1fr)_22rem]") { v =>
                 box(mut v, "grid min-w-0 grid-cols-1 gap-4 lg:grid-cols-2") { v =>
-                    health_panel(mut v)
+                    if s.is_admin() {
+                        health_panel(s, mut v)
+                    }
                     if s.site.api_info.is_empty() {
                         empty_panel(TILE_ICON_BLUE, "route", "API Info", "Configured routes and latency checks", "h-72", "No API routes configured", mut v)
                     } else {
@@ -100,7 +102,11 @@ pub fn draw_overview(s: State, mut v: web.View<Msg>) {
                         faq_panel(s, mut v)
                     }
                 }
-                empty_panel(TILE_ICON_GREEN, "activity", "Uptime", "Grouped monitor status from Uptime Kuma", "h-80", "No uptime monitoring configured", mut v)
+                if s.uptime.is_empty() {
+                    empty_panel(TILE_ICON_GREEN, "activity", "Uptime", "Grouped monitor status from Uptime Kuma", "h-80", "No uptime monitoring configured", mut v)
+                } else {
+                    uptime_panel(s, mut v)
+                }
             }
         }
     }
@@ -228,7 +234,9 @@ priv fn credit_box(s: State, recent: i64, mut v: web.View<Msg>) {
     }
 }
 
-priv fn health_panel(mut v: web.View<Msg>) {
+priv fn health_panel(s: State, mut v: web.View<Msg>) {
+    let all = s.health
+    let some = !s.square.health.is_empty()
     box(mut v, "lg:col-span-2") { v =>
         v.section { v =>
             v.class("bg-card h-full overflow-hidden rounded-2xl border shadow-xs")
@@ -243,7 +251,7 @@ priv fn health_panel(mut v: web.View<Msg>) {
             }
             box(mut v, "space-y-3 p-4 sm:p-5") { v =>
                 box(mut v, "grid grid-cols-3 gap-2") { v =>
-                    for (class, icon_name, label) in [(HEALTH_ICON_OK, "heart-pulse", "Success rate"), (GIFT_ICON, "timer", "Average latency"), (HEALTH_ICON_INFO, "gauge", "Throughput")] {
+                    for (class, icon_name, label, value, ink) in [(HEALTH_ICON_OK, "heart-pulse", "Success rate", if some { rate_text(all.success_rate) } else { "—" }, if some { rate_ink(all.success_rate) } else { "text-muted-foreground" }), (GIFT_ICON, "timer", "Average latency", delay_text(all.avg_latency_ms), ""), (HEALTH_ICON_INFO, "gauge", "Throughput", speed_text(all.avg_tps), "")] {
                         box(mut v, "bg-muted/40 rounded-xl px-3 py-2.5") { v =>
                             box(mut v, "text-muted-foreground flex items-center gap-1.5 text-[11px] font-medium") { v =>
                                 v.span { v =>
@@ -253,7 +261,33 @@ priv fn health_panel(mut v: web.View<Msg>) {
                                 }
                                 leaf(mut v, "span", "truncate", label)
                             }
-                            leaf(mut v, "div", "mt-1.5 font-mono text-sm font-semibold tabular-nums text-muted-foreground", "—")
+                            leaf(mut v, "div", "mt-1.5 font-mono text-sm font-semibold tabular-nums $ink", value)
+                        }
+                    }
+                }
+                if some {
+                    box(mut v, "") { v =>
+                        leaf(mut v, "span", "text-muted-foreground mb-1 block text-[11px] font-medium", "Top models by traffic")
+                        box(mut v, "grid grid-cols-1 gap-x-4 sm:grid-cols-2") { v =>
+                            for i in 0..std.num.min(s.square.health.len(), 6) {
+                                let m = s.square.health[i]
+                                v.div { v =>
+                                    v.class("flex items-center justify-between gap-2 rounded px-1.5 py-1")
+                                    v.key(m.model_name)
+                                    v.span { v =>
+                                        v.class("min-w-0 flex-1 truncate font-mono text-[11px]")
+                                        v.attr("translate", "no")
+                                        v.text(m.model_name)
+                                    }
+                                    span(mut v, "inline-flex shrink-0 items-center gap-1") { v =>
+                                        v.span { v =>
+                                            v.class("size-1.5 rounded-full ${rate_fill(m.success_rate)}")
+                                            v.attr("aria-hidden", "true")
+                                        }
+                                        leaf(mut v, "span", "font-mono text-[11px] font-semibold tabular-nums ${rate_ink(m.success_rate)}", rate_text(m.success_rate))
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -982,6 +1016,89 @@ priv fn news_panel(s: State, mut v: web.View<Msg>) {
                 }
             }
         }
+    }
+}
+
+priv fn uptime_panel(s: State, mut v: web.View<Msg>) {
+    box(mut v, "overflow-hidden rounded-2xl border bg-card shadow-xs") { v =>
+        box(mut v, "border-b px-4 py-3 sm:px-5") { v =>
+            box(mut v, "flex items-start justify-between gap-2") { v =>
+                box(mut v, "flex flex-col gap-1") { v =>
+                    box(mut v, "text-sm font-semibold") { v =>
+                        span(mut v, "flex items-center gap-2") { v =>
+                            v.span { v =>
+                                v.class(TILE_ICON_GREEN)
+                                v.attr("aria-hidden", "true")
+                                icon(mut v, "activity", "24", "")
+                            }
+                            v.text("Uptime")
+                        }
+                    }
+                    leaf(mut v, "div", "text-muted-foreground text-xs", "Grouped monitor status from Uptime Kuma")
+                }
+                v.button { v =>
+                    v.class(API_PING)
+                    v.attr("type", "button")
+                    v.attr("id", "uptime-again")
+                    v.attr("data-slot", "button")
+                    v.attr("aria-label", "Refresh")
+                    v.disabled(s.uptime_busy)
+                    v.on_click(.UptimeAgain)
+                    icon(mut v, "rotate-cw", "24", if s.uptime_busy { "size-3.5 animate-spin" } else { "size-3.5" })
+                }
+            }
+        }
+        box(mut v, "sm:p-5 p-0") { v =>
+            box(mut v, "h-80 overflow-y-auto") { v =>
+                for i in 0..s.uptime.len() {
+                    let g = s.uptime[i]
+                    box(mut v, "bg-muted/30 border-border/60 border-b px-3 py-2 sm:px-5") { v =>
+                        box(mut v, "flex items-center gap-2") { v =>
+                            v.h4 { v =>
+                                v.class("text-muted-foreground text-xs font-semibold tracking-wider uppercase")
+                                v.attr("translate", "no")
+                                v.text(g.category)
+                            }
+                            leaf(mut v, "span", "text-muted-foreground/40 font-mono text-xs tabular-nums", "${g.monitors.len()}")
+                        }
+                    }
+                    for j in 0..g.monitors.len() {
+                        let m = g.monitors[j]
+                        let last = j + 1 == g.monitors.len()
+                        let edge = if !last { "border-border/40 border-b" } else if i + 1 < s.uptime.len() { "border-border/60 border-b" } else { "" }
+                        box(mut v, "hover:bg-muted/40 flex items-center justify-between gap-2 px-3 py-2 transition-colors sm:px-5 sm:py-2.5 $edge") { v =>
+                            box(mut v, "flex min-w-0 items-center gap-2.5") { v =>
+                                leaf(mut v, "span", "inline-block size-2 rounded-full ${uptime_colour(m.status)}", "")
+                                v.span { v =>
+                                    v.class("truncate text-sm")
+                                    v.attr("translate", "no")
+                                    v.text(m.name)
+                                }
+                                if !m.group.is_empty() {
+                                    v.span { v =>
+                                        v.class("text-muted-foreground/40 shrink-0 text-xs")
+                                        v.attr("translate", "no")
+                                        v.text("(${m.group})")
+                                    }
+                                }
+                            }
+                            leaf(mut v, "span", "text-foreground shrink-0 font-mono text-sm font-semibold tabular-nums", "${std.text.fmt_f64_fixed(m.uptime * 100.0, 2)}%")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Up, down, waiting, and under repair, as Uptime Kuma counts them.
+priv fn uptime_colour(status: i64) -> str {
+    match status {
+        1 => "bg-emerald-500",
+        0 => "bg-red-500",
+        2 => "bg-amber-500",
+        3 => "bg-blue-500",
+        _ => "bg-muted-foreground/40",
     }
 }
 
