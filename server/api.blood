@@ -14,6 +14,13 @@ priv fn missing(route: str) -> http.Response {
 /// `text` as a positive id, or 0.
 priv fn id_of(text: str) -> i64 { std.num.max(std.num.parse_i64(text) ?? 0, 0) }
 
+/// What follows `head` in the path when it is one more part, or `None`.
+pub fn tail_of(path: str, head: str) -> Option<str> {
+    if !path.starts_with(head) { return .None }
+    let rest = path[head.len()..path.len()].clone()
+    if rest.is_empty() || rest.contains("/") { .None } else { .Some(percent_plain(rest)) }
+}
+
 /// Answers a request and notes it in the audit log where it belongs there.
 pub fn answer(req: http.Request, path: str, web_dir: str, started: i64, rid: str) -> http.Response
     needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs }
@@ -35,6 +42,17 @@ priv fn respond(req: http.Request, path: str, web_dir: str, started: i64, rid: s
             "/dashboard/billing/subscription" | "/v1/dashboard/billing/subscription" => return billing(req, false, rid)?,
             "/dashboard/billing/usage" | "/v1/dashboard/billing/usage" => return billing(req, true, rid)?,
             _ => {},
+        }
+    }
+    if path.starts_with("/v1/") && req.method() is .Get {
+        if tail_of(path, "/v1/videos/") is .Some(id) { return show_clip(req, id, true, rid)? }
+        if tail_of(path, "/v1/video/generations/") is .Some(id) { return show_clip(req, id, false, rid)? }
+        let results = "/artifacts"
+        if path.starts_with("/v1/tasks/") {
+            let id = path[10..path.len()].clone()
+            let user = match caller_of(req, rid)? { .Ok(u) => u, .Err(r) => return r }
+            if id.ends_with(results) { return task_results(user, percent_plain(id[0..id.len() - results.len()]), false)? }
+            if !id.is_empty() && !id.contains("/") { return task_state(user, percent_plain(id))? }
         }
     }
     if path.starts_with("/v1/") || path == "/v1" {
@@ -139,6 +157,10 @@ priv fn respond(req: http.Request, path: str, web_dir: str, started: i64, rid: s
         "POST /api/user/sessions/revoke-others" => return end_other_sessions(user, req)?,
         "GET /api/verify/methods" => return proof_methods(user, query)?,
         "POST /api/verify" => return verify_person(user, req)?,
+        "GET /api/mj/self" => return list_drawings(user, query, false)?,
+        "GET /api/mj" => return if user.role >= ROLE_ADMIN { list_drawings(user, query, true)? } else { forbidden() },
+        "GET /api/task/self" => return list_tasks(user, query, false)?,
+        "GET /api/task" => return if user.role >= ROLE_ADMIN { list_tasks(user, query, true)? } else { forbidden() },
         "GET /api/data/self" => return hourly(query, .Some(user.id), false)?,
         "GET /api/log/self/export" => return if user.role < ROLE_ADMIN && !setting_on("log_setting.user_export_enabled") { refuse("Log export is disabled") } else { export_logs(query, .Some(user.id))? },
         "GET /api/log/self/stat" => return if too_long(query) is .Some(why) { refuse(why) } else { log_stat(query, .Some(user.id))? },
@@ -154,6 +176,7 @@ priv fn respond(req: http.Request, path: str, web_dir: str, started: i64, rid: s
             return ok_data(t.json())
         }
     }
+    if parts.len() == 5 && parts[2] == "task" && route == "GET /api/task/${parts[3]}/artifacts" { return task_results(user, percent_plain(parts[3]), true)? }
     if parts.len() >= 5 && parts[2] == "user" && parts[3] == "sessions" {
         let sid = parts[4]
         if route == "DELETE /api/user/sessions/$sid" || route == "POST /api/user/sessions/$sid/revoke" { return end_session(user, sid)? }
@@ -306,7 +329,7 @@ priv fn chats_of(presets: str) -> str {
 }
 
 /// Settings this version cannot change yet, at New API's defaults.
-priv const STATUS_DEFAULTS: str = "\"enable_batch_update\":false,\"enable_drawing\":true,\"enable_task\":true,\"mj_notify_enabled\":false,\"telegram_bot_name\":\"\",\"telegram_oauth_configured\":false,\"wechat_qrcode\":\"\""
+priv const STATUS_DEFAULTS: str = "\"enable_batch_update\":false,\"enable_drawing\":true,\"enable_task\":true,\"telegram_bot_name\":\"\",\"telegram_oauth_configured\":false,\"wechat_qrcode\":\"\""
 
 /// A list setting as JSON, or an empty list while its switch is off.
 priv fn shown_list(key: str, on: str) -> str needs { sql.Db } { if setting_on(on) { setting(key) } else { "[]" } }
@@ -337,6 +360,7 @@ priv fn status(started: i64) -> http.Response needs { sql.Db } {
     let presets = setting("list.chats")
     out.push("\"chat_presets\":$presets,\"chats\":${chats_of(presets)},")
     out.push("\"default_use_auto_group\":${setting_on("DefaultUseAutoGroup")},")
+    out.push("\"mj_notify_enabled\":${setting_on("MjNotifyEnabled")},")
     out.push(STATUS_DEFAULTS)
     out.push("}")
     ok_data(out)

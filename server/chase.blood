@@ -1,0 +1,95 @@
+/// Asks providers how the tasks given to them are doing, every 15 seconds while there are any. The questions are asked by a
+/// thread of their own, because the database belongs to the one that serves requests.
+namespace server
+
+pub struct Chase {
+    asks: Vec<Question> = [],
+    news: Vec<Told> = [],
+    /// Questions given out whose answers have not been filed.
+    waiting: i64 = 0,
+    asked: i64 = 0,
+}
+
+/// One question: about all pictures of a channel, or about one task.
+priv struct Question { task: i64, call: http.ClientRequest }
+priv struct Told { task: i64, status: u16, reply: str }
+
+/// Tasks looked at in one round, and seconds between two rounds.
+priv const MOST_TASKS: i64 = 1000
+priv const ROUND_SECONDS: i64 = 15
+/// A task that is still open after three days has failed.
+priv const LONGEST: i64 = 72 * 3600
+
+pub fn run_chase(box: std.sync.Shared<std.sync.Mutex<Chase>>) needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    try {
+        while true {
+            let next = std.sync.Shared.with_mutex(box, { mut c => (try c.asks.remove(0)).ok() })
+            let .Some(q) = move next else {
+                std.tasks.sleep(std.time.millis(500))?
+                continue
+            }
+            let limit = http.ClientTimeout { connect_ms: 5_000, headers_ms: 15_000, total_ms: 15_000, idle_ms: 15_000 }
+            let told = match try http.Client.execute(q.call.with_timeout(limit)) {
+                .Ok(r) => Told { task: q.task, status: r.status, reply: std.text.from_utf8_lossy(r.body) },
+                .Err(_) => Told { task: q.task, status: 502, reply: "" },
+            }
+            std.sync.Shared.with_mutex(box, { mut c => c.news.push(move told) })
+        }
+    } catch { std.tasks.Cancelled => {} }
+}
+
+/// Files what was heard and asks again when it is time. Runs once a second.
+pub fn chase_tasks(box: std.sync.Shared<std.sync.Mutex<Chase>>) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    let now = now_s()
+    let (news, due) = std.sync.Shared.with_mutex(box, { mut c =>
+        let news = std.mem.replace(mut c.news, [])
+        c.waiting -= news.len().to_i64()
+        let due = c.waiting == 0 && now - c.asked >= ROUND_SECONDS
+        if due { c.asked = now }
+        (news, due)
+    })
+    for n in news {
+        if n.task == 0 {
+            if n.status == 200 { file_drawings(n.reply)? } else { std.sys.Stdio.eprintln("a channel answered a question about its pictures with status ${n.status}") }
+            continue
+        }
+        if Task.open(n.task)? is .Some(t) { t.hear(n.status, n.reply)? }
+    }
+    if !due { return }
+    let asks: Vec<Question> = []
+    let by_channel: std.Map<i64, Vec<str>> = std.Map.new()
+    for d in open_drawings()? {
+        if d.mj_id.is_empty() { d.fail_with(d.fail_reason, "")?; continue }
+        // A channel that stopped answering leaves its tasks open; the original waits for an answer to end them.
+        if by_channel.get_view(d.channel_id) is .Some(_) { let _ = by_channel.modify(d.channel_id, { mut l => l.push(jstr(d.mj_id)) }) } else { by_channel.insert(d.channel_id, [jstr(d.mj_id)]) }
+    }
+    for (id, ids) in by_channel.entries() {
+        let question: Option<http.ClientRequest> = match Channel.find(id) { .Some(c) => c.pictures_call(ids), .None => .None }
+        match question {
+            .Some(call) => asks.push(Question { task: 0, call }),
+            .None => for d in open_drawings()? { if d.channel_id == id { d.fail_with("Failed to get the channel information. Please contact the administrator", "")? } },
+        }
+    }
+    for t in open_tasks(MOST_TASKS)? {
+        if now - t.submit_time > LONGEST { t.fail_with("Task timed out", "")?; continue }
+        // Tasks of formats that this version does not speak stay as they are.
+        if t.plugin != SORA { continue }
+        match Channel.find(t.channel_id) {
+            .Some(c) => match (try http.ClientRequest.get("${c.origin()}/v1/videos/${percent(t.upstream_id)}").with_bearer(c.key.trim())).ok() {
+                .Some(call) => asks.push(Question { task: t.id, call }),
+                .None => {},
+            },
+            .None => t.fail_with("Failed to get channel info, channel ID: ${t.channel_id}", "")?,
+        }
+    }
+    std.sync.Shared.with_mutex(box, { mut c =>
+        c.waiting = asks.len().to_i64()
+        c.asks = move asks
+    })
+}
+
+/// The question about the pictures `ids`, each a JSON string.
+priv fn Channel.pictures_call(c: Channel, ids: [str]) -> Option<http.ClientRequest> {
+    let call = http.ClientRequest.post("${c.origin()}/mj/task/list-by-condition").with_json_body("{\"ids\":${jlist(ids)}}")
+    (try call.with_header("mj-api-secret", c.key.trim())).ok()
+}

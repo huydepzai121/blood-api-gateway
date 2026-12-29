@@ -86,7 +86,9 @@ pub fn Channel.origin(c: Channel) -> str {
     }
     match c.kind {
         1 | 55 => "https://api.openai.com",
+        2 => "https://oa.api2d.net",
         4 => "http://localhost:11434",
+        5 => "https://api.openai-sb.com",
         6 => "https://api.openaimax.com",
         7 => "https://api.ohmygpt.com",
         10 => "https://aiproxy.io",

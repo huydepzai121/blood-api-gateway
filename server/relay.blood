@@ -53,6 +53,10 @@ pub struct Flight {
     beta: str = "",
     /// Set for calls that aren't about models: signing in through another service, and card payments.
     errand: Option<Errand> = .None,
+    /// Set for files that are passed on as they come.
+    through: Option<Through> = .None,
+    /// How often such a file was found to be elsewhere.
+    hops: i64 = 0,
     /// What was set aside to pay for it.
     hold: Hold = Hold {},
 }
@@ -62,6 +66,14 @@ pub fn Flight.for_errand(move e: Errand, request_id: str) -> Flight needs { std.
     Flight {
         username: "", channel_id: 0, model: "", group: "", path: "", request_id: request_id.clone(), stream: false, started_ns: std.sys.Clock.now(),
         token: Token {}, way: .OpenAi, heard: .OpenAi, voice: Voice { way: .OpenAi, stream: false, model: "" }, errand: .Some(move e),
+    }
+}
+
+/// A flight that carries a file.
+pub fn Flight.for_file(what: Through, request_id: str) -> Flight needs { std.sys.Clock } {
+    Flight {
+        username: "", channel_id: 0, model: "", group: "", path: "", request_id: request_id.clone(), stream: false, started_ns: std.sys.Clock.now(),
+        token: Token {}, way: .OpenAi, heard: .OpenAi, voice: Voice { way: .OpenAi, stream: false, model: "" }, through: .Some(what),
     }
 }
 
@@ -205,7 +217,7 @@ priv fn with_extra(move call: http.ClientRequest, model: str) -> http.ClientRequ
 }
 
 /// The JSON object with the fields in `drop` left out and `more` (as `"name":value`) added.
-priv fn refit(c: std.json.Cursor, drop: [str], more: [str]) -> str fails { std.json.Bad } {
+pub fn refit(c: std.json.Cursor, drop: [str], more: [str]) -> str fails { std.json.Bad } {
     let parts: Vec<str> = []
     let walk = c
     while walk.next_field()? is .Some(f) {
@@ -395,6 +407,11 @@ priv fn gemini_model(path: str) -> str {
 pub fn relay_token(req: http.Request, request_id: str) -> Result<(Token, User), http.Response> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let way = speech_of(std.text.from_utf8_lossy(req.path()))
     let sent = req.bearer() ?? (req.header("x-api-key") ?? (req.header("x-goog-api-key") ?? query_value(std.text.from_utf8_lossy(req.query()), "key")))
+    token_by_text(sent, way, request_id)?
+}
+
+/// `relay_token` for a key that was read from somewhere else.
+pub fn token_by_text(sent: str, way: Speech, request_id: str) -> Result<(Token, User), http.Response> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let bare = sent.trim()
     let key = if bare.starts_with("sk-") { bare[3..bare.len()].clone() } else { bare }
     if key.is_empty() { return .Err(relay_refusal(way, 401, "", "Invalid token", request_id)) }
@@ -414,7 +431,7 @@ pub fn relay_token(req: http.Request, request_id: str) -> Result<(Token, User), 
 }
 
 /// The groups a key may be served by: one, or for "auto" the key's own list or that of the settings, in order.
-priv fn groups_of(token: Token, user: User) -> Vec<str> needs { sql.Db } {
+pub fn groups_of(token: Token, user: User) -> Vec<str> needs { sql.Db } {
     if token.grp == "auto" {
         let own = token.own_groups()
         if own.is_empty() { return auto_groups(user.grp) }
@@ -433,7 +450,7 @@ priv fn channels_for_name(model: str, group: str) -> Vec<Channel> needs { sql.Db
     if found.is_empty() && base != model { channels_for(base, group)? } else { found }
 }
 
-priv fn allows_model(token: Token, model: str) -> bool needs { sql.Db } {
+pub fn allows_model(token: Token, model: str) -> bool needs { sql.Db } {
     if !token.model_limits_enabled { return true }
     let base = base_model(model)
     for m in token.model_limits.split(",") {
@@ -459,7 +476,7 @@ pub fn choose(list: [Channel], roll: u64) -> u64 {
 }
 
 /// The upstream model name after the channel's `model_mapping`.
-priv fn mapped_model(c: Channel, model: str) -> str needs { sql.Db } {
+pub fn mapped_model(c: Channel, model: str) -> str needs { sql.Db } {
     let .Some(text) = c.model_mapping else { return model.clone() }
     if text.trim().is_empty() { return model.clone() }
     let table = std.json.Cursor.new(std.bytes.of_str(text))
@@ -736,6 +753,7 @@ priv fn ends_event(chunk: [u8]) -> bool {
 
 /// Handles one upstream chunk: passes it on, translated if need be, and notes the usage as it goes by.
 pub fn Flight.take_chunk(mut f: Flight, chunk: [u8], done: bool, now_ns: u64, mut out: std.bytes.Bytes) {
+    if f.through.is_some() { out.push_bytes(chunk); return }
     if !done && chunk == std.bytes.of_str(PING) {
         // Our own (see `PipeLane.Retry`), or the upstream's; neither says anything.
         if f.between { out.push_bytes(chunk) }

@@ -48,6 +48,11 @@ pub fn set_aside(user: User, token: Token, cost: i64, free: bool, rid: str) -> F
     match from_balance(user, token, cost, rid)? { .Ready(h) => .Ready(h.told(choice)), .Empty(why) | .KeyShort(why) => .Short(why) }
 }
 
+/// Sets `cost` aside from the balance, whatever the person prefers.
+pub fn set_aside_balance(user: User, token: Token, cost: i64, rid: str) -> Funding needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    match from_balance(user, token, cost, rid)? { .Ready(h) => .Ready(h), .Empty(why) | .KeyShort(why) => .Short(why) }
+}
+
 @derive(sql.Row)
 priv struct Running { n: i64, strict: i64 }
 

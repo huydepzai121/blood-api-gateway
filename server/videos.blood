@@ -1,0 +1,364 @@
+/// Videos in OpenAI's format, for channels of the types OpenAI and Sora: `POST /v1/videos`, `POST /v1/video/generations` and
+/// remixes. The caller gets an id of ours at once and asks for the task with it.
+namespace server
+
+/// An order for a video on its way to a channel.
+pub struct ClipOrder {
+    user_id: i64, token_id: i64, grp: str, model: str, action: str, path: str, rid: str, task_id: str,
+    /// Where at the provider it goes, after the channel's address.
+    door: str,
+    price: f64, factor: f64, special: Option<f64>, seconds: f64, quota: i64, hold: Hold,
+    body: Vec<u8>, kind: str,
+    channel: Channel,
+    /// Channels not asked yet, and how many of them may be.
+    rest: Vec<Channel> = [], tries: i64 = 0, retry_on: str = "",
+}
+
+/// The part of a form that a file or a value fills, as positions in the body.
+priv struct FormPart { name: str, is_file: bool, from: u64, to: u64 }
+
+/// What an order asks for.
+priv struct ClipAsk { model: str = "", prompt: str = "", action: str = "text_to_video", seconds: f64 = 4.0, problem: str = "" }
+
+/// The limit of the original for one video.
+priv const MOST_SECONDS: f64 = 3600.0
+
+/// An error in the form of the original's task calls.
+priv fn task_error(status: u16, code: str, why: str) -> http.Response { json_reply(status, "{\"code\":${jstr(code)},\"message\":${jstr(why)},\"data\":null}") }
+
+priv fn find_bytes(all: [u8], want: [u8], from: u64) -> Option<u64> {
+    let at = from
+    while at + want.len() <= all.len() {
+        at = std.bytes.find_byte(all, at, all.len(), want[0])
+        if at + want.len() > all.len() { return .None }
+        if all[at..at + want.len()] == want { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+/// The value of `name="…"` in a header of a form part.
+priv fn quoted_after(text: str, name: str) -> Option<str> {
+    let head = "$name=\""
+    let from = (try text.find(head)).ok() ?? return .None
+    let rest = text[from + head.len()..text.len()].clone()
+    let to = (try rest.find("\"")).ok() ?? return .None
+    .Some(rest[0..to].clone())
+}
+
+/// The parts of a `multipart/form-data` body, or `None` when it is broken.
+priv fn form_parts(body: [u8], kind: str) -> Option<Vec<FormPart>> {
+    let at = (try kind.find("boundary=")).ok() ?? return .None
+    let tail = kind[at + 9..kind.len()].clone()
+    let mark = (tail.split(";")[0]).trim().replace("\"", "")
+    if mark.is_empty() { return .None }
+    let line = std.bytes.of_str("--$mark").clone()
+    let out: Vec<FormPart> = []
+    let pos = find_bytes(body, line, 0) ?? return .None
+    while true {
+        let start = pos + line.len()
+        if start + 2 > body.len() { return .None }
+        if body[start..start + 2] == b"--" { return .Some(out) }
+        let head_end = find_bytes(body, b"\r\n\r\n", start) ?? return .None
+        let next = find_bytes(body, line, head_end + 2) ?? return .None
+        if next < head_end + 6 { return .None }
+        let head = std.text.from_utf8_lossy(body[start..head_end])
+        let name = quoted_after(head, " name") ?? return .None
+        out.push(FormPart { name, is_file: quoted_after(head, "filename") is .Some(_), from: head_end + 4, to: next - 2 })
+        pos = next
+    }
+    .None
+}
+
+priv fn seconds_of(text: str) -> Option<f64> {
+    let n = std.num.parse_f64(text.trim()) ?? return .None
+    if n > 0.0 && n <= MOST_SECONDS { .Some(n) } else { .None }
+}
+
+/// A number that may have come as text.
+priv fn number_text(c: std.json.Cursor, name: str) -> str fails { std.json.Bad } {
+    let .Some(v) = c.opt_field(name)? else { return "" }
+    match v.kind()? { .Str => v.as_str()?, .Null => "", _ => std.text.from_utf8_lossy(v.raw()?) }
+}
+
+priv fn has_value(c: std.json.Cursor, name: str) -> bool fails { std.json.Bad } {
+    let .Some(v) = c.opt_field(name)? else { return false }
+    let raw = std.text.from_utf8_lossy(v.raw()?)
+    raw != "\"\"" && raw != "[]" && raw != "null"
+}
+
+const BAD_SECONDS: str = "seconds must be between 1 and 3600"
+
+/// Reads an order; `problem` says what is wrong with it.
+priv fn read_clip(body: [u8], kind: str) -> ClipAsk {
+    let ask = ClipAsk {}
+    let seconds = ""
+    if kind.starts_with("multipart/form-data") {
+        let .Some(parts) = form_parts(body, kind) else { return ClipAsk { problem: "invalid multipart request body" } }
+        let seen: Vec<str> = []
+        for p in parts {
+            if seen.contains(p.name) { return ClipAsk { problem: "${p.name} must be provided once" } }
+            seen.push(p.name.clone())
+            if p.is_file {
+                if p.name != "input_reference" { return ClipAsk { problem: "unexpected file field: ${p.name}" } }
+                ask.action = "image_to_video"
+                continue
+            }
+            let value = std.text.from_utf8_lossy(body[p.from..p.to])
+            match p.name {
+                "model" => ask.model = value.trim().clone(),
+                "prompt" => ask.prompt = value,
+                "seconds" => seconds = value,
+                "duration" => if seconds.is_empty() { seconds = value },
+                "input_reference" | "image" => if !value.is_empty() { ask.action = "image_to_video" },
+                _ => {},
+            }
+        }
+    } else {
+        try {
+            let c = std.json.Cursor.new(body)
+            if !(c.kind()? is .Object) { return ClipAsk { problem: "JSON object required" } }
+            ask.model = (c.str_or("model", "")?).trim().clone()
+            ask.prompt = c.str_or("prompt", "")?
+            seconds = number_text(c, "seconds")?
+            if seconds.is_empty() { seconds = number_text(c, "duration")? }
+            if has_value(c, "input_reference")? || has_value(c, "image")? || has_value(c, "images")? { ask.action = "image_to_video" }
+        } catch { std.json.Bad { .. } => return ClipAsk { problem: "invalid JSON request body" } }
+    }
+    if ask.prompt.trim().is_empty() { ask.problem = "field prompt is required" }
+    if !seconds.trim().is_empty() {
+        match seconds_of(seconds) { .Some(n) => ask.seconds = n, .None => ask.problem = BAD_SECONDS }
+    }
+    ask
+}
+
+/// The body with the name that the channel knows the model by.
+priv fn renamed(body: [u8], kind: str, model: str) -> Vec<u8> {
+    if kind.starts_with("multipart/form-data") {
+        let .Some(parts) = form_parts(body, kind) else { return body.to_vec() }
+        for p in parts {
+            if p.name != "model" || p.is_file { continue }
+            let out = body[0..p.from].to_vec()
+            out.append_cloned(std.bytes.of_str(model))
+            for b in body[p.to..body.len()] { out.push(b) }
+            return out
+        }
+        return body.to_vec()
+    }
+    let text = refit(std.json.Cursor.new(body), ["model"], ["\"model\":${jstr(model)}"]) ?? return body.to_vec()
+    std.bytes.of_str(text).clone()
+}
+
+/// Whether this version can make videos with the channel.
+priv fn makes_videos(c: Channel) -> bool { c.kind == 1 || c.kind == 55 }
+
+priv fn ClipOrder.call(o: ClipOrder) -> Option<http.ClientRequest> needs { sql.Db } {
+    let limit = http.ClientTimeout { connect_ms: 10_000, headers_ms: 120_000, total_ms: 180_000, idle_ms: 60_000 }
+    let call = http.ClientRequest.post("${o.channel.origin()}${o.door}").with_bytes_body(renamed(o.body, o.kind, mapped_model(o.channel, o.model)))
+    let typed = (try call.with_header("Content-Type", if o.kind.is_empty() { "application/json" } else { o.kind.clone() })).ok() ?? return .None
+    let keyed = (try typed.with_bearer(o.channel.key.trim())).ok() ?? return .None
+    .Some(keyed.with_timeout(limit))
+}
+
+/// Starts a video. `remix` is the task to make it from, or "".
+pub fn plan_clip(req: http.Request, path: str, remix: str, rid: str) -> Planned needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let (token, user) = match relay_token(req, rid)? { .Ok(pair) => pair, .Err(r) => return .Refuse(r) }
+    let kind = req.header("Content-Type") ?? ""
+    let ask = read_clip(req.body_bytes(), kind)
+    if !ask.problem.is_empty() { return .Refuse(task_error(400, "invalid_request", ask.problem)) }
+    let old: Option<Task> = .None
+    if !remix.is_empty() {
+        old = Task.owned(remix, user.id)?
+        let .Some(t) = old else { return .Refuse(task_error(400, "task_not_exist", "task_origin_not_exist")) }
+        ask.model = if t.origin_model.is_empty() { t.upstream_model.clone() } else { t.origin_model.clone() }
+        ask.action = "remix"
+        ask.seconds = if t.seconds > 0.0 { t.seconds } else { 4.0 }
+    }
+    let model = ask.model.clone()
+    if model.is_empty() { return .Refuse(relay_error(400, "", "Model name not specified, model name cannot be empty")) }
+    if !allows_model(token, model) { return .Refuse(relay_error(403, "", "This token has no access to model $model")) }
+    let groups = groups_of(token, user)
+    if groups.is_empty() { return .Refuse(relay_error(503, "", "None of the auto groups is open to this user")) }
+    let group = groups[0].clone()
+    let found: Vec<Channel> = []
+    if old is .Some(t) {
+        // The provider knows the first video only where it was made.
+        let .Some(c) = Channel.find(t.channel_id) else { return .Refuse(task_error(400, "channel_not_found", "record not found")) }
+        if c.status != CHANNEL_ENABLED { return .Refuse(task_error(400, "task_channel_disable", "the channel of the origin task is disabled")) }
+        found.push(c)
+    } else {
+        for g in groups {
+            for c in channels_for(model, g)? { if makes_videos(c) { found.push(c.clone_row()) } }
+            if !found.is_empty() { group = g.clone(); break }
+        }
+    }
+    if over_limit(user.id, group)? is .Some(why) { return .Refuse(relay_error(429, "rate_limit_exceeded", why)) }
+    if found.is_empty() { return .Refuse(relay_error(503, "model_not_found", "Model $model is not configured for any group available to this request")) }
+    let .Some(price) = task_price(model) else { return .Refuse(task_error(400, "model_price_error", "Model $model has no price")) }
+    let special = special_factor(user.grp, group)
+    let factor = special ?? group_factor(group)
+    let quota = (price * factor * ask.seconds * QUOTA_PER_UNIT.to_f64() + 0.5).to_i64()
+    let hold = match set_aside(user, token, quota, quota == 0, rid)? { .Ready(h) => h, .Short(why) => return .Refuse(task_error(403, "insufficient_user_quota", why)) }
+    let at = choose(found, std.rand.below(1_000_000_007) ?? 0)
+    let channel = found[at].clone_row()
+    let _ = try found.remove(at)
+    let order = ClipOrder {
+        user_id: user.id, token_id: token.id, grp: group, model, action: ask.action.clone(), path: path.clone(), rid: rid.clone(), task_id: "task_${random_text(32)}",
+        door: match old { .Some(t) => "/v1/videos/${percent(t.upstream_id)}/remix", .None => "/v1/videos" },
+        price, factor, special, seconds: ask.seconds, quota, hold, body: req.body_bytes().to_vec(), kind, channel, rest: found,
+        tries: setting_int("RetryTimes"), retry_on: setting("AutomaticRetryStatusCodes"),
+    }
+    let .Some(call) = order.call() else {
+        order.drop_hold()?
+        return .Refuse(task_error(500, "build_request_failed", "The channel's address or key can't be used"))
+    }
+    .Send { flight: Flight.for_errand(Errand { step: .Video, clip: .Some(move order), rid: rid.clone() }, rid), upstream: call }
+}
+
+/// Gives back what was set aside for an order that brought no task.
+pub fn ClipOrder.drop_hold(o: ClipOrder) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if o.hold.taken == 0 { return }
+    let at = now_s()
+    let _ = sql.tx_write<i64>({ mut tx: sql.Tx => o.hold.settle(mut tx, o.user_id, o.token_id, 0, o.rid, at)? })?
+}
+
+/// What the original says of an error of a provider: its own words, or the whole reply.
+priv fn told_error(reply: str) -> str {
+    let why = failure_text(std.bytes.of_str(reply))
+    if why.is_empty() { reply.clone() } else { why }
+}
+
+/// Reads the provider's answer: keeps the task and tells the caller, or goes on to the next channel.
+pub fn ClipOrder.go_on(mut o: ClipOrder, status: u16, reply: str) -> Next needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let c = std.json.Cursor.new(std.bytes.of_str(reply))
+    let upstream = ""
+    if status / 100 == 2 {
+        upstream = loose(c, "id") ?? ""
+        if upstream.is_empty() { upstream = loose(c, "task_id") ?? "" }
+    }
+    if upstream.is_empty() {
+        ban_channel(o.channel.id, status, reply)?
+        if status / 100 != 2 && o.tries > 0 && !o.rest.is_empty() && code_in(o.retry_on, status) {
+            o.tries -= 1
+            let at = choose(o.rest, std.rand.below(1_000_000_007) ?? 0)
+            o.channel = o.rest[at].clone_row()
+            let _ = try o.rest.remove(at)
+            if o.call() is .Some(call) { return .Call(call) }
+        }
+        o.drop_hold()?
+        if status / 100 == 2 { return .Done(task_error(502, "plugin_submit_response_invalid", "task_id is empty")) }
+        if status == 429 { return .Done(task_error(429, "fail_to_fetch_task", "The upstream load of the current group is saturated, please try again later")) }
+        return .Done(task_error(status, if status == 502 || status == 504 { "do_request_failed" } else { "fail_to_fetch_task" }, told_error(reply)))
+    }
+    let at = now_s()
+    let mapped = mapped_model(o.channel, o.model)
+    let sub = o.hold.sub_id
+    let platform = "${o.channel.kind}"
+    let node = option_value("kept.node", "node")
+    let t = Task {
+        id: 0, task_id: o.task_id.clone(), upstream_id: upstream, platform, user_id: o.user_id, username: "", grp: o.grp.clone(), channel_id: o.channel.id,
+        quota: o.quota, action: o.action.clone(), status: "NOT_START", fail_reason: "", result_url: "", submit_time: at, start_time: 0, finish_time: 0, progress: "0%",
+        input: "", origin_model: o.model.clone(), upstream_model: mapped, data: reply.clone(), created_at: at, updated_at: at, token_id: o.token_id, sub_id: sub,
+        request_id: o.rid.clone(), request_path: o.path.clone(), plugin: SORA, node, failures: 0, price: o.price, factor: o.factor, seconds: o.seconds,
+    }
+    let content = "Action ${o.action}${if o.seconds == 1.0 { "" } else { ", Billing parameters: seconds: ${fixed_two(o.seconds)}" }}"
+    let logged = setting_on("LogConsumeEnabled")
+    let moved = sql.tx_write<i64>({ mut tx: sql.Tx =>
+        let moved = o.hold.settle(mut tx, o.user_id, o.token_id, o.quota, o.rid, at)?
+        let _ = tx.exec(sql"INSERT INTO tasks(task_id, upstream_id, platform, user_id, \"group\", channel_id, quota, action, status, submit_time, progress, origin_model, upstream_model, data, created_at, updated_at, token_id, sub_id, request_id, request_path, plugin, node, price, factor, seconds) VALUES(${t.task_id}, ${t.upstream_id}, ${t.platform}, ${t.user_id}, ${t.grp}, ${t.channel_id}, ${t.quota}, ${t.action}, ${t.status}, ${t.submit_time}, ${t.progress}, ${t.origin_model}, ${t.upstream_model}, ${t.data}, $at, $at, ${t.token_id}, ${t.sub_id}, ${t.request_id}, ${t.request_path}, ${t.plugin}, ${t.node}, ${t.price}, ${t.factor}, ${t.seconds})")?
+        let other = "${t.bill_json(o.special)},${o.hold.about(moved)}\"group\":${jstr(o.grp)}}"
+        if logged { TaskLine { kind: LOG_CONSUME, user_id: o.user_id, token_id: o.token_id, channel_id: o.channel.id, model: o.model.clone(), quota: o.quota, grp: o.grp.clone(), rid: o.rid.clone(), content, other }.write(mut tx, at)? }
+        count_use(mut tx, o.user_id, o.channel.id, o.quota, 1)?
+        let _ = tx.exec(sql"UPDATE relay_hits SET ok = 1 WHERE id = (SELECT max(id) FROM relay_hits WHERE user_id = ${o.user_id} AND NOT ok)")?
+        moved
+    })?
+    if o.quota > 0 { remind_low(o.user_id, o.hold, moved)? }
+    if o.path == "/v1/videos" { return .Done(json_reply(200, t.video_json([]))) }
+    .Done(json_reply(200, "{\"created_at\":$at,\"id\":${jstr(t.task_id)},\"model\":${jstr(t.origin_model)},\"status\":\"queued\",\"task_id\":${jstr(t.task_id)}}"))
+}
+
+/// The task as OpenAI's video object, with the provider's other fields in `more`.
+priv fn Task.video_json(t: Task, more: [str]) -> str {
+    let state = match t.status { "NOT_START" | "QUEUED" | "SUBMITTED" => "queued", "IN_PROGRESS" => "in_progress", "SUCCESS" => "completed", "FAILURE" => "failed", _ => "unknown" }
+    let progress = (std.num.parse_f64(t.progress.replace("%", "")) ?? 0.0).to_i64()
+    let parts: Vec<str> = ["\"id\":${jstr(t.task_id)}", "\"object\":\"video\"", "\"model\":${jstr(t.origin_model)}", "\"status\":\"$state\"", "\"progress\":$progress", "\"created_at\":${t.created_at}"]
+    if t.status == "SUCCESS" { parts.push("\"completed_at\":${if t.finish_time > 0 { t.finish_time } else { t.updated_at }}") }
+    for m in more { parts.push(m.clone()) }
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// `GET /v1/videos/:id` in OpenAI's form and `GET /v1/video/generations/:id` in the original's own.
+pub fn show_clip(req: http.Request, task_id: str, openai: bool, rid: str) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let user = match caller_of(req, rid)? { .Ok(u) => u, .Err(r) => return r }
+    let .Some(t) = Task.owned(task_id, user.id)? else { return task_error(400, "task_not_exist", "task_not_exist") }
+    if !openai { return json_reply(200, "{\"code\":\"success\",\"message\":\"\",\"data\":${t.json(0, true)}}") }
+    let more: Vec<str> = []
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(t.data))
+        let walk = c
+        while walk.next_field()? is .Some(f) {
+            let name = f.key_str()?
+            match name {
+                "id" | "object" | "model" | "status" | "progress" | "created_at" | "completed_at" | "task_id" => {},
+                _ => more.push("${jstr(name)}:${std.text.from_utf8_lossy(c.field(name)?.raw()?)}"),
+            }
+        }
+    } catch { std.json.Bad { .. } => more = [] }
+    json_reply(200, t.video_json(more))
+}
+
+/// How often in a row a question about a task may fail.
+priv const MOST_FAILURES: i64 = 20
+
+/// Files a provider's answer about a task.
+pub fn Task.hear(t: Task, status: u16, reply: str) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    if status == 404 || status == 410 { return t.fail_with("Upstream task not found", "")? }
+    let c = std.json.Cursor.new(std.bytes.of_str(reply))
+    let said = if status / 100 == 2 { c.str_or("status", "") ?? "" } else { "" }
+    let progress = match said { "queued" | "pending" => "20%", "processing" | "in_progress" => "30%", "completed" => "100%", _ => "" }
+    let at = now_s()
+    if said == "failed" || said == "cancelled" {
+        let why = failure_text(std.bytes.of_str(reply))
+        return t.fail_with(if why.is_empty() { "task failed" } else { why }, reply)?
+    }
+    if progress.is_empty() {
+        std.sys.Stdio.eprintln("task ${t.task_id}: the provider answered with status $status and no state that is known")
+        if t.failures + 1 >= MOST_FAILURES { return t.fail_with("Failed to query the upstream task status", "")? }
+        let _ = sql"UPDATE tasks SET failures = failures + 1 WHERE id = ${t.id}".exec()?
+        return
+    }
+    if said == "completed" {
+        let url = "${trimmed_base(setting("ServerAddress"))}/v1/videos/${t.task_id}/content"
+        let _ = sql"UPDATE tasks SET status = 'SUCCESS', progress = '100%', data = $reply, result_url = $url, finish_time = CASE WHEN finish_time = 0 THEN $at ELSE finish_time END, updated_at = $at WHERE id = ${t.id} AND status NOT IN ('SUCCESS', 'FAILURE')".exec()?
+        return
+    }
+    let share = c.f64_or("progress", 0.0) ?? 0.0
+    if share > 0.0 && share < 100.0 { progress = "${number_text(c, "progress") ?? ""}%" }
+    let runs = said == "processing" || said == "in_progress"
+    let state = if runs { "IN_PROGRESS" } else { "QUEUED" }
+    let start = if runs && t.start_time == 0 { at } else { t.start_time }
+    let _ = sql"UPDATE tasks SET status = $state, progress = $progress, data = $reply, start_time = $start, failures = 0, updated_at = $at WHERE id = ${t.id} AND status NOT IN ('SUCCESS', 'FAILURE')".exec()?
+}
+
+test "forms are read and the model is replaced" {
+    let kind = "multipart/form-data; boundary=xx"
+    let body = "--xx\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nsora-2\r\n--xx\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\na cat\r\n--xx\r\nContent-Disposition: form-data; name=\"seconds\"\r\n\r\n8\r\n--xx\r\nContent-Disposition: form-data; name=\"input_reference\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\nPNG\r\n--xx--\r\n"
+    let bytes = std.bytes.of_str(body)
+    let ask = read_clip(bytes, kind)
+    assert ask.problem == ""
+    assert ask.model == "sora-2" && ask.prompt == "a cat" && ask.seconds == 8.0 && ask.action == "image_to_video"
+    let other = std.text.from_utf8_lossy(renamed(bytes, kind, "my-model"))
+    assert other == body.replace("sora-2", "my-model")
+    assert form_parts(std.bytes.of_str(body[0..body.len() - 10]), kind) is .None
+}
+
+priv fn read_json_clip(text: str) -> ClipAsk { read_clip(std.bytes.of_str(text), "application/json") }
+
+test "orders in JSON" {
+    assert read_json_clip("{\"model\":\"sora-2\",\"prompt\":\"x\"}").seconds == 4.0
+    assert read_json_clip("{\"model\":\"sora-2\",\"prompt\":\"x\",\"seconds\":\"12\"}").seconds == 12.0
+    assert read_json_clip("{\"model\":\"sora-2\",\"prompt\":\"x\",\"seconds\":0}").problem == BAD_SECONDS
+    assert read_json_clip("{\"model\":\"sora-2\",\"prompt\":\"\"}").problem == "field prompt is required"
+    assert read_json_clip("{\"prompt\":\"x\",\"image\":\"https://a/b.png\"}").action == "image_to_video"
+    assert read_json_clip("[]").problem == "JSON object required"
+}

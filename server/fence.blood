@@ -29,6 +29,9 @@ pub fn Fence.now() -> Fence needs { sql.Db } {
     }
 }
 
+/// Whether the addresses behind a name have to be looked at, too.
+pub fn Fence.checks_names(f: Fence) -> bool { f.on && f.resolved }
+
 /// The entries of a list written with commas, spaces or line breaks.
 priv fn words_in(text: str) -> Vec<str> {
     let out: Vec<str> = []

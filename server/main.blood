@@ -43,7 +43,9 @@ pub fn main() -> u8 {
                 defer std.sync.Shared.release_mutex(move pulse)
                 let outbox: std.sync.Shared<std.sync.Mutex<Outbox>> = std.sync.Shared.new_mutex<Outbox>(Outbox {})
                 defer std.sync.Shared.release_mutex(move outbox)
-                provide { http.DnsLookup, http.HostLookup.Cached(300_000_000_000), http.SseHub.None, Ticker.Keeper(desk, pulse, outbox), http.WorkerLane.None, http.PipeLane.Live(pipe), PipeLane.Retry(flights), Exchange.Gateway(web, now_s(), flights) } {
+                let chase: std.sync.Shared<std.sync.Mutex<Chase>> = std.sync.Shared.new_mutex<Chase>(Chase {})
+                defer std.sync.Shared.release_mutex(move chase)
+                provide { http.DnsLookup, http.HostLookup.Cached(300_000_000_000), http.SseHub.None, Ticker.Keeper(desk, pulse, outbox, chase), http.WorkerLane.None, http.PipeLane.Live(pipe), PipeLane.Retry(flights), Exchange.Gateway(web, now_s(), flights) } {
                     provide { std.tasks.PoolTasks, http.Client.Reactor(pipe.client) } {
                         scope {
                             let watch = fork { run_errands(desk) }
@@ -54,6 +56,8 @@ pub fn main() -> u8 {
                             defer std.tasks.Task.cancel(move post)
                             let bell = fork { run_posts(outbox) }
                             defer std.tasks.Task.cancel(move bell)
+                            let hunt = fork { run_chase(chase) }
+                            defer std.tasks.Task.cancel(move hunt)
                             http.serve_exchange(port.to_u16(), options)?
                         }
                     }
