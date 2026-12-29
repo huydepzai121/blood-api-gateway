@@ -70,7 +70,9 @@ pub const SECTIONS: [Section; 39] = [
 ]
 
 /// Settings the gateway or the console acts on. The others are kept, and used by nothing yet.
-pub const WORKING: [str; 151] = [
+pub const WORKING: [str; 153] = [
+    "general_setting.ping_interval_enabled",
+    "general_setting.ping_interval_seconds",
     "TopupGroupRatio",
     "general_setting.quota_display_type",
     "general_setting.custom_currency_symbol",

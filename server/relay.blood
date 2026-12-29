@@ -16,6 +16,8 @@ pub struct Flight {
     stream: bool,
     started_ns: u64,
     first_ns: u64 = 0,
+    /// Whether what the caller got so far ends with a whole event, so that a ping may follow.
+    between: bool = false,
     status: u16 = 0,
     /// Bytes not yet consumed: an unfinished SSE line, or the whole body when not streaming.
     pending: std.bytes.Bytes = std.bytes.Bytes.new(),
@@ -724,10 +726,24 @@ pub fn read_usage(json: [u8]) -> Option<Usage> {
     } catch { std.json.Bad { .. } => .None }
 }
 
+/// Keeps a quiet stream open. A line that starts with a colon is a remark to every client.
+pub const PING: str = ": PING\n\n"
+
+priv fn ends_event(chunk: [u8]) -> bool {
+    let n = chunk.len()
+    (n >= 2 && chunk[n - 2..n] == b"\n\n") || (n >= 4 && chunk[n - 4..n] == b"\r\n\r\n")
+}
+
 /// Handles one upstream chunk: passes it on, translated if need be, and notes the usage as it goes by.
 pub fn Flight.take_chunk(mut f: Flight, chunk: [u8], done: bool, now_ns: u64, mut out: std.bytes.Bytes) {
+    if !done && chunk == std.bytes.of_str(PING) {
+        // Our own (see `PipeLane.Retry`), or the upstream's; neither says anything.
+        if f.between { out.push_bytes(chunk) }
+        return
+    }
     if f.first_ns == 0 && chunk.len() > 0 { f.first_ns = now_ns }
     let same = f.heard == f.way
+    if chunk.len() > 0 { f.between = !same || ends_event(chunk) }
     if same { out.push_bytes(chunk) }
     if f.pending.len() + chunk.len() <= MAX_KEPT_BYTES { f.pending.push_bytes(chunk) }
     if f.status != 200 {

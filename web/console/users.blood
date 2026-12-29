@@ -32,9 +32,12 @@ pub fn draw_users(s: State, mut v: web.View<Msg>) {
                     v.button { v =>
                         v.class(VIEW_BUTTON)
                         v.attr("type", "button")
+                        v.attr("id", "menu-columns")
                         v.attr("data-slot", "dropdown-menu-trigger")
                         v.attr("aria-label", "View")
-                        v.on_click(.Unavailable)
+                        v.attr("aria-haspopup", "menu")
+                        v.attr("aria-expanded", if s.menu == Menu.Columns { "true" } else { "false" })
+                        v.on_click(.OpenMenu(.Columns))
                         v.text("View")
                     }
                 }
@@ -104,9 +107,9 @@ priv fn user_table(s: State, mut v: web.View<Msg>) {
     v.table { v =>
         v.class(TABLE)
         v.attr("data-slot", "table")
-        v.attr("style", "min-width: max(100%, 1400px); table-layout: auto; width: 100%;")
+        v.attr("style", s.table_style("user"))
         v.el("colgroup") { v =>
-            for w in ["2.85714%", "5.71429%", "15.7143%", "8.57143%", "12.8571%", "10%", "8.57143%", "17.1429%", "18.5714%", "1%"] {
+            for w in s.column_widths("user") {
                 v.el("col") { v =>
                     v.attr("style", "width: $w;")
                 }
@@ -130,14 +133,26 @@ priv fn user_table(s: State, mut v: web.View<Msg>) {
                         v.attr("data-unchecked", "")
                     }
                 }
-                user_sort_th(s, 0, mut v)
+                if !s.hides_column("user", "ID") {
+                    user_sort_th(s, 0, mut v)
+                }
                 user_sort_th(s, 1, mut v)
-                plain_th("Status", mut v)
-                user_sort_th(s, 2, mut v)
-                user_sort_th(s, 3, mut v)
-                plain_th("Role", mut v)
+                if !s.hides_column("user", "Status") {
+                    plain_th("Status", mut v)
+                }
+                if !s.hides_column("user", "Available Balance") {
+                    user_sort_th(s, 2, mut v)
+                }
+                if !s.hides_column("user", "User Group") {
+                    user_sort_th(s, 3, mut v)
+                }
+                if !s.hides_column("user", "Role") {
+                    plain_th("Role", mut v)
+                }
                 plain_th("Invite Info", mut v)
-                user_sort_th(s, 4, mut v)
+                if !s.hides_column("user", "Time") {
+                    user_sort_th(s, 4, mut v)
+                }
                 v.th { v =>
                     v.class(TH_ACTIONS)
                     v.attr("data-slot", "table-head")
@@ -190,55 +205,67 @@ priv fn user_row(s: State, u: UserRow, mut v: web.View<Msg>) {
                 v.attr("data-unchecked", "")
             }
         }
-        v.td { v =>
-            v.class(TD)
-            v.attr("data-slot", "table-cell")
-            leaf(mut v, "span", "text-muted-foreground inline-block font-mono tabular-nums w-[60px] [font-family:inherit] text-sm", "${u.id}")
+        if !s.hides_column("user", "ID") {
+            v.td { v =>
+                v.class(TD)
+                v.attr("data-slot", "table-cell")
+                leaf(mut v, "span", "text-muted-foreground inline-block font-mono tabular-nums w-[60px] [font-family:inherit] text-sm", "${u.id}")
+            }
         }
         v.td { v =>
             v.class(TD)
             v.attr("data-slot", "table-cell")
             user_name(u, mut v)
         }
-        v.td { v =>
-            v.class(TD)
-            v.attr("data-slot", "table-cell")
-            user_status_badge(u, mut v)
-        }
-        v.td { v =>
-            v.class(TD)
-            v.attr("data-slot", "table-cell")
-            user_balance(s, u, NO_QUOTA, mut v)
-        }
-        v.td { v =>
-            v.class(TD)
-            v.attr("data-slot", "table-cell")
-            v.div { v =>
-                v.class(GROUP_CELL)
-                v.attr("data-slot", "badge-cell")
-                badge(GROUP_BLUE, u.group, mut v)
+        if !s.hides_column("user", "Status") {
+            v.td { v =>
+                v.class(TD)
+                v.attr("data-slot", "table-cell")
+                user_status_badge(u, mut v)
             }
         }
-        v.td { v =>
-            v.class(TD)
-            v.attr("data-slot", "table-cell")
-            leaf(mut v, "span", "text-sm", user_role_name(u.role))
+        if !s.hides_column("user", "Available Balance") {
+            v.td { v =>
+                v.class(TD)
+                v.attr("data-slot", "table-cell")
+                user_balance(s, u, NO_QUOTA, mut v)
+            }
+        }
+        if !s.hides_column("user", "User Group") {
+            v.td { v =>
+                v.class(TD)
+                v.attr("data-slot", "table-cell")
+                v.div { v =>
+                    v.class(GROUP_CELL)
+                    v.attr("data-slot", "badge-cell")
+                    badge(GROUP_BLUE, u.group, mut v)
+                }
+            }
+        }
+        if !s.hides_column("user", "Role") {
+            v.td { v =>
+                v.class(TD)
+                v.attr("data-slot", "table-cell")
+                leaf(mut v, "span", "text-sm", user_role_name(u.role))
+            }
         }
         v.td { v =>
             v.class(TD)
             v.attr("data-slot", "table-cell")
             leaf(mut v, "span", "text-muted-foreground text-sm", "—")
         }
-        v.td { v =>
-            v.class(TD)
-            v.attr("data-slot", "table-cell")
-            v.div { v =>
-                v.class(TIMES)
-                v.attr("data-table-text", "secondary")
-                leaf(mut v, "span", "text-muted-foreground", "Created")
-                user_time(s, u.created_at, mut v)
-                leaf(mut v, "span", "text-muted-foreground", "Last Login")
-                user_time(s, u.last_login_at, mut v)
+        if !s.hides_column("user", "Time") {
+            v.td { v =>
+                v.class(TD)
+                v.attr("data-slot", "table-cell")
+                v.div { v =>
+                    v.class(TIMES)
+                    v.attr("data-table-text", "secondary")
+                    leaf(mut v, "span", "text-muted-foreground", "Created")
+                    user_time(s, u.created_at, mut v)
+                    leaf(mut v, "span", "text-muted-foreground", "Last Login")
+                    user_time(s, u.last_login_at, mut v)
+                }
             }
         }
         v.td { v =>

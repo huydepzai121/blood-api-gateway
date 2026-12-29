@@ -11,7 +11,7 @@ It is a modified version, started in December 2026, and not an official New API 
 - The public home page and its footer, Rankings, and chat presets: pages inside the console, apps that open from an API key, CC Switch and AstrLink.
 - Overview and dashboards: balance, usage, charts by model and by user, announcements, API addresses, FAQ, Uptime Kuma status, model health.
 - Channels: list, filters by status, provider and group, hidden columns, sort, create, edit, copy, enable, disable, delete, models fetched from the provider, balances of one or all channels, tests of one or many models on an endpoint of choice, and scheduled tests that switch channels off and on.
-- API keys: list, filter, create, edit, copy, enable, disable, delete, quota, expiry, group and model limits.
+- API keys: list, filter, create, edit, copy, enable, disable, delete, quota, expiry, group and model limits, and the list of API addresses. The tables of keys, users, codes, models and vendors have columns that can be hidden.
 - Notices of a low balance and of channels that were turned off or on, by e-mail, webhook, Bark or Gotify, with a filter (SSRF protection) on the addresses people may enter.
 - Models, their prices, and vendors. Model Square with filters, price table and a page for each model.
 - Users: list, create, edit, enable, disable, promote, delete, adjust quota.
@@ -24,7 +24,7 @@ It is a modified version, started in December 2026, and not an official New API 
 - System settings: all 39 pages open and save. Settings that nothing uses yet say so when saved.
 - `POST /v1/chat/completions`, `/v1/messages` (Claude) and `/v1beta/models/...:generateContent` (Gemini), to channels that speak any of the three, plain and streaming, with tools, images and thinking.
 - `/v1/completions`, `/v1/embeddings`, `/v1/responses` and `/v1/moderations`, to channels in the OpenAI format only.
-- Billing by token and group ratio. The input price is set aside before a request goes out, from the plan or the wallet, and the rest is given back or taken afterwards, also when the server was stopped in between. A failed request goes on to the next channel, as set under Request policies. New API may ask the same channel twice; this version never does.
+- Billing by token and group ratio. The input price is set aside before a request goes out, from the plan or the wallet, and the rest is given back or taken afterwards, also when the server was stopped in between. Long streams are kept open with pings if the settings say so. A failed request goes on to the next channel, as set under Request policies. New API may ask the same channel twice; this version never does.
 - A conversation stays on the channel that answered it (session affinity), rate limits per user and per group, and switching off channels whose account stopped working.
 
 ## What does not work yet
@@ -34,7 +34,7 @@ It is a modified version, started in December 2026, and not an official New API 
 - Payment through Creem or Waffo, and Epay with RSA signatures.
 - E-mail needs a server with TLS 1.3 and a valid certificate; there is no way to skip the check, and no NTLM sign-in.
 - Exports of tables other than the usage logs, batch and tag modes of the channel list, upstream model updates, model and price sync.
-- Saved but without effect: drawing, worker proxy, io.net, Grok, disk cache and performance monitor, keep-alive pings, dashboard defaults, model price table (prices are set under Models), log files.
+- Saved but without effect: drawing, worker proxy, io.net, Grok, disk cache and performance monitor, dashboard defaults (as in the original), model price table (prices are set under Models), log files.
 - Session affinity follows the two standard rules only, the thinking blacklist takes no `re:` patterns, and scheduled tests run one at a time.
 - Thinking effort is taken from the request and from the usual name endings, but not from `@effort:` or `@thinking:` in a model name, nor from DeepSeek's `-none`, `-low` and `-max` endings.
 - Prices for images and audio, and prices in steps or by formula, are missing. The rows on the Group Pricing page can be dragged with a mouse only; on a phone use the arrows.
@@ -69,6 +69,7 @@ For Stripe, let it call `https://your-address/api/stripe/webhook` with the event
 blood check --all-errors
 blood test
 python3 tools/effects.py ./gateway                  # settings that change what the server does; own database
+python3 tools/ping.py ./gateway                     # pings in quiet streams; own database
 python3 tools/billing.py                           # see its first lines
 RUN=folder node tools/settings-flow.cjs             # own database
 RUN=folder node tools/formats.mjs                   # official OpenAI, Claude and Gemini clients

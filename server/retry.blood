@@ -14,6 +14,9 @@ priv struct Held {
     body: Vec<u8> = [],
 }
 
+/// A stream on its way to a caller who wants a sign of life now and then.
+priv struct Beat { conn: http.ConnId, meta: http.RequestMeta, minor: u8, every_ns: u64, due_ns: u64 }
+
 /// How much of a failed reply is read before moving on.
 priv const MAX_FAILURE_BYTES: u64 = 65_536
 
@@ -21,6 +24,15 @@ pub layer PipeLane.Retry(flights: std.sync.Shared<std.sync.Mutex<Map<u64, Flight
     needs { http.PipeLane, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio }
 {
     let held: std.sync.Shared<std.sync.Mutex<Map<u64, Held>>> = std.sync.Shared.new_mutex<Map<u64, Held>>(Map.new())
+    let beats: std.sync.Shared<std.sync.Mutex<Map<u64, Beat>>> = std.sync.Shared.new_mutex<Map<u64, Beat>>(Map.new())
+
+    fn next_deadline_ns(reactor_id: u64) -> Option<u64> {
+        let due = http.PipeLane.next_deadline_ns(reactor_id)
+        std.sync.Shared.with_mutex(beats, { all =>
+            for (_, b) in all.entries() { if b.due_ns < (due ?? (b.due_ns + 1)) { due = .Some(b.due_ns) } }
+        })
+        due
+    }
 
     fn enqueue(reactor_id: u64, conn: http.ConnId, meta: http.RequestMeta, move upstream: http.ClientRequest, flight: http.FlightId, head_only: bool, minor: u8) -> bool {
         std.sync.Shared.with_mutex(flights, { mut all => all.modify(meta.request_id, { mut f => f.minor = minor }) })
@@ -34,6 +46,8 @@ pub layer PipeLane.Retry(flights: std.sync.Shared<std.sync.Mutex<Map<u64, Flight
             match move act {
                 .OpenedHead { conn, meta, status, headers, head_only, minor, has_body } => {
                     if !keeps_back(flights, meta.request_id, status) {
+                        let every_ns = if has_body && status == 200 { beat_of(flights, meta.request_id) } else { 0 }
+                        if every_ns > 0 { std.sync.Shared.with_mutex(beats, { mut all => all.insert(conn.raw(), Beat { conn, meta, minor, every_ns, due_ns: now_ns + every_ns }) }) }
                         out.push(.OpenedHead { conn, meta, status, headers, head_only, minor, has_body })
                         continue
                     }
@@ -49,6 +63,9 @@ pub layer PipeLane.Retry(flights: std.sync.Shared<std.sync.Mutex<Map<u64, Flight
                     more = true
                 },
                 .Chunk { conn, meta, flight, chunk, done, minor } => {
+                    std.sync.Shared.with_mutex(beats, { mut all =>
+                        if done { let _ = all.remove(conn.raw()) } else { let _ = all.modify(conn.raw(), { mut b => b.due_ns = now_ns + b.every_ns }) }
+                    })
                     let size = std.sync.Shared.with_mutex(held, { mut all =>
                         let n: i64 = -1
                         let _ = all.modify(conn.raw(), { mut h =>
@@ -77,6 +94,7 @@ pub layer PipeLane.Retry(flights: std.sync.Shared<std.sync.Mutex<Map<u64, Flight
                     more = true
                 },
                 .Abort { conn } => {
+                    let _ = std.sync.Shared.with_mutex(beats, { mut all => all.remove(conn.raw()) })
                     let kept = std.sync.Shared.with_mutex(held, { mut all => all.remove(conn.raw()) })
                     match move kept {
                         .Some(h) => {
@@ -88,14 +106,41 @@ pub layer PipeLane.Retry(flights: std.sync.Shared<std.sync.Mutex<Map<u64, Flight
                 },
             }
         }
+        std.sync.Shared.with_mutex(beats, { mut all =>
+            for id in all.keys() {
+                let _ = all.modify(id, { mut b =>
+                    if b.due_ns <= now_ns {
+                        b.due_ns = now_ns + b.every_ns
+                        out.push(.Chunk { conn: b.conn, meta: b.meta, flight: http.FlightId.new(b.meta.request_id), chunk: std.bytes.of_str(PING).clone(), done: false, minor: b.minor })
+                    }
+                })
+            }
+        })
         more
+    }
+
+    fn cancel(reactor_id: u64, conn: http.ConnId) {
+        let _ = std.sync.Shared.with_mutex(beats, { mut all => all.remove(conn.raw()) })
+        http.PipeLane.cancel(reactor_id, conn)
     }
 
     fn finish_conn(reactor_id: u64, mut poll: std.sys.Poller, conn: http.ConnId, abort: bool, now_ns: u64) {
         let _ = std.sync.Shared.with_mutex(held, { mut all => all.remove(conn.raw()) })
+        let _ = std.sync.Shared.with_mutex(beats, { mut all => all.remove(conn.raw()) })
         http.PipeLane.finish_conn(reactor_id, mut poll, conn, abort, now_ns)
     }
     ..
+}
+
+/// How often the caller of this request wants a ping, in nanoseconds; 0 for never.
+priv fn beat_of(flights: std.sync.Shared<std.sync.Mutex<Map<u64, Flight>>>, id: u64) -> u64 needs { sql.Db } {
+    let wants = std.sync.Shared.with_mutex(flights, { all => match all.get_view(id) {
+        // As in the original, Gemini's own clients get none.
+        .Some(f) => f.stream && !(f.way is .Gemini),
+        .None => false,
+    } })
+    if !wants || !setting_on("general_setting.ping_interval_enabled") { return 0 }
+    std.num.clamp(setting_int("general_setting.ping_interval_seconds"), 1, 3600).to_u64() * 1_000_000_000
 }
 
 /// Whether this reply must not go to the caller yet: a test, or a failure another channel may mend.

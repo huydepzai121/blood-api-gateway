@@ -8,8 +8,11 @@ pub fn draw_keys(s: State, mut v: web.View<Msg>) {
         v.button { v =>
             v.class(BTN_SMALL)
             v.attr("type", "button")
+            v.attr("id", "menu-addresses")
             v.attr("data-slot", "popover-trigger")
-            v.on_click(.Unavailable)
+            v.attr("aria-haspopup", "dialog")
+            v.attr("aria-expanded", if s.menu == Menu.Addresses { "true" } else { "false" })
+            v.on_click(.OpenMenu(.Addresses))
             icon(mut v, "globe", "24", "")
             v.text("API Addresses")
             icon(mut v, "chevron-down", "24", "")
@@ -60,9 +63,12 @@ pub fn draw_keys(s: State, mut v: web.View<Msg>) {
                     v.button { v =>
                         v.class(VIEW_BUTTON)
                         v.attr("type", "button")
+                        v.attr("id", "menu-columns")
                         v.attr("data-slot", "dropdown-menu-trigger")
                         v.attr("aria-label", "View")
-                        v.on_click(.Unavailable)
+                        v.attr("aria-haspopup", "menu")
+                        v.attr("aria-expanded", if s.menu == Menu.Columns { "true" } else { "false" })
+                        v.on_click(.OpenMenu(.Columns))
                         v.text("View")
                     }
                 }
@@ -120,9 +126,9 @@ priv fn key_table(s: State, mut v: web.View<Msg>) {
     v.table { v =>
         v.class(TABLE)
         v.attr("data-slot", "table")
-        v.attr("style", "min-width: max(100%, 1800px); table-layout: auto; width: 100%;")
+        v.attr("style", s.table_style("key"))
         v.el("colgroup") { v =>
-            for w in ["2.22222%", "10%", "6.66667%", "14.4444%", "14.4444%", "12.2222%", "8.88889%", "8.88889%", "12.2222%", "10%", "1%"] {
+            for w in s.column_widths("key") {
                 v.el("col") { v =>
                     v.attr("style", "width: $w;")
                 }
@@ -146,11 +152,13 @@ priv fn key_table(s: State, mut v: web.View<Msg>) {
                         v.attr("data-unchecked", "")
                     }
                 }
-                for name in ["Name", "Status", "API Key", "${s.tr("Quota")} (${s.coin_mark()})", "Group", "Models", "IP Restriction", "Time", "Expires"] {
-                    v.th { v =>
-                        v.class(TH)
-                        v.attr("data-slot", "table-head")
-                        leaf(mut v, "div", "", name)
+                for (name, _) in KEY_COLUMNS {
+                    if !s.hides_column("key", name) {
+                        v.th { v =>
+                            v.class(TH)
+                            v.attr("data-slot", "table-head")
+                            leaf(mut v, "div", "", s.column_label(name))
+                        }
                     }
                 }
                 v.th { v =>
@@ -187,75 +195,93 @@ priv fn key_row(s: State, k: KeyRow, mut v: web.View<Msg>) {
                 v.attr("data-unchecked", "")
             }
         }
-        v.td { v =>
-            v.class(TD)
-            v.attr("data-slot", "table-cell")
-            leaf(mut v, "span", "font-medium", k.name)
+        if !s.hides_column("key", "Name") {
+            v.td { v =>
+                v.class(TD)
+                v.attr("data-slot", "table-cell")
+                leaf(mut v, "span", "font-medium", k.name)
+            }
         }
-        v.td { v =>
-            v.class(TD)
-            v.attr("data-slot", "table-cell")
-            key_status_badge(k.status, BADGE_SUCCESS, mut v)
+        if !s.hides_column("key", "Status") {
+            v.td { v =>
+                v.class(TD)
+                v.attr("data-slot", "table-cell")
+                key_status_badge(k.status, BADGE_SUCCESS, mut v)
+            }
         }
-        v.td { v =>
-            v.class(TD)
-            v.attr("data-slot", "table-cell")
-            key_text(s, k, mut v)
+        if !s.hides_column("key", "API Key") {
+            v.td { v =>
+                v.class(TD)
+                v.attr("data-slot", "table-cell")
+                key_text(s, k, mut v)
+            }
         }
-        v.td { v =>
-            v.class(TD)
-            v.attr("data-slot", "table-cell")
-            let left = if k.unlimited_quota { "Unlimited" } else { s.bare_quota(k.remain_quota) }
-            box(mut v, "w-full min-w-0 max-w-45 space-y-1.5") { v =>
+        if !s.hides_column("key", "Quota") {
+            v.td { v =>
+                v.class(TD)
+                v.attr("data-slot", "table-cell")
+                let left = if k.unlimited_quota { "Unlimited" } else { s.bare_quota(k.remain_quota) }
+                box(mut v, "w-full min-w-0 max-w-45 space-y-1.5") { v =>
+                    v.div { v =>
+                        v.class(QUOTA_BUTTON)
+                        v.attr("aria-label", "Remaining $left; Used ${s.bare_quota(k.used_quota)}")
+                        v.span { v =>
+                            v.class(QUOTA_VALUES)
+                            v.attr("data-slot", "api-key-quota-values")
+                            leaf(mut v, "span", "min-w-0 truncate text-left font-medium tabular-nums", left)
+                            leaf(mut v, "span", QUOTA_USED, s.bare_quota(k.used_quota))
+                        }
+                    }
+                    if !k.unlimited_quota {
+                        quota_bar(k, mut v)
+                    }
+                }
+            }
+        }
+        if !s.hides_column("key", "Group") {
+            v.td { v =>
+                v.class(TD)
+                v.attr("data-slot", "table-cell")
+                box(mut v, "block min-w-0 truncate max-w-50") { v =>
+                    box(mut v, "truncate") { v =>
+                        span(mut v, "inline-flex max-w-full min-w-0 items-center text-sm gap-3") { v =>
+                            key_group(s, k, mut v)
+                        }
+                    }
+                }
+            }
+        }
+        if !s.hides_column("key", "Models") {
+            v.td { v =>
+                v.class(TD)
+                v.attr("data-slot", "table-cell")
+                badge(BADGE_MUTED, key_models_text(k), mut v)
+            }
+        }
+        if !s.hides_column("key", "IP Restriction") {
+            v.td { v =>
+                v.class(TD)
+                v.attr("data-slot", "table-cell")
+                badge(BADGE_MUTED, key_ips_text(k), mut v)
+            }
+        }
+        if !s.hides_column("key", "Time") {
+            v.td { v =>
+                v.class(TD)
+                v.attr("data-slot", "table-cell")
                 v.div { v =>
-                    v.class(QUOTA_BUTTON)
-                    v.attr("aria-label", "Remaining $left; Used ${s.bare_quota(k.used_quota)}")
-                    v.span { v =>
-                        v.class(QUOTA_VALUES)
-                        v.attr("data-slot", "api-key-quota-values")
-                        leaf(mut v, "span", "min-w-0 truncate text-left font-medium tabular-nums", left)
-                        leaf(mut v, "span", QUOTA_USED, s.bare_quota(k.used_quota))
-                    }
-                }
-                if !k.unlimited_quota {
-                    quota_bar(k, mut v)
+                    v.class(TIMES)
+                    v.attr("data-table-text", "secondary")
+                    key_times(s, k, "block truncate text-muted-foreground", false, mut v)
                 }
             }
         }
-        v.td { v =>
-            v.class(TD)
-            v.attr("data-slot", "table-cell")
-            box(mut v, "block min-w-0 truncate max-w-50") { v =>
-                box(mut v, "truncate") { v =>
-                    span(mut v, "inline-flex max-w-full min-w-0 items-center text-sm gap-3") { v =>
-                        key_group(s, k, mut v)
-                    }
-                }
+        if !s.hides_column("key", "Expires") {
+            v.td { v =>
+                v.class(TD)
+                v.attr("data-slot", "table-cell")
+                key_expires(s, k, mut v)
             }
-        }
-        v.td { v =>
-            v.class(TD)
-            v.attr("data-slot", "table-cell")
-            badge(BADGE_MUTED, key_models_text(k), mut v)
-        }
-        v.td { v =>
-            v.class(TD)
-            v.attr("data-slot", "table-cell")
-            badge(BADGE_MUTED, key_ips_text(k), mut v)
-        }
-        v.td { v =>
-            v.class(TD)
-            v.attr("data-slot", "table-cell")
-            v.div { v =>
-                v.class(TIMES)
-                v.attr("data-table-text", "secondary")
-                key_times(s, k, "block truncate text-muted-foreground", mut v)
-            }
-        }
-        v.td { v =>
-            v.class(TD)
-            v.attr("data-slot", "table-cell")
-            key_expires(s, k, mut v)
         }
         v.td { v =>
             v.class(TD_ACTIONS)
@@ -356,18 +382,18 @@ priv fn key_group(s: State, k: KeyRow, mut v: web.View<Msg>) {
     }
 }
 
-priv fn key_times(s: State, k: KeyRow, class: str, mut v: web.View<Msg>) {
+priv fn key_times(s: State, k: KeyRow, class: str, long: bool, mut v: web.View<Msg>) {
     leaf(mut v, "span", "text-muted-foreground", "Created")
     v.el("time") { v =>
         v.class(class)
         v.attr("title", clock_text(s, k.created_time, "%Y-%m-%d %H:%M:%S"))
-        v.text(ago(s, k.created_time))
+        v.text(if long { long_ago(s.now - k.created_time) } else { ago(s, k.created_time) })
     }
     leaf(mut v, "span", "text-muted-foreground", "Last Used")
     v.el("time") { v =>
         v.class(class)
         v.attr("title", clock_text(s, k.accessed_time, "%Y-%m-%d %H:%M:%S"))
-        v.text(ago(s, k.accessed_time))
+        v.text(if long { long_ago(s.now - k.accessed_time) } else { ago(s, k.accessed_time) })
     }
 }
 
@@ -492,7 +518,7 @@ priv fn key_card(s: State, k: KeyRow, mut v: web.View<Msg>) {
                 v.div { v =>
                     v.class(KEY_CARD_TIMES)
                     v.attr("data-table-text", "secondary")
-                    key_times(s, k, "block truncate text-muted-foreground whitespace-normal", mut v)
+                    key_times(s, k, "block truncate text-muted-foreground whitespace-normal", true, mut v)
                 }
             }
             box(mut v, KEY_CARD_EXPIRES) { v =>
@@ -1223,5 +1249,85 @@ priv fn expiry_text(s: State) -> str {
         .Day => clock_text(s, s.now + 86_400, "%Y-%m-%d"),
         .Hour => clock_text(s, s.now + 3600, "%Y-%m-%d"),
         .Keep => clock_text(s, f.expires_at, "%Y-%m-%d"),
+    }
+}
+
+/// Where programs reach this server: the addresses of the overview, or else the site's own.
+pub fn draw_addresses(s: State, mut v: web.View<Msg>) {
+    let place = if s.narrow { "position: fixed; right: 5px; top: ${s.anchor.bottom + 4}px;" } else { s.popup_style(true, false) }
+    v.div { v =>
+        v.class("isolate z-50")
+        v.attr("style", place)
+        v.div { v =>
+            v.class(ADDRESS_POPUP)
+            if true { v.attr("data-open", "") }
+            v.attr("data-side", "bottom")
+            v.attr("data-align", "end")
+            v.attr("role", "dialog")
+            v.attr("aria-label", "API Addresses")
+            v.attr("data-slot", "popover-content")
+            v.attr("style", "--available-height: 28rem;")
+            v.h2 { v =>
+                v.class("font-medium")
+                v.attr("data-slot", "popover-title")
+                v.text("API Addresses")
+            }
+            v.div { v =>
+                v.class("group/item-group flex w-full flex-col gap-4 has-data-[size=sm]:gap-2.5 has-data-[size=xs]:gap-2")
+                v.attr("role", "list")
+                v.attr("data-slot", "item-group")
+                for i in 0..s.site.api_info.len() {
+                    address_row(s.site.api_info[i].route, s.site.api_info[i].url, s.site.api_info[i].description, i.to_u32(), mut v)
+                }
+                if s.site.api_info.is_empty() {
+                    let own = s.site.server_address.trim()
+                    address_row(if own.is_empty() { "Current domain" } else { "Default API address" }, if own.is_empty() { s.origin.clone() } else { own.clone() }, "", 0, mut v)
+                }
+            }
+        }
+    }
+}
+
+priv fn address_row(name: str, url: str, about: str, i: u32, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class(ADDRESS_ROW)
+        v.attr("data-slot", "item")
+        v.attr("data-variant", "muted")
+        v.attr("data-size", "xs")
+        v.attr("role", "listitem")
+        v.div { v =>
+            v.class("flex flex-1 flex-col group-data-[size=xs]/item:gap-0 [&+[data-slot=item-content]]:flex-none min-w-0 gap-1")
+            v.attr("data-slot", "item-content")
+            v.div { v =>
+                v.class("w-fit items-center gap-2 text-sm leading-snug font-medium underline-offset-4 line-clamp-none break-all")
+                v.attr("data-slot", "item-title")
+                v.text(name)
+            }
+            v.code { v =>
+                v.class("text-xs break-all select-text")
+                v.attr("translate", "no")
+                v.text(url)
+            }
+            if !about.is_empty() {
+                v.p { v =>
+                    v.class(ADDRESS_ABOUT)
+                    v.attr("data-slot", "item-description")
+                    v.text(about)
+                }
+            }
+        }
+        v.div { v =>
+            v.class("flex items-center gap-2")
+            v.attr("data-slot", "item-actions")
+            v.button { v =>
+                v.class(ADDRESS_COPY)
+                v.attr("type", "button")
+                v.attr("data-slot", "tooltip-trigger")
+                v.attr("title", "Copy API URL")
+                v.attr("aria-label", "Copy API URL: $url")
+                v.on_click(.CopyAddress(i))
+                icon(mut v, "copy", "24", "")
+            }
+        }
     }
 }

@@ -41,6 +41,8 @@ priv const STORE_THEME: u32 = 15
 priv const STORE_FOLD: u32 = 32
 /// One for each of `DRESS_KEYS` from here on.
 priv const STORE_DRESS: u32 = 40
+priv const STORE_COLUMNS: u32 = 33
+priv const COLUMNS_KEY: str = "blood:columns-off"
 priv const FOLD_KEY: str = "sidebar_state"
 priv const MEDIA_DARK: u32 = 16
 priv const THEME_KEY: str = "newapi:theme:v1:mode"
@@ -292,6 +294,7 @@ pub fn init(mut s: State, mut cmds: web.Cmds<Msg>) {
     cmds.storage_get(STORE_THEME, THEME_KEY)
     for i in 0..DRESS_KEYS.len() { cmds.storage_get(STORE_DRESS + i.to_u32(), DRESS_KEYS[i]) }
     cmds.storage_get(STORE_FOLD, FOLD_KEY)
+    cmds.storage_get(STORE_COLUMNS, COLUMNS_KEY)
     cmds.clock(CLOCK_ID)
     cmds.storage_get(STORE_PREFS, PREFS_KEY)
     cmds.storage_get(STORE_LANG, LANG_KEY)
@@ -811,6 +814,8 @@ priv fn hunt_key(mut s: State, key: str, mut cmds: web.Cmds<Msg>) -> bool {
     if s.dialog == Dialog.Hunt { cmds.scroll_to_sel("#hunt-${s.hunt_at}", false) }
     true
 }
+
+priv fn keeps_columns(name: str) -> bool { name.starts_with("key.") || name.starts_with("log.") || name.starts_with("audit.") || name.starts_with("channel.") }
 
 priv fn use_theme(s: State, mut cmds: web.Cmds<Msg>) {
     let dark = s.theme == "dark" || (s.theme == "system" && s.device_dark)
@@ -2743,6 +2748,7 @@ priv fn menu_selector(m: Menu, s_mobile: bool) -> str {
         .KeyRow(id) => "#menu-key-$id",
         .SideChat => "#menu-side-chat",
         .CcModel(i) => "#menu-cc-$i",
+        .Addresses => "#menu-addresses",
         .KeyStatus => "#menu-key-status",
         .KeyGroup => "#menu-key-group",
         .KeyAuto => "#menu-key-auto",
@@ -2920,6 +2926,10 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
         .Fold(way) => {
             fold(mut s, way < 2, mut cmds)
             if way < 2 { choose_dress(mut s, D_FOLD, way, mut cmds) }
+        }
+        .CopyAddress(i) => {
+            cmds.clipboard_write(if i.to_u64() < s.site.api_info.len() { s.site.api_info[i.to_u64()].url.clone() } else { s.server() })
+            toast(mut s, true, "Copied to clipboard", mut cmds)
         }
         .HuntOpen => hunt_open(mut s, mut cmds),
         .HuntAt(i) => {
@@ -3582,6 +3592,10 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             for one in s.columns_off { if one != name { left.push(one.clone()) } }
             if left.len() == s.columns_off.len() { left.push(name) }
             s.columns_off = left
+            // The original forgets the choice on the other pages.
+            let kept: Vec<str> = []
+            for one in s.columns_off { if keeps_columns(one) { kept.push(one.clone()) } }
+            cmds.storage_set(COLUMNS_KEY, joined(kept, "\n"))
         }
         .PickLogType(n) => {
             s.log.kind = n
@@ -4115,6 +4129,13 @@ pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool 
             s.device_dark = on
             use_theme(s, mut cmds)
             return false
+        }
+        .Storage(STORE_COLUMNS, text) => {
+            if text.is_empty() { return false }
+            let off: Vec<str> = []
+            for one in COLUMNS_OFF { if !keeps_columns(one) { off.push(one.clone()) } }
+            for one in text.split("\n") { if keeps_columns(one) { off.push(one.clone()) } }
+            s.columns_off = off
         }
         .Storage(STORE_FOLD, text) => {
             if text.is_empty() { return false }

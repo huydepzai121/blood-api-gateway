@@ -818,7 +818,7 @@ pub fn draw_columns(s: State, mut v: web.View<Msg>) {
                                 icon(mut v, "tick", "24", "")
                             }
                         }
-                        v.text(names[i])
+                        v.text(s.column_label(names[i]))
                     }
                 }
             }

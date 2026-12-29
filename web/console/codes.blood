@@ -38,9 +38,12 @@ pub fn draw_codes(s: State, mut v: web.View<Msg>) {
                     v.button { v =>
                         v.class(VIEW_BUTTON)
                         v.attr("type", "button")
+                        v.attr("id", "menu-columns")
                         v.attr("data-slot", "dropdown-menu-trigger")
                         v.attr("aria-label", "View")
-                        v.on_click(.Unavailable)
+                        v.attr("aria-haspopup", "menu")
+                        v.attr("aria-expanded", if s.menu == Menu.Columns { "true" } else { "false" })
+                        v.on_click(.OpenMenu(.Columns))
                         v.text("View")
                     }
                 }
@@ -106,9 +109,9 @@ priv fn code_table(s: State, mut v: web.View<Msg>) {
     v.table { v =>
         v.class(TABLE)
         v.attr("data-slot", "table")
-        v.attr("style", "min-width: max(100%, 1360px); table-layout: auto; width: 100%;")
+        v.attr("style", s.table_style("code"))
         v.el("colgroup") { v =>
-            for w in ["2.94118%", "5.88235%", "13.2353%", "8.82353%", "23.5294%", "8.82353%", "13.2353%", "13.2353%", "10.2941%", "1%"] {
+            for w in s.column_widths("code") {
                 v.el("col") { v =>
                     v.attr("style", "width: $w;")
                 }
@@ -132,8 +135,10 @@ priv fn code_table(s: State, mut v: web.View<Msg>) {
                         v.attr("data-unchecked", "")
                     }
                 }
-                for name in ["ID", "Name", "Status", "Redemption Code", "Quota", "Created", "Expires", "Redeemed By"] {
-                    plain_th(name, mut v)
+                for (name, _) in CODE_COLUMNS {
+                    if !s.hides_column("code", name) {
+                        plain_th(name, mut v)
+                    }
                 }
                 v.th { v =>
                     v.class(TH_ACTIONS)
@@ -169,52 +174,68 @@ priv fn code_row(s: State, c: CodeRow, mut v: web.View<Msg>) {
                 v.attr("data-unchecked", "")
             }
         }
-        v.td { v =>
-            v.class(TD)
-            v.attr("data-slot", "table-cell")
-            leaf(mut v, "span", "text-muted-foreground inline-block font-mono tabular-nums w-[60px]", "${c.id}")
-        }
-        v.td { v =>
-            v.class(TD)
-            v.attr("data-slot", "table-cell")
-            leaf(mut v, "span", "font-medium", c.name)
-        }
-        v.td { v =>
-            v.class(TD)
-            v.attr("data-slot", "table-cell")
-            code_status_badge(s, c, BADGE_SUCCESS, BADGE_MUTED, mut v)
-        }
-        v.td { v =>
-            v.class(TD)
-            v.attr("data-slot", "table-cell")
-            code_text(s, c, 16, mut v)
-        }
-        v.td { v =>
-            v.class(TD)
-            v.attr("data-slot", "table-cell")
-            badge(BADGE_MUTED, "${s.quota(c.quota)}", mut v)
-        }
-        v.td { v =>
-            v.class(TD)
-            v.attr("data-slot", "table-cell")
-            leaf(mut v, "div", "min-w-[160px] font-mono text-sm", clock_text(s, c.created_time, "%Y-%m-%d %H:%M:%S"))
-        }
-        v.td { v =>
-            v.class(TD)
-            v.attr("data-slot", "table-cell")
-            if c.expired_time == 0 {
-                badge(BADGE_MUTED, "Never", mut v)
-            } else {
-                leaf(mut v, "div", if c.shown_status(s.now) == 4 { "min-w-[160px] font-mono text-sm text-destructive" } else { "min-w-[160px] font-mono text-sm" }, clock_text(s, c.expired_time, "%Y-%m-%d %H:%M:%S"))
+        if !s.hides_column("code", "ID") {
+            v.td { v =>
+                v.class(TD)
+                v.attr("data-slot", "table-cell")
+                leaf(mut v, "span", "text-muted-foreground inline-block font-mono tabular-nums w-[60px]", "${c.id}")
             }
         }
-        v.td { v =>
-            v.class(TD)
-            v.attr("data-slot", "table-cell")
-            if c.used_user_id > 0 {
-                badge(USED_BADGE, "User ${c.used_user_id}", mut v)
-            } else {
-                leaf(mut v, "span", "text-muted-foreground text-sm", "-")
+        if !s.hides_column("code", "Name") {
+            v.td { v =>
+                v.class(TD)
+                v.attr("data-slot", "table-cell")
+                leaf(mut v, "span", "font-medium", c.name)
+            }
+        }
+        if !s.hides_column("code", "Status") {
+            v.td { v =>
+                v.class(TD)
+                v.attr("data-slot", "table-cell")
+                code_status_badge(s, c, BADGE_SUCCESS, BADGE_MUTED, mut v)
+            }
+        }
+        if !s.hides_column("code", "Redemption Code") {
+            v.td { v =>
+                v.class(TD)
+                v.attr("data-slot", "table-cell")
+                code_text(s, c, 16, mut v)
+            }
+        }
+        if !s.hides_column("code", "Quota") {
+            v.td { v =>
+                v.class(TD)
+                v.attr("data-slot", "table-cell")
+                badge(BADGE_MUTED, "${s.quota(c.quota)}", mut v)
+            }
+        }
+        if !s.hides_column("code", "Created") {
+            v.td { v =>
+                v.class(TD)
+                v.attr("data-slot", "table-cell")
+                leaf(mut v, "div", "min-w-[160px] font-mono text-sm", clock_text(s, c.created_time, "%Y-%m-%d %H:%M:%S"))
+            }
+        }
+        if !s.hides_column("code", "Expires") {
+            v.td { v =>
+                v.class(TD)
+                v.attr("data-slot", "table-cell")
+                if c.expired_time == 0 {
+                    badge(BADGE_MUTED, "Never", mut v)
+                } else {
+                    leaf(mut v, "div", if c.shown_status(s.now) == 4 { "min-w-[160px] font-mono text-sm text-destructive" } else { "min-w-[160px] font-mono text-sm" }, clock_text(s, c.expired_time, "%Y-%m-%d %H:%M:%S"))
+                }
+            }
+        }
+        if !s.hides_column("code", "Redeemed By") {
+            v.td { v =>
+                v.class(TD)
+                v.attr("data-slot", "table-cell")
+                if c.used_user_id > 0 {
+                    badge(USED_BADGE, "User ${c.used_user_id}", mut v)
+                } else {
+                    leaf(mut v, "span", "text-muted-foreground text-sm", "-")
+                }
             }
         }
         v.td { v =>

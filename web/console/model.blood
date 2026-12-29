@@ -83,6 +83,7 @@ pub enum KeyUse {
 @derive(Copy, Eq, Show)
 pub enum Menu {
     None
+    Addresses
     ChatAttach
     ChatKnobs
     ChatModels
@@ -528,6 +529,7 @@ pub enum Msg {
     Fold(u32)
     /// A line of the search: the pointer is on it, or it was chosen.
     HuntOpen
+    CopyAddress(u32)
     HuntAt(u64)
     HuntGo(u64)
     /// Shows this example on the home page and stops the round.
@@ -1153,7 +1155,7 @@ pub struct State {
     pub export_from: i64 = 0
     pub export_until: i64 = 0
     /// Hidden columns such as `log.Token`.
-    pub columns_off: Vec<str> = ["channel.Models", "channel.Tag"]
+    pub columns_off: Vec<str> = usual_columns_off()
 
     pub users: Vec<UserRow> = []
     pub groups: Vec<str> = ["default"]
