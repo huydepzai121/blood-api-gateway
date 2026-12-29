@@ -66,6 +66,11 @@ pub fn draw_sign_in(s: State, mut v: web.View<Msg>) {
                                 icon(mut v, if s.busy { "loader-circle" } else { "log-in" }, "24", if s.busy { "animate-spin" } else { "" })
                                 v.text("Sign in")
                             }
+                            if s.site.turnstile_check {
+                                box(mut v, "mt-2") { v =>
+                                    human_box(s, mut v)
+                                }
+                            }
                         }
                         consent(s, "mt-1", mut v)
                     }
@@ -135,7 +140,7 @@ pub fn draw_sign_up(s: State, mut v: web.View<Msg>) {
                                             v.on_input(.Type(.MailCode))
                                         }
                                     }
-                                    let wait = s.door.sending || s.door.wait > 0 || s.door.email.trim().is_empty()
+                                    let wait = s.door.sending || s.door.wait > 0 || s.door.email.trim().is_empty() || !s.is_proven()
                                     v.button { v =>
                                         v.class(BTN_OUTLINE)
                                         v.attr("type", "button")
@@ -145,6 +150,11 @@ pub fn draw_sign_up(s: State, mut v: web.View<Msg>) {
                                         v.on_click(.SendCode)
                                         v.text(if s.door.wait > 0 { "Resend (${s.door.wait}s)" } else { "Send code" })
                                     }
+                                }
+                            }
+                            if s.site.turnstile_check {
+                                box(mut v, "mt-2") { v =>
+                                    human_box(s, mut v)
                                 }
                             }
                         } else {
@@ -160,7 +170,7 @@ pub fn draw_sign_up(s: State, mut v: web.View<Msg>) {
                             }
                         }
                         consent(s, "mt-1", mut v)
-                        let off = s.busy || (!s.agree && (s.site.user_agreement_enabled || s.site.privacy_policy_enabled))
+                        let off = s.busy || !s.is_proven() || (!s.agree && (s.site.user_agreement_enabled || s.site.privacy_policy_enabled))
                         if s.site.password_register_enabled {
                             v.button { v =>
                                 v.class(AUTH_SUBMIT)
@@ -222,7 +232,7 @@ pub fn service_icon(i: u32, size: str, always: bool, mut v: web.View<Msg>) {
 }
 
 pub fn draw_forgot(s: State, mut v: web.View<Msg>) {
-    let wait = s.busy || s.door.wait > 0
+    let wait = s.busy || s.door.wait > 0 || !s.is_proven()
     box(mut v, "relative grid h-svh max-w-none") { v =>
         auth_frame_brand(s, mut v)
         box(mut v, "container flex items-center pt-16 sm:pt-0") { v =>
@@ -271,9 +281,82 @@ pub fn draw_forgot(s: State, mut v: web.View<Msg>) {
                             v.text({if s.door.wait > 0 { "Resend (${s.door.wait}s)" } else { "Send reset email" }})
                             icon(mut v, if s.busy { "loader-circle" } else { "arrow-right" }, "24", if s.busy { "animate-spin" } else { "" })
                         }
+                        if s.site.turnstile_check {
+                            box(mut v, "mt-2") { v =>
+                                human_box(s, mut v)
+                            }
+                        }
                     }
                 }
             }
+        }
+    }
+}
+
+/// Cloudflare's box that tells people from programs. The hook draws it and reports the token.
+pub fn human_box(s: State, mut v: web.View<Msg>) {
+    if s.site.turnstile_site_key.is_empty() {
+        v.div { v =>
+            v.class(ALERT_BAD)
+            v.attr("data-slot", "alert")
+            v.attr("role", "alert")
+            v.div { v =>
+                v.class(ALERT_TEXT)
+                v.attr("data-slot", "alert-description")
+                v.text("Turnstile is enabled but site key is empty.")
+            }
+        }
+    } else {
+        v.div { v =>
+            v.attr("id", "human-box")
+            v.attr("data-bw-hook", "turnstile")
+            v.attr("data-site", s.site.turnstile_site_key)
+            v.attr("data-round", "${s.guard.round}")
+        }
+    }
+}
+
+pub fn draw_human_check(s: State, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class(OVERLAY_DIALOG)
+        if true { v.attr("data-open", "") }
+        v.attr("role", "presentation")
+        v.attr("data-slot", "dialog-overlay")
+        v.on_click(.CloseDialog)
+    }
+    v.div { v =>
+        v.class(DIALOG_FORM)
+        if true { v.attr("data-open", "") }
+        v.attr("role", "dialog")
+        v.attr("aria-modal", "true")
+        v.attr("aria-label", "Security Check")
+        v.attr("tabindex", "-1")
+        v.attr("data-slot", "dialog-content")
+        v.attr("style", "--dialog-content-height: auto;")
+        v.div { v =>
+            v.class("flex flex-col gap-2 flex-shrink-0 text-start")
+            v.attr("data-slot", "dialog-header")
+            v.h2 { v =>
+                v.class("text-base leading-none font-medium")
+                v.attr("data-slot", "dialog-title")
+                v.text("Security Check")
+            }
+        }
+        box(mut v, "-mx-1 min-h-0 overflow-x-hidden overflow-y-auto overscroll-contain h-[var(--dialog-content-height)]") { v =>
+            box(mut v, DIALOG_BODY_WIDE) { v =>
+                leaf(mut v, "div", "text-muted-foreground text-sm", "Please complete the security check to continue.")
+                box(mut v, "flex justify-center py-4") { v =>
+                    human_box(s, mut v)
+                }
+            }
+        }
+        v.button { v =>
+            v.class(DIALOG_X)
+            v.attr("type", "button")
+            v.attr("data-slot", "dialog-close")
+            v.on_click(.CloseDialog)
+            icon(mut v, "close", "24", "")
+            leaf(mut v, "span", "sr-only", "Close")
         }
     }
 }

@@ -62,6 +62,9 @@ CREATE TABLE IF NOT EXISTS mail_queue(id INTEGER PRIMARY KEY, address TEXT NOT N
 CREATE TABLE IF NOT EXISTS mail_codes(
   purpose TEXT NOT NULL, address TEXT NOT NULL, hash TEXT NOT NULL, expires_at INTEGER NOT NULL, tries INTEGER NOT NULL,
   PRIMARY KEY(purpose, address));
+CREATE TABLE IF NOT EXISTS checkins(
+  user_id INTEGER NOT NULL, checkin_date TEXT NOT NULL, quota_awarded INTEGER NOT NULL, created_at INTEGER NOT NULL,
+  PRIMARY KEY(user_id, checkin_date));
 CREATE TABLE IF NOT EXISTS mail_asks(address TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS email_flows(
   hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL, session_hash TEXT NOT NULL, email TEXT NOT NULL, current TEXT NOT NULL,

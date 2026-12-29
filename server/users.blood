@@ -75,6 +75,7 @@ priv struct UserForm {
     @std.Json(rename: "group") grp: str = "",
     remark: str = "",
     language: str = "",
+    sidebar_modules: Option<str> = .None,
 }
 
 priv fn user_problem(name: str, shown: str, password: str) -> Option<str> {
@@ -198,6 +199,7 @@ pub fn delete_user(me: User, id: i64, req: http.Request) -> http.Response needs 
         let _ = tx.exec(sql"DELETE FROM two_step WHERE user_id = $id")?
         let _ = tx.exec(sql"DELETE FROM backup_codes WHERE user_id = $id")?
         let _ = tx.exec(sql"DELETE FROM two_step_setups WHERE user_id = $id")?
+        let _ = tx.exec(sql"DELETE FROM checkins WHERE user_id = $id")?
         let _ = tx.exec(sql"DELETE FROM login_flows WHERE user_id = $id")?
         let _ = tx.exec(sql"DELETE FROM users WHERE id = $id")?
         0
@@ -213,6 +215,11 @@ pub fn update_self(me: User, req: http.Request) -> http.Response needs { sql.Db,
     if !f.language.is_empty() {
         if !" zh en fr ru ja vi zh-TW ".contains(" ${f.language} ") { return refuse("Invalid parameters") }
         let _ = sql"UPDATE users SET setting = json_set(CASE WHEN setting = '' THEN '{}' ELSE setting END, '$$.language', ${f.language}) WHERE id = ${me.id}".exec()?
+        return ok_empty()
+    }
+    if f.sidebar_modules is .Some(modules) {
+        if modules.len() > 4096 || (try std.json.decode<Map<str, Map<str, bool>>>(modules)).is_err() { return refuse("Invalid parameters") }
+        let _ = sql"UPDATE users SET setting = json_set(CASE WHEN setting = '' THEN '{}' ELSE setting END, '$$.sidebar_modules', $modules) WHERE id = ${me.id}".exec()?
         return ok_empty()
     }
     if user_problem(me.username, f.display_name, f.password) is .Some(why) { return refuse(why) }

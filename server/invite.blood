@@ -3,7 +3,7 @@ namespace server
 
 pub const LOG_SYSTEM: i64 = 4
 
-priv fn dollars(quota: i64) -> str { "＄${six_places(quota * 2)}" }
+pub fn dollars(quota: i64) -> str { "＄${six_places(quota * 2)}" }
 
 /// Finds who owns an invitation code, or 0.
 pub fn inviter_of(code: str) -> i64 needs { sql.Db } {

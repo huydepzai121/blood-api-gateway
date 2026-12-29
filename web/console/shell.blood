@@ -128,6 +128,7 @@ pub fn draw_layers(s: State, mut v: web.View<Msg>) {
         .PayConfirm => draw_pay_confirm(s, mut v),
         .BindEmail => draw_bind_email(s, mut v),
         .BindGo => draw_bind_go(s, mut v),
+        .HumanCheck => draw_human_check(s, mut v),
         .StepSetup => draw_step_setup(s, mut v),
         .StepCodes => draw_step_codes(s, mut v),
         .StepOff => draw_step_off(s, mut v),

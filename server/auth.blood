@@ -31,6 +31,10 @@ pub fn User.find(id: i64) -> Option<User> needs { sql.Db } {
     sql"SELECT ${sql.unsafe_raw(USER_COLUMNS)} FROM users WHERE id = $id".query_opt<User>() ?? .None
 }
 
+/// The parts of a person's own choices that the server looks at.
+@derive(std.Json)
+priv struct Choices { sidebar_modules: str = "" }
+
 /// The profile object the console reads. It never holds the password hash.
 pub fn User.json(u: User) -> str {
     let perms = if u.role >= ROLE_ADMIN {
@@ -42,7 +46,7 @@ pub fn User.json(u: User) -> str {
     out.push("\"display_name\":${jstr(u.display_name)},\"email\":${jstr(u.email)},\"group\":${jstr(u.grp)},")
     out.push("\"discord_id\":${jstr(u.discord_id)},\"github_id\":${jstr(u.github_id)},\"linux_do_id\":${jstr(u.linux_do_id)},\"oidc_id\":${jstr(u.oidc_id)},\"telegram_id\":\"\",\"wechat_id\":\"\",")
     out.push("\"has_password\":${!u.password.is_empty()},\"id\":${u.id},\"inviter_id\":${u.inviter_id},\"permissions\":$perms,\"quota\":${u.quota},")
-    out.push("\"request_count\":${u.request_count},\"role\":${u.role},\"setting\":${jstr(u.setting)},\"sidebar_modules\":\"\",")
+    out.push("\"request_count\":${u.request_count},\"role\":${u.role},\"setting\":${jstr(u.setting)},\"sidebar_modules\":${jstr((std.json.decode<Choices>(u.setting) ?? Choices {}).sidebar_modules)},")
     out.push("\"status\":${u.status},\"stripe_customer\":\"\",\"used_quota\":${u.used_quota},\"username\":${jstr(u.username)}}")
     out
 }

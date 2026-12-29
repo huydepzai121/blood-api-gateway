@@ -54,6 +54,9 @@ priv const REFRESH_MS: u32 = 600_000
 pub enum Ask {
     ProofWays
     Coded
+    CheckinDays(i64)
+    CheckedIn(bool)
+    SideSaved
     StepStatus
     StepSetup
     StepOn
@@ -614,7 +617,13 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
             send(mut s, .Vendors, "GET", "/api/vendors/search?$page&keyword=${web.percent_encode(s.vendor_word.trim())}", "", mut cmds)
         }
         .DashUsers => load_usage(mut s, "/api/data/users", s.now - s.dash.rank_days * DAY, s.now, "", mut cmds),
-        .Profile => send(mut s, .Me, "GET", "/api/user/self", "", mut cmds),
+        .Profile => {
+            send(mut s, .Me, "GET", "/api/user/self", "", mut cmds)
+            if s.site.checkin_enabled {
+                s.checkin = Checkin { month: this_month(s) }
+                load_checkins(mut s, mut cmds)
+            }
+        }
         .Wallet => {
             send(mut s, .Me, "GET", "/api/user/self", "", mut cmds)
             send(mut s, .Invite, "GET", "/api/user/aff", "", mut cmds)
@@ -732,6 +741,52 @@ priv fn chat_do(mut s: State, act: ChatAct, id: i64, mut cmds: web.Cmds<Msg>) {
     }
 }
 
+/// Takes over which menu entries the person hides.
+priv fn read_side(mut s: State) {
+    let off = side_switches(s.user.sidebar_modules)
+    s.side_off = off.clone()
+    s.side_form = off
+}
+
+priv fn flip_side(mut s: State, key: str) {
+    if s.side_form.contains(key) {
+        let left: Vec<str> = []
+        for one in s.side_form { if one != key { left.push(one.clone()) } }
+        s.side_form = left
+    } else { s.side_form.push(key.clone()) }
+}
+
+priv fn this_month(s: State) -> i64 {
+    let today = clock_text(s, s.now, "%Y-%m")
+    (std.num.parse_i64(today[0..4]) ?? 2026) * 12 + (std.num.parse_i64(today[5..7]) ?? 1) - 1
+}
+
+priv fn load_checkins(mut s: State, mut cmds: web.Cmds<Msg>) {
+    let month = s.checkin.month
+    send(mut s, .CheckinDays(month), "GET", "/api/user/checkin?month=${month_name(month)}", "", mut cmds)
+}
+
+/// Asks for today's reward. The first try goes without a token, as in the original; the answer opens the check.
+priv fn check_in(mut s: State, mut cmds: web.Cmds<Msg>) {
+    let token = s.guard.token.clone()
+    s.guard.token = ""
+    s.checkin.busy = true
+    send(mut s, .CheckedIn(!token.is_empty()), "POST", if token.is_empty() { "/api/user/checkin" } else { "/api/user/checkin?turnstile=${web.percent_encode(token)}" }, "", mut cmds)
+}
+
+/// The query with a Turnstile token, "" where none is needed, or `None` (and a note) while there is none yet.
+priv fn spend_token(mut s: State, mark: str, mut cmds: web.Cmds<Msg>) -> Option<str> {
+    if !s.site.turnstile_check { return .Some("") }
+    if !s.is_proven() {
+        toast(mut s, false, "Please wait a moment, human check is initializing...", mut cmds)
+        return .None
+    }
+    let token = s.guard.token.clone()
+    s.guard.token = ""
+    s.guard.round += 1
+    .Some("${mark}turnstile=${web.percent_encode(token)}")
+}
+
 /// News from the stream reader in `web/public/stream.js`.
 priv fn chat_news(mut s: State, name: str, data: str, mut cmds: web.Cmds<Msg>) -> bool {
     let cut = data.find("\n") ?? data.len()
@@ -746,6 +801,10 @@ priv fn chat_news(mut s: State, name: str, data: str, mut cmds: web.Cmds<Msg>) -
             keep_chat(s, mut cmds)
         }
         "data" => if s.play.busy { s.play.hear(ms, rest) } else { return false },
+        "person" => {
+            s.guard.token = data.clone()
+            if s.dialog == Dialog.HumanCheck { if data.is_empty() { s.guard.round += 1 } else { check_in(mut s, mut cmds) } }
+        }
         "linked" => {
             // The query a service sent back to the window that was opened.
             let got = std.json.decode<LinkAnswer>(data) ?? LinkAnswer {}
@@ -1257,6 +1316,7 @@ pub fn json_object(pairs: [(str, str)]) -> str {
 priv fn signed_in(mut s: State, move got: Session, mut cmds: web.Cmds<Msg>) {
     s.token = got.access_token.clone()
     s.user = got.user
+    read_side(mut s)
     adopt_lang(mut s, mut cmds)
     s.auth = .In
     cmds.timeout(TIMER_REFRESH, REFRESH_MS)
@@ -2082,6 +2142,26 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
         }
         .CloseToast => s.toast.text = "",
         .Type(field) => typed(mut s, field, ev.value.clone(), mut cmds),
+        .CheckIn => {
+            if s.checkin.busy || s.checkin.now.checked_in_today { return false }
+            s.guard.token = ""
+            check_in(mut s, mut cmds)
+        }
+        .SideGroup(i) => flip_side(mut s, SIDE_GROUPS[i].1),
+        .SideEntry(i) => flip_side(mut s, SIDE_ITEMS[i].1),
+        .SideReset => {
+            s.side_form = []
+            toast(mut s, true, "Reset to default configuration", mut cmds)
+        }
+        .SideSave => {
+            s.busy = true
+            send(mut s, .SideSaved, "PUT", "/api/user/self", json_object([("sidebar_modules", json_text(side_json(s.side_form)))]), mut cmds)
+        }
+        .CheckinFold => s.checkin.shut = !s.checkin.shut,
+        .CheckinMonth(step) => {
+            s.checkin.month += step
+            load_checkins(mut s, mut cmds)
+        }
         .ShowPassword => s.show_password = !s.show_password,
         .SubmitSignIn => {
             cmds.prevent_default()
@@ -2091,10 +2171,11 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                 return true
             }
             if must_agree(mut s, mut cmds) { return true }
+            let .Some(extra) = spend_token(mut s, "?", mut cmds) else { return true }
             s.busy = true
             s.auth_error = ""
             let body = json_object([("username", json_text(s.username.trim())), ("password", json_text(s.password))])
-            send(mut s, .SignIn, "POST", "/api/user/login", body, mut cmds)
+            send(mut s, .SignIn, "POST", "/api/user/login$extra", body, mut cmds)
         }
         .SubmitSignUp => {
             cmds.prevent_default()
@@ -2108,9 +2189,10 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                 return true
             }
             if must_agree(mut s, mut cmds) { return true }
+            let .Some(extra) = spend_token(mut s, "?", mut cmds) else { return true }
             s.busy = true
             let body = json_object([("username", json_text(s.username.trim())), ("password", json_text(s.password)), ("aff_code", json_text(s.came_by)), ("email", json_text(if s.site.email_verification { s.door.email.trim().clone() } else { "" })), ("verification_code", json_text(s.door.code.trim()))])
-            send(mut s, .SignUp, "POST", "/api/user/register", body, mut cmds)
+            send(mut s, .SignUp, "POST", "/api/user/register$extra", body, mut cmds)
         }
         .SendCode => {
             if s.busy || s.door.sending || s.door.wait > 0 { return false }
@@ -2119,8 +2201,9 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                 toast(mut s, false, "Please enter a valid email address", mut cmds)
                 return true
             }
+            let .Some(extra) = spend_token(mut s, "&", mut cmds) else { return true }
             s.door.sending = true
-            send(mut s, .MailCode, "GET", "/api/verification?email=${web.percent_encode(s.door.email.trim())}", "", mut cmds)
+            send(mut s, .MailCode, "GET", "/api/verification?email=${web.percent_encode(s.door.email.trim())}$extra", "", mut cmds)
         }
         .SubmitForgot => {
             cmds.prevent_default()
@@ -2129,9 +2212,10 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                 s.auth_error = "Please enter a valid email address"
                 return true
             }
+            let .Some(extra) = spend_token(mut s, "&", mut cmds) else { return true }
             s.auth_error = ""
             s.busy = true
-            send(mut s, .Forgot, "GET", "/api/reset_password?email=${web.percent_encode(s.door.email.trim())}", "", mut cmds)
+            send(mut s, .Forgot, "GET", "/api/reset_password?email=${web.percent_encode(s.door.email.trim())}$extra", "", mut cmds)
         }
         .SubmitReset => {
             if !s.door.new_password.is_empty() {
@@ -2379,7 +2463,7 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             if s.busy { return false }
             s.busy = true
             match s.dialog {
-                .CcSwitch => {},
+                .CcSwitch | .HumanCheck => {},
                 .ClearChat => {
                     s.play.log.clear()
                     s.play.editing = 0
@@ -3401,6 +3485,7 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
         .Me => {
             if (std.json.decode<MeReply>(body) ?? MeReply {}).data is .Some(me) {
                 s.user = me.clone()
+                read_side(mut s)
                 adopt_lang(mut s, mut cmds)
             }
         }
@@ -3580,6 +3665,36 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
             } else {
                 s.proof_problem = r.message.clone()
             }
+        }
+        .SideSaved => if worked(mut s, r, "Saved successfully", mut cmds) { s.side_off = s.side_form.clone() },
+        .CheckinDays(month) => {
+            let got = std.json.decode<CheckinReply>(body) ?? CheckinReply {}
+            if got.data is .Some(d) {
+                if month != s.checkin.month { return }
+                s.checkin.now = d.stats.clone()
+                s.checkin.ready = true
+                if !s.checkin.opened { s.checkin.shut = d.stats.checked_in_today }
+                s.checkin.opened = true
+            } else {
+                toast(mut s, false, if r.message.is_empty() { "Failed to fetch checkin status" } else { r.message }, mut cmds)
+            }
+        }
+        .CheckedIn(checked) => {
+            s.checkin.busy = false
+            if (std.json.decode<CheckinPaid>(body) ?? CheckinPaid {}).data is .Some(paid) {
+                if s.dialog == Dialog.HumanCheck { s.dialog = .None }
+                toast(mut s, true, "Check-in successful! Received $$${dollars(paid.quota_awarded, 4)}", mut cmds)
+                load_checkins(mut s, mut cmds)
+                return
+            }
+            if s.site.turnstile_check && r.message.contains("Turnstile") {
+                s.guard = Guard { round: s.guard.round + 1 }
+                if !checked {
+                    if s.site.turnstile_site_key.is_empty() { toast(mut s, false, "Turnstile is enabled but site key is empty.", mut cmds) } else { s.dialog = .HumanCheck }
+                    return
+                }
+            }
+            toast(mut s, false, if r.message.is_empty() { "Check-in failed" } else { r.message }, mut cmds)
         }
         .StepStatus => {
             if (std.json.decode<StepStatusReply>(body) ?? StepStatusReply {}).data is .Some(now) {

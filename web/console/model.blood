@@ -181,6 +181,7 @@ pub enum Dialog {
     /// The identity check passed; the next click opens the service in a new window.
     BindGo
     /// The three pages of setting up two-step sign-in.
+    HumanCheck
     StepSetup
     StepCodes
     StepOff
@@ -458,6 +459,14 @@ pub enum Msg {
     CloseToast
     Type(Field)
     ShowPassword
+    CheckIn
+    CheckinFold
+    /// A group of `SIDE_GROUPS`, or an entry of `SIDE_ITEMS`.
+    SideGroup(u64)
+    SideEntry(u64)
+    SideReset
+    SideSave
+    CheckinMonth(i64)
     SubmitSignIn
     SubmitSignUp
     SendCode
@@ -837,6 +846,24 @@ pub struct Binding {
     pub state: str = ""
 }
 
+/// The proof from Turnstile that a person is here. Each token works once; a new `round` draws the box again.
+pub struct Guard {
+    pub token: str = ""
+    pub round: u32 = 0
+}
+
+/// The check-in calendar.
+pub struct Checkin {
+    pub ready: bool = false
+    /// Months since year 0.
+    pub month: i64 = 0
+    pub now: CheckinStats = CheckinStats {}
+    pub shut: bool = false
+    /// The first answer has decided whether the calendar starts open.
+    pub opened: bool = false
+    pub busy: bool = false
+}
+
 /// Two-step sign-in of the person signed in, and the form that sets it up.
 pub struct TwoStep {
     pub ready: bool = false
@@ -855,6 +882,11 @@ pub enum Way { Asking, Password, Code, Shut }
 
 pub struct State {
     pub two: TwoStep = TwoStep {}
+    pub guard: Guard = Guard {}
+    pub checkin: Checkin = Checkin {}
+    /// Menu entries this person hides, and the form that changes them.
+    pub side_off: Vec<str> = []
+    pub side_form: Vec<str> = []
     pub way: Way = .Asking
     /// Why the check failed, or why it can't be done.
     pub proof_problem: str = ""
@@ -1289,7 +1321,67 @@ pub fn State.settings_changed(s: State) -> bool {
 }
 
 /// Whether an administrator hid this menu entry or group.
-pub fn State.hides(s: State, name: str) -> bool { s.site.hidden.contains(name) }
+pub fn State.hides(s: State, name: str) -> bool { s.site.hidden.contains(name) || s.side_off.contains(name) }
+
+/// The groups and entries of the menu that people can hide for themselves: the original's name, the switch
+/// of `hides`, the title and a description.
+pub const SIDE_GROUPS: [(str, str, str, str); 3] = [
+    ("chat", "side.chat", "Chat Area", "Playground and chat functions"),
+    ("console", "side.console", "Console Area", "Data management and log viewing"),
+    ("personal", "side.personal", "Personal Center Area", "User personal functions"),
+]
+
+pub const SIDE_ITEMS: [(str, str, str, str); 11] = [
+    ("chat.playground", "side./playground", "Playground", "AI model testing environment"),
+    ("chat.chat", "side./chat", "Chat", "Chat session management"),
+    ("console.detail", "side./dashboard", "Dashboard", "System data statistics"),
+    ("console.token", "side./keys", "Token Management", "API token management"),
+    ("console.log", "side./usage-logs/common", "Usage Logs", "API usage records"),
+    ("console.audit", "side./usage-logs/audit", "Audit Logs", "Login, security and access records"),
+    ("console.midjourney", "side.drawing", "Drawing Logs", "Drawing task records"),
+    ("console.task", "side./usage-logs/task", "Task Logs", "System task records"),
+    ("personal.topup", "side./wallet", "Wallet Management", "Balance and top-up management"),
+    ("personal.personal", "side./profile", "Personal Settings", "Personal info settings"),
+    ("personal.security", "side./security", "Security & Access", "Manage your security settings and account access"),
+]
+
+/// The switches a person turned off, from their stored choice.
+pub fn side_switches(text: str) -> Vec<str> {
+    let all = std.json.decode<Map<str, Map<str, bool>>>(text) ?? return []
+    let off: Vec<str> = []
+    for (name, switch, _, _) in SIDE_GROUPS {
+        let group = all.get(name) ?? continue
+        if !(group.get("enabled") ?? true) { off.push(switch.clone()) }
+        for (item, key, _, _) in SIDE_ITEMS {
+            if item.starts_with("$name.") && !(group.get(item[name.len() + 1..item.len()]) ?? true) { off.push(key.clone()) }
+        }
+    }
+    off
+}
+
+/// The same in the original's form.
+pub fn side_json(off: Vec<str>) -> str {
+    let out = "{"
+    for (name, switch, _, _) in SIDE_GROUPS {
+        if out.len() > 1 { out.push(",") }
+        out.push("\"$name\":{\"enabled\":${!off.contains(switch)}")
+        for (item, key, _, _) in SIDE_ITEMS {
+            if item.starts_with("$name.") { out.push(",\"${item[name.len() + 1..item.len()]}\":${!off.contains(key)}") }
+        }
+        out.push("}")
+    }
+    out.push("}")
+    out
+}
+
+test "hidden menu entries" {
+    let off = side_switches("{\"console\":{\"enabled\":true,\"token\":false},\"personal\":{\"enabled\":false}}")
+    assert off.len() == 2
+    assert off.contains("side./keys")
+    assert off.contains("side.personal")
+    assert side_switches(side_json(off)).len() == 2
+    assert side_switches("").is_empty()
+}
 
 /// Whether the sidebar lists this page. One switch covers all dashboard pages, one all settings.
 pub fn State.shows(s: State, item: NavItem) -> bool {
@@ -1333,6 +1425,11 @@ pub fn State.service_on(s: State, i: u32) -> bool {
 
 pub fn State.service_name(s: State, i: u32) -> str {
     if i == 2 && !s.site.oidc_display_name.trim().is_empty() { s.site.oidc_display_name.trim().clone() } else { SERVICES[i.to_u64()].1 }
+}
+
+/// Whether requests that Turnstile guards can go out now.
+pub fn State.is_proven(s: State) -> bool {
+    !s.site.turnstile_check || (!s.site.turnstile_site_key.is_empty() && !s.guard.token.is_empty())
 }
 
 pub fn State.any_service(s: State) -> bool {

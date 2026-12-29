@@ -47,6 +47,9 @@ pub struct Site {
     pub oidc_client_id: str = ""
     pub oidc_authorization_endpoint: str = ""
     pub oidc_display_name: str = ""
+    pub turnstile_check: bool = false
+    pub turnstile_site_key: str = ""
+    pub checkin_enabled: bool = false
     pub user_agreement_enabled: bool = false
     pub privacy_policy_enabled: bool = false
     pub enable_data_export: bool = true
@@ -169,6 +172,8 @@ pub struct User {
     pub has_password: bool = true
     /// The person's own choices, as JSON.
     pub setting: str = ""
+    /// Which menu entries they want to see, as JSON.
+    pub sidebar_modules: str = ""
 }
 
 /// Codes on their way to a new address, and to the old one when there is one.
@@ -585,6 +590,47 @@ pub fn dollars(quota: i64, small: u32) -> str {
     let x = quota.to_f64() / QUOTA_PER_UNIT.to_f64()
     let size = if x < 0.0 { 0.0 - x } else { x }
     trim_decimal(x, if size >= 1.0 { 2 } else { small })
+}
+
+/// Like `dollars`, but without cents from one dollar up.
+pub fn whole_dollars(quota: i64) -> str {
+    if quota >= QUOTA_PER_UNIT { "${((quota.to_f64() / QUOTA_PER_UNIT.to_f64()) + 0.5).to_i64()}" } else { dollars(quota, 4) }
+}
+
+@derive(std.Json)
+pub struct CheckinDay { pub checkin_date: str = "", pub quota_awarded: i64 = 0 }
+
+@derive(std.Json)
+pub struct CheckinStats { pub total_quota: i64 = 0, pub total_checkins: i64 = 0, pub checked_in_today: bool = false, pub records: Vec<CheckinDay> = [] }
+
+@derive(std.Json)
+pub struct CheckinState { pub stats: CheckinStats = CheckinStats {} }
+
+@derive(std.Json)
+pub struct CheckinReply { pub success: bool = false, pub message: str = "", pub data: Option<CheckinState> = .None }
+
+@derive(std.Json)
+pub struct CheckinPaid { pub data: Option<CheckinDay> = .None }
+
+/// Days from 1970-01-01 to the first of a month; `month` counts months from year 0.
+pub fn month_start(month: i64) -> i64 {
+    // Years that begin in March put the leap day last.
+    let y = if month % 12 < 2 { month / 12 - 1 } else { month / 12 }
+    let m = (month + 10) % 12
+    y * 365 + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 - 719_468
+}
+
+pub fn month_name(month: i64) -> str {
+    let n = month % 12 + 1
+    "${month / 12}-${if n < 10 { "0" } else { "" }}$n"
+}
+
+test "months of the calendar" {
+    assert month_start(1970 * 12) == 0
+    assert month_start(2026 * 12 + 11) == 20_788
+    assert month_start(2024 * 12 + 2) - month_start(2024 * 12 + 1) == 29
+    assert month_start(2100 * 12 + 2) - month_start(2100 * 12 + 1) == 28
+    assert month_name(2026 * 12 + 8) == "2026-09"
 }
 
 /// One decimal, always shown: `0.0`, `12.3`.

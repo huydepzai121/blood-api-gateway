@@ -70,7 +70,13 @@ pub const SECTIONS: [Section; 39] = [
 ]
 
 /// Settings the gateway or the console acts on. The others are kept, and used by nothing yet.
-pub const WORKING: [str; 122] = [
+pub const WORKING: [str; 128] = [
+    "TurnstileCheckEnabled",
+    "TurnstileSiteKey",
+    "TurnstileSecretKey",
+    "checkin_setting.enabled",
+    "checkin_setting.min_quota",
+    "checkin_setting.max_quota",
     "SystemName",
     "list.chats",
     "Footer",
@@ -582,6 +588,10 @@ priv fn billing_checkin() -> Vec<Item> {
     [
         open(SET_FORM),
         toggle("checkin_setting.enabled", "Enable check-in feature", "Allow users to check in daily for random quota rewards"),
+        when("checkin_setting.enabled", "true", "grid gap-6 sm:grid-cols-2"),
+        number("checkin_setting.min_quota", "Minimum check-in quota", "1000", "Minimum quota amount awarded for check-in"),
+        number("checkin_setting.max_quota", "Maximum check-in quota", "10000", "Maximum quota amount awarded for check-in"),
+        end(),
         end(),
     ]
 }

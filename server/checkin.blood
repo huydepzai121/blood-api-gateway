@@ -1,0 +1,61 @@
+/// Daily check-in: a random reward, once a day.
+namespace server
+
+@derive(sql.Row)
+priv struct CheckinRow { checkin_date: str, quota_awarded: i64 }
+
+priv fn day_name(at: i64) -> str { std.time.format_civil(std.time.utc(std.time.Timestamp { ns: at * 1_000_000_000 }), "%Y-%m-%d") }
+
+/// `YYYY-MM`, as the console asks for it.
+priv fn is_month(text: str) -> bool {
+    if text.len() != 7 { return false }
+    let at: u32 = 0
+    for b in std.bytes.of_str(text) {
+        if at == 4 { if b != 45 { return false } } else if b < 48 || b > 57 { return false }
+        at += 1
+    }
+    true
+}
+
+/// `GET /api/user/checkin?month=YYYY-MM`
+pub fn checkin_status(user: User, query: str) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if !setting_on("checkin_setting.enabled") { return refuse("Check-in feature is not enabled") }
+    let today = day_name(now_s())
+    let asked = query_value(query, "month")
+    let month = if asked.is_empty() { today[0..7].clone() } else { asked }
+    if !is_month(month) { return refuse("Invalid parameters") }
+    let rows = sql"SELECT checkin_date, quota_awarded FROM checkins WHERE user_id = ${user.id} AND checkin_date BETWEEN ${"$month-01"} AND ${"$month-31"} ORDER BY checkin_date DESC".query_as<CheckinRow>()?
+    let list: Vec<str> = []
+    for r in rows { list.push("{\"checkin_date\":${jstr(r.checkin_date)},\"quota_awarded\":${r.quota_awarded}}") }
+    let count = sql"SELECT count(*) FROM checkins WHERE user_id = ${user.id}".scalar<i64>()?
+    let total = sql"SELECT COALESCE(sum(quota_awarded), 0) FROM checkins WHERE user_id = ${user.id}".scalar<i64>()?
+    let done = sql"SELECT count(*) FROM checkins WHERE user_id = ${user.id} AND checkin_date = $today".scalar<i64>()? > 0
+    ok_data("{\"enabled\":true,\"min_quota\":${setting_int("checkin_setting.min_quota")},\"max_quota\":${setting_int("checkin_setting.max_quota")},\"stats\":{\"total_quota\":$total,\"total_checkins\":$count,\"checkin_count\":${rows.len()},\"checked_in_today\":$done,\"records\":${jlist(list)}}}")
+}
+
+/// `POST /api/user/checkin`
+pub fn check_in(user: User) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if !setting_on("checkin_setting.enabled") { return refuse("Check-in feature is not enabled") }
+    let least = setting_int("checkin_setting.min_quota")
+    let most = setting_int("checkin_setting.max_quota")
+    let reward = if most > least { least + (std.rand.below(std.rand.Bound((most - least + 1).to_u64())) ?? 0).to_i64() } else { least }
+    let now = now_s()
+    let today = day_name(now)
+    // The table holds one line per person and day, so two clicks at once give one reward.
+    let paid = sql.tx_write<bool>({ mut tx: sql.Tx =>
+        let fresh = tx.exec(sql"INSERT INTO checkins(user_id, checkin_date, quota_awarded, created_at) VALUES(${user.id}, $today, $reward, $now) ON CONFLICT DO NOTHING")? == 1
+        if fresh { let _ = tx.exec(sql"UPDATE users SET quota = quota + $reward WHERE id = ${user.id}")? }
+        fresh
+    })?
+    if !paid { return refuse("Already checked in today") }
+    note(user, LOG_SYSTEM, "Daily check-in, received ${dollars(reward)}", "")?
+    json_reply(200, "{\"data\":{\"quota_awarded\":$reward,\"checkin_date\":${jstr(today)}},\"message\":\"Check-in successful\",\"message_key\":\"Check-in successful\",\"success\":true}")
+}
+
+test "months" {
+    assert is_month("2026-12")
+    assert !is_month("2026-1")
+    assert !is_month("2026/12")
+    assert !is_month("%-%%-%%")
+    assert day_name(1_798_509_600) == "2026-12-29"
+}

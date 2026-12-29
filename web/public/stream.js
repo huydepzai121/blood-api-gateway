@@ -184,6 +184,36 @@
   };
   hooks.rich = { mounted: fill, updated: fill };
 
+  // Cloudflare Turnstile: draws its box for the site key in `data-site`, again whenever `data-round` changes.
+  // Answers: person "<token>", or person "" once the token has run out.
+  const human = (el, ctx) => {
+    const wanted = el.dataset.site + "#" + el.dataset.round;
+    if (el.__drawn === wanted) return;
+    el.__drawn = wanted;
+    const draw = () => {
+      if (!el.isConnected || el.__drawn !== wanted || !window.turnstile) return;
+      forget(el);
+      const none = () => ctx.push("person", "");
+      try { el.__box = turnstile.render(el, { sitekey: el.dataset.site, callback: (token) => ctx.push("person", token), "error-callback": none, "expired-callback": none }); } catch { /* a wrong key */ }
+    };
+    if (window.turnstile) return draw();
+    let script = document.getElementById("cf-turnstile");
+    if (!script) {
+      script = document.createElement("script");
+      script.id = "cf-turnstile";
+      script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+      script.async = true;
+      document.head.append(script);
+    }
+    script.addEventListener("load", draw, { once: true });
+  };
+  const forget = (el) => {
+    if (el.__box) window.turnstile?.remove(el.__box);
+    el.__box = null;
+    el.replaceChildren();
+  };
+  hooks.turnstile = { mounted: human, updated: human, destroyed: forget };
+
   hooks.pay = {
     onPort(_el, message) {
       const { url, data } = JSON.parse(message);

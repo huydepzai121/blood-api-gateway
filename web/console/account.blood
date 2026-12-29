@@ -965,6 +965,281 @@ pub fn draw_profile(s: State, mut v: web.View<Msg>) {
                         profile_settings(s, mut v)
                         profile_language(s, mut v)
                     }
+                    if s.site.checkin_enabled || !s.is_admin() {
+                        box(mut v, "space-y-4 sm:space-y-6 xl:sticky xl:top-6") { v =>
+                            if s.site.checkin_enabled {
+                                checkin_card(s, mut v)
+                            }
+                            if !s.is_admin() {
+                                side_card(s, mut v)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn side_card(s: State, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class(PANEL)
+        v.attr("data-slot", "card")
+        v.attr("data-size", "default")
+        v.attr("data-card-hover", "false")
+        v.div { v =>
+            v.class(PANEL_HEAD)
+            v.attr("data-slot", "card-header")
+            box(mut v, "flex items-center gap-3") { v =>
+                v.span { v =>
+                    v.class(SHEET_CHANNEL_ICON)
+                    v.attr("aria-hidden", "true")
+                    icon(mut v, "layout-dashboard", "24", "")
+                }
+                box(mut v, "min-w-0") { v =>
+                    v.div { v =>
+                        v.class("font-medium group-data-[size=sm]/card:text-sm text-lg tracking-tight sm:text-xl")
+                        v.attr("data-slot", "card-title")
+                        v.text("Sidebar Personal Settings")
+                    }
+                    v.div { v =>
+                        v.class("text-muted-foreground text-xs sm:text-sm")
+                        v.attr("data-slot", "card-description")
+                        v.text("Customize sidebar display content")
+                    }
+                }
+            }
+        }
+        v.div { v =>
+            v.class("group-data-[size=sm]/card:px-3 space-y-4 p-3 sm:space-y-5 sm:p-5")
+            v.attr("data-slot", "card-content")
+            for g in 0..SIDE_GROUPS.len() {
+                let (group, key, title, text) = SIDE_GROUPS[g]
+                let on = !s.side_form.contains(key)
+                if !s.site.hidden.contains(key) {
+                    box(mut v, "bg-background/60 rounded-xl border p-3") { v =>
+                        box(mut v, "flex items-start justify-between gap-3") { v =>
+                            box(mut v, "min-w-0") { v =>
+                                leaf(mut v, "p", "text-sm font-medium", title)
+                                leaf(mut v, "p", "text-muted-foreground text-xs", text)
+                            }
+                            switch(on, title, .SideGroup(g), mut v)
+                        }
+                        box(mut v, "mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-1") { v =>
+                            for i in 0..SIDE_ITEMS.len() {
+                                let (item, name, label, hint) = SIDE_ITEMS[i]
+                                if item.starts_with("$group.") && !s.site.hidden.contains(name) {
+                                    box(mut v, if on { "flex min-h-16 items-center justify-between rounded-lg border p-3" } else { "flex min-h-16 items-center justify-between rounded-lg border p-3 opacity-50 pointer-events-none" }) { v =>
+                                        box(mut v, "mr-2 min-w-0") { v =>
+                                            leaf(mut v, "p", "truncate text-sm font-medium", label)
+                                            leaf(mut v, "p", "text-muted-foreground truncate text-xs", hint)
+                                        }
+                                        switch(!s.side_form.contains(name), label, .SideEntry(i), mut v)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            box(mut v, "flex flex-col-reverse gap-2 border-t pt-4 sm:flex-row sm:justify-end") { v =>
+                v.button { v =>
+                    v.class(BTN_OUTLINE)
+                    v.attr("type", "button")
+                    v.attr("data-slot", "button")
+                    v.on_click(.SideReset)
+                    v.text("Reset to Default")
+                }
+                v.button { v =>
+                    v.class(BTN_PRIMARY)
+                    v.attr("type", "button")
+                    v.attr("data-slot", "button")
+                    v.disabled(s.busy)
+                    v.on_click(.SideSave)
+                    v.text(if s.busy { "Saving..." } else { "Save Changes" })
+                }
+            }
+        }
+    }
+}
+
+/// The reward of a day, or -1.
+priv fn reward_on(c: Checkin, date: str) -> i64 {
+    for one in c.now.records { if one.checkin_date == date { return one.quota_awarded } }
+    -1
+}
+
+priv fn month_reward(c: Checkin) -> i64 {
+    let sum: i64 = 0
+    for one in c.now.records { sum += one.quota_awarded }
+    sum
+}
+
+priv fn checkin_card(s: State, mut v: web.View<Msg>) {
+    let c = s.checkin
+    let today = clock_text(s, s.now, "%Y-%m-%d")
+    let paid = reward_on(c, today)
+    let done = c.now.checked_in_today
+    v.div { v =>
+        v.class(PANEL)
+        v.attr("data-slot", "card")
+        v.attr("data-size", "default")
+        v.attr("data-card-hover", "false")
+        if !c.ready {
+            box(mut v, "p-6") { v =>
+                box(mut v, "flex items-start justify-between gap-4") { v =>
+                    box(mut v, "flex items-center gap-3") { v =>
+                        v.div { v =>
+                            v.class("bg-muted animate-pulse h-10 w-10 rounded-xl")
+                            v.attr("data-slot", "skeleton")
+                        }
+                        box(mut v, "space-y-2") { v =>
+                            v.div { v =>
+                                v.class("bg-muted animate-pulse rounded-md h-5 w-32")
+                                v.attr("data-slot", "skeleton")
+                            }
+                            v.div { v =>
+                                v.class("bg-muted animate-pulse rounded-md h-3 w-56")
+                                v.attr("data-slot", "skeleton")
+                            }
+                        }
+                    }
+                    v.div { v =>
+                        v.class("bg-muted animate-pulse h-9 w-28 rounded-md")
+                        v.attr("data-slot", "skeleton")
+                    }
+                }
+            }
+        } else {
+            box(mut v, "border-b p-4 sm:p-6") { v =>
+                box(mut v, "flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between sm:gap-4") { v =>
+                    v.button { v =>
+                        v.class("flex min-w-0 flex-1 items-start gap-3 rounded-lg text-left whitespace-normal outline-none")
+                        v.attr("type", "button")
+                        v.attr("aria-expanded", if c.shut { "false" } else { "true" })
+                        v.on_click(.CheckinFold)
+                        v.span { v =>
+                            v.class(CHECKIN_ICON)
+                            v.attr("aria-hidden", "true")
+                            icon(mut v, "calendar-days", "24", "h-4 w-4 sm:h-5 sm:w-5")
+                        }
+                        box(mut v, "min-w-0 flex-1") { v =>
+                            box(mut v, "flex flex-wrap items-center gap-1.5 sm:gap-2") { v =>
+                                leaf(mut v, "h3", "text-base font-semibold tracking-tight sm:text-lg", "Daily Check-in")
+                                if done {
+                                    box(mut v, CHECKIN_BADGE) { v =>
+                                        icon(mut v, "sparkles", "24", "h-2.5 w-2.5 sm:h-3 sm:w-3")
+                                        v.text("Checked in")
+                                    }
+                                }
+                                span(mut v, "text-muted-foreground inline-flex items-center") { v =>
+                                    icon(mut v, if c.shut { "chevron-down" } else { "chevron-up" }, "24", "h-4 w-4")
+                                }
+                            }
+                            leaf(mut v, "p", "text-muted-foreground mt-1 line-clamp-2 text-xs sm:text-sm", if done && paid >= 0 { "Today +$$${dollars(paid, 4)}" } else { "Check in daily to receive random quota rewards" })
+                        }
+                    }
+                    let off = c.busy || done
+                    v.button { v =>
+                        v.class(CHECKIN_BUTTON)
+                        v.attr("type", "button")
+                        v.attr("id", "check-in")
+                        v.attr("data-slot", "button")
+                        if off { v.attr("data-disabled", "") }
+                        v.disabled(off)
+                        v.on_click(.CheckIn)
+                        v.text(if c.busy { "Loading..." } else if done { "Checked in" } else { "Check in now" })
+                    }
+                }
+            }
+            if !c.shut {
+                let sum = month_reward(c)
+                box(mut v, "grid grid-cols-3 gap-px border-b") { v =>
+                    checkin_stat("${c.now.total_checkins}", "Total check-ins", mut v)
+                    checkin_stat("$$${whole_dollars(sum)}", "This month", mut v)
+                    checkin_stat("$$${whole_dollars(c.now.total_quota)}", "Total earned", mut v)
+                }
+                box(mut v, "p-4 sm:p-6") { v =>
+                    box(mut v, "space-y-3 sm:space-y-4") { v =>
+                        box(mut v, "flex items-center justify-between") { v =>
+                            leaf(mut v, "h4", "text-xs font-semibold sm:text-sm", month_name(c.month))
+                            box(mut v, "flex items-center gap-0.5 sm:gap-1") { v =>
+                                v.button { v =>
+                                    v.class(MONTH_BUTTON)
+                                    v.attr("type", "button")
+                                    v.attr("data-slot", "button")
+                                    v.attr("aria-label", "Previous month")
+                                    v.on_click(.CheckinMonth(-1))
+                                    icon(mut v, "chevron-left", "24", "h-3.5 w-3.5 sm:h-4 sm:w-4")
+                                }
+                                v.button { v =>
+                                    v.class(MONTH_BUTTON)
+                                    v.attr("type", "button")
+                                    v.attr("data-slot", "button")
+                                    v.attr("aria-label", "Next month")
+                                    v.on_click(.CheckinMonth(1))
+                                    icon(mut v, "chevron-right", "24", "h-3.5 w-3.5 sm:h-4 sm:w-4")
+                                }
+                            }
+                        }
+                        checkin_days(c, today, mut v)
+                        leaf(mut v, "div", "text-muted-foreground border-t pt-3 text-center text-[11px] sm:pt-4 sm:text-xs", "You can only check in once per day")
+                        box(mut v, "bg-muted/30 text-muted-foreground rounded-lg border p-3 text-xs") { v =>
+                            v.ul { v =>
+                                v.class("list-disc space-y-1 pl-5")
+                                leaf(mut v, "li", "", "Check in daily to receive random quota rewards")
+                                leaf(mut v, "li", "", "Rewards will be added directly to your balance")
+                                leaf(mut v, "li", "", "Do not repeat check-in; only once per day")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn checkin_stat(value: str, label: str, mut v: web.View<Msg>) {
+    box(mut v, "bg-card p-3 text-center sm:p-5") { v =>
+        leaf(mut v, "div", "text-xl font-semibold tracking-tight tabular-nums sm:text-2xl", value)
+        leaf(mut v, "div", "text-muted-foreground mt-0.5 text-[10px] font-medium sm:mt-1 sm:text-xs", label)
+    }
+}
+
+priv fn checkin_days(c: Checkin, today: str, mut v: web.View<Msg>) {
+    let first = month_start(c.month)
+    let size = month_start(c.month + 1) - first
+    let before = month_start(c.month) - month_start(c.month - 1)
+    let lead = (first + 4) % 7
+    let cells = (lead + size + 6) / 7 * 7
+    box(mut v, "grid grid-cols-7 gap-0.5 sm:gap-1") { v =>
+        for name in ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"] {
+            leaf(mut v, "div", "text-muted-foreground flex h-7 items-center justify-center text-[10px] font-medium sm:h-8 sm:text-xs", name)
+        }
+        for i in 0i64..cells {
+            let n = i - lead + 1
+            if n < 1 || n > size {
+                v.button { v =>
+                    v.class(DAY_AWAY)
+                    v.attr("type", "button")
+                    v.attr("data-slot", "button")
+                    if true { v.attr("data-disabled", "") }
+                    v.disabled(true)
+                    leaf(mut v, "span", "tabular-nums", "${if n < 1 { before + n } else { n - size }}")
+                }
+            } else {
+                let date = "${month_name(c.month)}-${if n < 10 { "0" } else { "" }}$n"
+                let paid = reward_on(c, date)
+                let now = date == today
+                v.button { v =>
+                    v.class(if now { DAY_TODAY } else if paid >= 0 { DAY_DONE } else { DAY_CELL })
+                    v.attr("type", "button")
+                    v.attr("data-slot", "button")
+                    v.attr("title", if paid >= 0 { "Checked in +$$${dollars(paid, 4)}" } else { "" })
+                    leaf(mut v, "span", "tabular-nums", "$n")
+                    if paid >= 0 && !now {
+                        leaf(mut v, "span", "bg-success absolute bottom-0.5 size-1 rounded-full sm:bottom-1", "")
+                    }
                 }
             }
         }
