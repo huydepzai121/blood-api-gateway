@@ -20,6 +20,8 @@ pub enum Route {
     SignIn
     SignUp
     Forgot
+    /// Asks for a code after the password.
+    Otp
     /// Sets a new password with the link from an e-mail.
     Reset
     /// Where a sign-in service of `SERVICES` sends people back to.
@@ -178,6 +180,11 @@ pub enum Dialog {
     BindEmail
     /// The identity check passed; the next click opens the service in a new window.
     BindGo
+    /// The three pages of setting up two-step sign-in.
+    StepSetup
+    StepCodes
+    StepOff
+    ResetStep(i64)
     /// Moves invitation rewards into the balance.
     Transfer
     Orders
@@ -260,12 +267,20 @@ pub enum Proof {
     BindEmail
     /// Links an account of a service of `SERVICES`.
     Bind(u32)
+    /// Finishes signing in.
+    Enter
+    /// Sets two-step sign-in up, makes new backup codes, and switches it off.
+    StepOn
+    StepCodes
+    StepOff
+    /// Switches it off for somebody else.
+    ResetStep(i64)
 }
 
 /// The account a change is about, or 0.
 pub fn Proof.user(p: Proof) -> i64 {
     match p {
-        .Manage(id, _) | .DeleteUser(id) | .SaveUser(id) => id,
+        .Manage(id, _) | .DeleteUser(id) | .SaveUser(id) | .ResetStep(id) => id,
         _ => 0,
     }
 }
@@ -322,6 +337,7 @@ pub enum Field {
     UserPassword
     UserRemark
     ProofPassword
+    StepCode
     QuotaAmount
     FilterCode
     CodeName
@@ -510,6 +526,11 @@ pub enum Msg {
     SaveUser
     AskProof(Proof)
     SubmitProof
+    StepPage(u32)
+    StepSure
+    SubmitStep
+    CopySecret
+    CopyBackup
     OpenQuota(i64)
     QuotaMode(u32)
     SubmitQuota
@@ -792,6 +813,8 @@ pub struct Door {
     pub answer: str = ""
     /// The page is a window that another page opened to link an account.
     pub linking: bool = false
+    /// Names the sign-in that waits for a code.
+    pub flow: str = ""
     pub new_password: str = ""
     /// The service being opened, or 99.
     pub leaving: u32 = 99
@@ -814,7 +837,27 @@ pub struct Binding {
     pub state: str = ""
 }
 
+/// Two-step sign-in of the person signed in, and the form that sets it up.
+pub struct TwoStep {
+    pub ready: bool = false
+    pub now: StepStatus = StepStatus {}
+    pub setup: StepSetup = StepSetup {}
+    /// 0 the code to scan, 1 backup codes, 2 the first code.
+    pub page: u32 = 0
+    pub code: str = ""
+    pub problem: str = ""
+    pub sure: bool = false
+}
+
+/// How the person can prove who they are.
+@derive(Copy, Eq, Show)
+pub enum Way { Asking, Password, Code, Shut }
+
 pub struct State {
+    pub two: TwoStep = TwoStep {}
+    pub way: Way = .Asking
+    /// Why the check failed, or why it can't be done.
+    pub proof_problem: str = ""
     pub door: Door = Door {}
     pub binding: Binding = Binding {}
     /// The one-second timer runs.
@@ -1003,6 +1046,15 @@ pub struct State {
     pub password_part: u32 = 0
 }
 
+/// Whether the box of the identity check is filled in.
+pub fn State.can_prove(s: State) -> bool {
+    match s.way {
+        .Password => !s.proof_password.is_empty(),
+        .Code => s.proof_password.trim().len() >= 6,
+        _ => false,
+    }
+}
+
 pub fn State.open(init_state: str) -> State {
     let form = web.form_parse(init_state)
     let route = route_of(form.get("path") ?? "/")
@@ -1070,6 +1122,8 @@ pub fn route_of(target: str) -> Route {
         "/sign-in" | "/login" => return .SignIn,
         "/sign-up" | "/register" => return .SignUp,
         "/forgot-password" => return .Forgot,
+        // A code can only be asked for right after the password.
+        "/otp" => return .SignIn,
         "/reset" | "/user/reset" => return .Reset,
         "/channels" => return .Channels,
         "/system-settings" | "/system-settings/site" => return .Settings(0),
@@ -1112,6 +1166,7 @@ pub fn route_path(r: Route) -> str {
         .SignIn => "/sign-in",
         .SignUp => "/sign-up",
         .Forgot => "/forgot-password",
+        .Otp => "/otp",
         .Reset => "/user/reset",
         .Callback(i) => "/oauth/${SERVICES[i.to_u64()].0}",
         .Home => "/",
@@ -1167,6 +1222,7 @@ pub fn route_title(r: Route) -> str {
         .SignIn => "Sign in",
         .SignUp => "Create an account",
         .Forgot => "Forgot password",
+        .Otp => "Security verification",
         .Reset => "Reset password",
         .Callback(_) => "Sign in",
         .Home => "Home",
@@ -1199,7 +1255,7 @@ pub fn route_title(r: Route) -> str {
 
 pub fn is_public(r: Route) -> bool {
     match r {
-        .Home | .Rankings | .Setup | .SignIn | .SignUp | .Forgot | .Reset | .Callback(_) | .About | .Agreement | .Privacy | .Square | .SquareModel => true,
+        .Home | .Rankings | .Setup | .SignIn | .SignUp | .Forgot | .Otp | .Reset | .Callback(_) | .About | .Agreement | .Privacy | .Square | .SquareModel => true,
         _ => false,
     }
 }

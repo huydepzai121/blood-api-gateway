@@ -278,6 +278,32 @@ pub fn draw_forgot(s: State, mut v: web.View<Msg>) {
     }
 }
 
+pub fn draw_otp(s: State, mut v: web.View<Msg>) {
+    box(mut v, "relative grid h-svh max-w-none") { v =>
+        auth_frame_brand(s, mut v)
+        box(mut v, "container flex items-center pt-16 sm:pt-0") { v =>
+            box(mut v, AUTH_BOX) { v =>
+                box(mut v, "w-full space-y-8") { v =>
+                    box(mut v, "space-y-3") { v =>
+                        leaf(mut v, "h2", AUTH_TITLE_TEXT, "Security verification")
+                        leaf(mut v, "p", "text-muted-foreground text-left text-sm sm:text-base", "Verify your identity to finish signing in.")
+                        v.p { v =>
+                            v.class("text-muted-foreground text-left text-sm sm:text-base")
+                            v.text("Session expired?")
+                            v.text(" ")
+                            go_link(.SignIn, "hover:text-primary font-medium underline underline-offset-4", "Re-login", mut v)
+                            v.text(".")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if s.dialog == Dialog.Verify {
+        draw_verify(s, mut v)
+    }
+}
+
 pub fn draw_reset(s: State, mut v: web.View<Msg>) {
     let d = s.door
     let good = !d.email.is_empty() && !d.token.is_empty()

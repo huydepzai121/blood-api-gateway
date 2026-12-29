@@ -1401,8 +1401,8 @@ pub fn draw_security(s: State, mut v: web.View<Msg>) {
                     v.class("min-w-0 space-y-4 sm:space-y-6 xl:sticky xl:top-0")
                     box(mut v, "space-y-3") { v =>
                         leaf(mut v, "h3", "text-sm font-semibold", "Security verification")
-                        factor_card("Passkey Login", "Use Passkey to sign in without entering your password.", TILE_ICON_BLUE, "key-round", "Passkey Authentication", "Last used: Not used yet", "Enable Passkey", mut v)
-                        factor_card("Two-Factor Authentication", "Add an extra layer of security to your account", TILE_ICON_GREEN, "shield", "Two-Step Verification", "Add an extra layer of security to your account", "Enable", mut v)
+                        factor_card(s, false, mut v)
+                        factor_card(s, true, mut v)
                     }
                     v.section { v =>
                         v.class("space-y-4")
@@ -1719,7 +1719,9 @@ pub fn draw_bind_email(s: State, mut v: web.View<Msg>) {
     }
 }
 
-priv fn factor_card(title: str, text: str, icon_class: str, icon_name: str, name: str, hint: str, action: str, mut v: web.View<Msg>) {
+priv fn factor_card(s: State, steps: bool, mut v: web.View<Msg>) {
+    let on = steps && s.two.now.enabled
+    let hint = "Add an extra layer of security to your account"
     v.div { v =>
         v.class(PANEL)
         v.attr("data-slot", "card")
@@ -1730,12 +1732,12 @@ priv fn factor_card(title: str, text: str, icon_class: str, icon_name: str, name
             v.div { v =>
                 v.class(PANEL_TITLE)
                 v.attr("data-slot", "card-title")
-                v.text(title)
+                v.text(if steps { "Two-Factor Authentication" } else { "Passkey Login" })
             }
             v.div { v =>
                 v.class(PANEL_TEXT)
                 v.attr("data-slot", "card-description")
-                v.text(text)
+                v.text(if steps { hint } else { "Use Passkey to sign in without entering your password." })
             }
         }
         v.div { v =>
@@ -1745,33 +1747,90 @@ priv fn factor_card(title: str, text: str, icon_class: str, icon_name: str, name
                 box(mut v, "flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between xl:flex-col 2xl:flex-row") { v =>
                     box(mut v, "flex items-start gap-4") { v =>
                         v.span { v =>
-                            v.class(icon_class)
+                            v.class(if steps { TILE_ICON_GREEN } else { TILE_ICON_BLUE })
                             v.attr("aria-hidden", "true")
-                            icon(mut v, icon_name, "24", "")
+                            icon(mut v, if steps { "shield" } else { "key-round" }, "24", "")
                         }
                         box(mut v, "space-y-1") { v =>
                             box(mut v, "flex flex-wrap items-center gap-2") { v =>
-                                leaf(mut v, "p", "font-medium", name)
-                                v.span { v =>
-                                    v.class(CARD_BADGE_OFF)
-                                    v.attr("data-slot", "status-badge")
-                                    v.attr("title", "Disabled")
+                                leaf(mut v, "p", "font-medium", if steps { "Two-Step Verification" } else { "Passkey Authentication" })
+                                if on {
                                     v.span { v =>
-                                        v.class("inline-block size-1.5 shrink-0 rounded-full bg-neutral")
-                                        v.attr("aria-hidden", "true")
+                                        v.class(CARD_BADGE_OK)
+                                        v.attr("data-slot", "status-badge")
+                                        v.attr("title", "Enabled")
+                                        v.span { v =>
+                                            v.class("inline-block size-1.5 shrink-0 rounded-full bg-success")
+                                            v.attr("aria-hidden", "true")
+                                        }
+                                        leaf(mut v, "span", "min-w-0 truncate leading-normal", "Enabled")
                                     }
-                                    leaf(mut v, "span", "min-w-0 truncate leading-normal", "Disabled")
+                                } else {
+                                    v.span { v =>
+                                        v.class(CARD_BADGE_OFF)
+                                        v.attr("data-slot", "status-badge")
+                                        v.attr("title", "Disabled")
+                                        v.span { v =>
+                                            v.class("inline-block size-1.5 shrink-0 rounded-full bg-neutral")
+                                            v.attr("aria-hidden", "true")
+                                        }
+                                        leaf(mut v, "span", "min-w-0 truncate leading-normal", "Disabled")
+                                    }
+                                }
+                                if on && s.two.now.locked {
+                                    v.span { v =>
+                                        v.class(CARD_BADGE_BAD)
+                                        v.attr("data-slot", "status-badge")
+                                        v.attr("title", "Locked")
+                                        v.span { v =>
+                                            v.class("inline-block size-1.5 shrink-0 rounded-full bg-destructive")
+                                            v.attr("aria-hidden", "true")
+                                        }
+                                        leaf(mut v, "span", "min-w-0 truncate leading-normal", "Locked")
+                                    }
                                 }
                             }
-                            leaf(mut v, "p", "text-muted-foreground text-sm", hint)
+                            leaf(mut v, "p", "text-muted-foreground text-sm", if on { "Backup codes remaining: ${s.two.now.backup_codes_remaining}" } else if steps { hint } else { "Last used: Not used yet" })
                         }
                     }
-                    v.button { v =>
-                        v.class(WIDE_PRIMARY)
-                        v.attr("type", "button")
-                        v.attr("data-slot", "button")
-                        v.on_click(.Unavailable)
-                        v.text(action)
+                    if !steps {
+                        v.button { v =>
+                            v.class(WIDE_PRIMARY)
+                            v.attr("type", "button")
+                            v.attr("data-slot", "button")
+                            v.on_click(.Unavailable)
+                            v.text("Enable Passkey")
+                        }
+                    } else if !on {
+                        v.button { v =>
+                            v.class(WIDE_PRIMARY)
+                            v.attr("type", "button")
+                            v.attr("id", "step-on")
+                            v.attr("data-slot", "button")
+                            v.disabled(!s.two.ready)
+                            v.on_click(.AskProof(.StepOn))
+                            v.text("Enable")
+                        }
+                    }
+                }
+                if on {
+                    box(mut v, "flex flex-col gap-3 border-t pt-6 sm:flex-row xl:flex-col 2xl:flex-row") { v =>
+                        v.button { v =>
+                            v.class(STEP_CODES)
+                            v.attr("type", "button")
+                            v.attr("data-slot", "button")
+                            v.on_click(.AskDelete(.StepCodes))
+                            icon(mut v, "refresh-cw", "24", "mr-2 h-4 w-4")
+                            v.text("Regenerate Backup Codes")
+                        }
+                        v.button { v =>
+                            v.class(STEP_DISABLE)
+                            v.attr("type", "button")
+                            v.attr("data-slot", "button")
+                            v.on_click(.AskDelete(.StepOff))
+                            icon(mut v, "triangle-alert", "24", "mr-2 h-4 w-4")
+                            v.text("Disable 2FA")
+                        }
                     }
                 }
             }
@@ -1861,6 +1920,392 @@ test "devices and times read like the original" {
 }
 
 /// A question with its own button text.
+/// A question whose answer destroys nothing.
+pub fn plain_confirm(title: str, text: str, action: str, off: bool, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class(OVERLAY_DIALOG)
+        if true { v.attr("data-open", "") }
+        v.attr("role", "presentation")
+        v.attr("data-slot", "alert-dialog-overlay")
+        v.on_click(.CloseDialog)
+    }
+    v.div { v =>
+        v.class(DIALOG)
+        if true { v.attr("data-open", "") }
+        v.attr("role", "alertdialog")
+        v.attr("aria-modal", "true")
+        v.attr("aria-label", title)
+        v.attr("tabindex", "-1")
+        v.attr("data-slot", "alert-dialog-content")
+        v.attr("data-size", "default")
+        v.div { v =>
+            v.class(DIALOG_HEAD)
+            v.attr("data-slot", "alert-dialog-header")
+            v.h2 { v =>
+                v.class(DIALOG_TITLE)
+                v.attr("data-slot", "alert-dialog-title")
+                v.text(title)
+            }
+            v.div { v =>
+                v.class(DIALOG_TEXT)
+                v.attr("data-slot", "alert-dialog-description")
+                v.text(text)
+            }
+        }
+        v.div { v =>
+            v.class(DIALOG_FOOT)
+            v.attr("data-slot", "alert-dialog-footer")
+            v.button { v =>
+                v.class(BTN_OUTLINE)
+                v.attr("type", "button")
+                v.attr("data-slot", "alert-dialog-cancel")
+                v.on_click(.CloseDialog)
+                v.text("Cancel")
+            }
+            v.button { v =>
+                v.class(BTN_PRIMARY)
+                v.attr("type", "button")
+                v.attr("id", "confirm-delete")
+                v.attr("data-slot", "button")
+                v.disabled(off)
+                v.on_click(.ConfirmDelete)
+                v.text(action)
+            }
+        }
+    }
+}
+
+priv fn backup_grid(s: State, class: str, mut v: web.View<Msg>) {
+    box(mut v, class) { v =>
+        for code in s.two.setup.backup_codes {
+            v.div { v =>
+                v.class("bg-muted rounded-md p-2 text-center font-mono text-sm")
+                v.attr("translate", "no")
+                v.text(code)
+            }
+        }
+    }
+}
+
+priv fn copy_codes(s: State, mut v: web.View<Msg>) {
+    v.button { v =>
+        v.class(COPY_ALL)
+        v.attr("type", "button")
+        v.attr("data-slot", "tooltip-trigger")
+        v.attr("aria-label", "Copy all backup codes")
+        v.on_click(.CopyBackup)
+        icon(mut v, if s.copied == COPIED_BACKUP { "check" } else { "copy" }, "24", "mr-2 size-4")
+        v.text("Copy All Codes")
+    }
+}
+
+pub fn draw_step_setup(s: State, mut v: web.View<Msg>) {
+    let page = s.two.page
+    let waits = s.two.setup.secret.is_empty()
+    v.div { v =>
+        v.class(OVERLAY_DIALOG)
+        if true { v.attr("data-open", "") }
+        v.attr("role", "presentation")
+        v.attr("data-slot", "dialog-overlay")
+        v.on_click(.CloseDialog)
+    }
+    v.div { v =>
+        v.class(DIALOG_STEPS)
+        if true { v.attr("data-open", "") }
+        v.attr("role", "dialog")
+        v.attr("aria-modal", "true")
+        v.attr("aria-label", "Setup Two-Factor Authentication")
+        v.attr("tabindex", "-1")
+        v.attr("data-slot", "dialog-content")
+        v.attr("style", "--dialog-content-height: auto;")
+        dialog_head("", "Setup Two-Factor Authentication", "Step ${page + 1} of 3: ${s.tr(["Scan QR Code", "Save Backup Codes", "Verify Setup"][page.to_u64()])}", mut v)
+        box(mut v, "-mx-1 min-h-0 overflow-x-hidden overflow-y-auto overscroll-contain h-[var(--dialog-content-height)]") { v =>
+            box(mut v, DIALOG_BODY_WIDE) { v =>
+                box(mut v, "space-y-4 py-4") { v =>
+                    if !s.two.problem.is_empty() {
+                        v.p { v =>
+                            v.class("text-destructive text-sm")
+                            v.attr("role", "alert")
+                            v.text(s.two.problem)
+                        }
+                    }
+                    if waits {
+                        box(mut v, "flex flex-col items-center justify-center gap-3 py-8") { v =>
+                            leaf(mut v, "div", "border-primary h-8 w-8 animate-spin rounded-full border-4 border-t-transparent", "")
+                            leaf(mut v, "div", "text-muted-foreground text-sm", "Setting up 2FA...")
+                        }
+                    } else if page == 0 {
+                        box(mut v, "space-y-4") { v =>
+                            leaf(mut v, "p", "text-muted-foreground text-sm", "Scan this QR code with your authenticator app (Google Authenticator, Microsoft Authenticator, etc.)")
+                            box(mut v, "flex justify-center rounded-lg bg-white p-4") { v =>
+                                qr_code(mut v, s.two.setup.qr_code_data, "200")
+                            }
+                            box(mut v, "bg-muted rounded-lg p-3") { v =>
+                                box(mut v, "flex items-center justify-between") { v =>
+                                    box(mut v, "") { v =>
+                                        leaf(mut v, "p", "text-muted-foreground text-xs", "Or enter this key manually:")
+                                        v.code { v =>
+                                            v.class("font-mono text-sm")
+                                            v.attr("translate", "no")
+                                            v.text(s.two.setup.secret)
+                                        }
+                                    }
+                                    v.button { v =>
+                                        v.class(COPY_SECRET)
+                                        v.attr("type", "button")
+                                        v.attr("data-slot", "tooltip-trigger")
+                                        v.attr("aria-label", "Copy secret key")
+                                        v.on_click(.CopySecret)
+                                        icon(mut v, if s.copied == COPIED_SECRET { "check" } else { "copy" }, "24", "")
+                                    }
+                                }
+                            }
+                        }
+                    } else if page == 1 {
+                        box(mut v, "space-y-4") { v =>
+                            v.div { v =>
+                                v.class(ALERT_PLAIN)
+                                v.attr("data-slot", "alert")
+                                v.attr("role", "alert")
+                                v.div { v =>
+                                    v.class(ALERT_TEXT)
+                                    v.attr("data-slot", "alert-description")
+                                    v.text("Save these backup codes in a safe place. Each code can only be used once.")
+                                }
+                            }
+                            box(mut v, "rounded-lg border p-4") { v =>
+                                backup_grid(s, "grid grid-cols-2 gap-2", mut v)
+                            }
+                            copy_codes(s, mut v)
+                        }
+                    } else {
+                        v.form { v =>
+                            v.class("space-y-4")
+                            v.key("step-form")
+                            v.on_submit(.SubmitStep)
+                            box(mut v, "space-y-2") { v =>
+                                v.label { v =>
+                                    v.class(LABEL_LINE)
+                                    v.attr("data-slot", "label")
+                                    v.attr("for", "code")
+                                    v.text("Verification Code")
+                                }
+                                v.input { v =>
+                                    v.class(INPUT)
+                                    v.attr("id", "code")
+                                    v.attr("data-slot", "input")
+                                    v.attr("autocomplete", "one-time-code")
+                                    v.attr("placeholder", "Enter 6-digit code")
+                                    v.attr("maxlength", "6")
+                                    v.disabled(s.busy)
+                                    v.prop_str("value", s.two.code)
+                                    v.on_input(.Type(.StepCode))
+                                }
+                                leaf(mut v, "p", "text-muted-foreground text-xs", "Enter the 6-digit code from your authenticator app")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        v.div { v =>
+            v.class(DIALOG_BAR)
+            v.attr("data-slot", "dialog-footer")
+            if page > 0 {
+                v.button { v =>
+                    v.class(BTN_OUTLINE)
+                    v.attr("type", "button")
+                    v.attr("data-slot", "button")
+                    v.disabled(s.busy)
+                    v.on_click(.StepPage(page - 1))
+                    v.text("Back")
+                }
+            }
+            if page < 2 {
+                v.button { v =>
+                    v.class(BTN_PRIMARY)
+                    v.attr("type", "button")
+                    v.attr("id", "dialog-ok")
+                    v.attr("data-slot", "button")
+                    v.disabled(waits)
+                    v.on_click(.StepPage(page + 1))
+                    v.text("Next")
+                }
+            } else {
+                let off = s.busy || s.two.code.is_empty()
+                v.button { v =>
+                    v.class(BTN_PRIMARY)
+                    v.attr("type", "button")
+                    v.attr("id", "dialog-ok")
+                    v.attr("data-slot", "button")
+                    v.disabled(off)
+                    v.on_click(.SubmitStep)
+                    if s.busy {
+                        icon(mut v, "loader-circle", "24", "mr-2 h-4 w-4 animate-spin")
+                    }
+                    v.text({if s.busy { "Enabling..." } else { "Enable 2FA" }})
+                }
+            }
+        }
+        dialog_cross(.CloseDialog, mut v)
+    }
+}
+
+priv fn dialog_cross(close: Msg, mut v: web.View<Msg>) {
+    v.button { v =>
+        v.class(DIALOG_X)
+        v.attr("type", "button")
+        v.attr("data-slot", "dialog-close")
+        v.on_click(close)
+        icon(mut v, "close", "24", "")
+        leaf(mut v, "span", "sr-only", "Close")
+    }
+}
+
+pub fn draw_step_codes(s: State, mut v: web.View<Msg>) {
+    if s.two.setup.backup_codes.is_empty() {
+        plain_confirm("Regenerate Backup Codes", "Generating new codes will invalidate all existing backup codes.", "Generate New Codes", s.busy, mut v)
+    } else {
+        v.div { v =>
+            v.class(OVERLAY_DIALOG)
+            if true { v.attr("data-open", "") }
+            v.attr("role", "presentation")
+            v.attr("data-slot", "dialog-overlay")
+            v.on_click(.CloseDialog)
+        }
+        v.div { v =>
+            v.class(DIALOG_FORM)
+            if true { v.attr("data-open", "") }
+            v.attr("role", "dialog")
+            v.attr("aria-modal", "true")
+            v.attr("aria-label", "Regenerate Backup Codes")
+            v.attr("tabindex", "-1")
+            v.attr("data-slot", "dialog-content")
+            v.attr("style", "--dialog-content-height: auto;")
+            dialog_head("", "Regenerate Backup Codes", "Your new backup codes are ready", mut v)
+            box(mut v, "-mx-1 min-h-0 overflow-x-hidden overflow-y-auto overscroll-contain h-[var(--dialog-content-height)]") { v =>
+                box(mut v, DIALOG_BODY_WIDE) { v =>
+                    v.div { v =>
+                        v.class(ALERT_PLAIN)
+                        v.attr("data-slot", "alert")
+                        v.attr("role", "alert")
+                        v.div { v =>
+                            v.class(ALERT_TEXT)
+                            v.attr("data-slot", "alert-description")
+                            v.text("Save these codes in a safe place. Each code can only be used once.")
+                        }
+                    }
+                    backup_grid(s, "grid grid-cols-2 gap-2 rounded-lg border p-4", mut v)
+                    copy_codes(s, mut v)
+                }
+            }
+            v.div { v =>
+                v.class(DIALOG_BAR)
+                v.attr("data-slot", "dialog-footer")
+                v.button { v =>
+                    v.class(BTN_PRIMARY)
+                    v.attr("type", "button")
+                    v.attr("id", "dialog-ok")
+                    v.attr("data-slot", "button")
+                    v.on_click(.CloseDialog)
+                    v.text("Done")
+                }
+            }
+            dialog_cross(.CloseDialog, mut v)
+        }
+    }
+}
+
+pub fn draw_step_off(s: State, mut v: web.View<Msg>) {
+    let sure = s.two.sure
+    v.div { v =>
+        v.class(OVERLAY_DIALOG)
+        if true { v.attr("data-open", "") }
+        v.attr("role", "presentation")
+        v.attr("data-slot", "alert-dialog-overlay")
+        v.on_click(.CloseDialog)
+    }
+    v.div { v =>
+        v.class(DIALOG)
+        if true { v.attr("data-open", "") }
+        v.attr("role", "alertdialog")
+        v.attr("aria-modal", "true")
+        v.attr("aria-label", "Disable Two-Factor Authentication")
+        v.attr("tabindex", "-1")
+        v.attr("data-slot", "alert-dialog-content")
+        v.attr("data-size", "default")
+        v.div { v =>
+            v.class(DIALOG_HEAD)
+            v.attr("data-slot", "alert-dialog-header")
+            v.h2 { v =>
+                v.class(DIALOG_TITLE)
+                v.attr("data-slot", "alert-dialog-title")
+                v.text("Disable Two-Factor Authentication")
+            }
+            v.div { v =>
+                v.class(DIALOG_TEXT)
+                v.attr("data-slot", "alert-dialog-description")
+                v.text("This action will permanently remove 2FA protection from your account.")
+            }
+        }
+        v.div { v =>
+            v.class(ALERT_BAD)
+            v.attr("data-slot", "alert")
+            v.attr("role", "alert")
+            icon(mut v, "triangle-alert", "24", "size-4")
+            v.div { v =>
+                v.class(ALERT_TEXT)
+                v.attr("data-slot", "alert-description")
+                v.text("Warning: Disabling 2FA will make your account less secure.")
+            }
+        }
+        box(mut v, "flex items-start gap-2") { v =>
+            v.button { v =>
+                v.class(CHECKBOX)
+                v.attr("type", "button")
+                v.attr("id", "step-sure")
+                v.attr("role", "checkbox")
+                v.attr("aria-checked", if sure { "true" } else { "false" })
+                v.attr("data-slot", "checkbox")
+                if sure { v.attr("data-checked", "") }
+                if !sure { v.attr("data-unchecked", "") }
+                v.attr("aria-label", "I understand that disabling 2FA removes its authenticator and backup codes.")
+                v.on_click(.StepSure)
+                if sure {
+                    icon(mut v, "check", "24", "size-3.5")
+                }
+            }
+            v.label { v =>
+                v.class(SURE_LABEL)
+                v.attr("data-slot", "label")
+                v.attr("for", "step-sure")
+                v.text("I understand that disabling 2FA removes its authenticator and backup codes.")
+            }
+        }
+        v.div { v =>
+            v.class(DIALOG_FOOT)
+            v.attr("data-slot", "alert-dialog-footer")
+            v.button { v =>
+                v.class(BTN_OUTLINE)
+                v.attr("type", "button")
+                v.attr("data-slot", "alert-dialog-cancel")
+                v.on_click(.CloseDialog)
+                v.text("Cancel")
+            }
+            let off = !sure || s.busy
+            v.button { v =>
+                v.class(BTN_DANGER)
+                v.attr("type", "button")
+                v.attr("id", "confirm-delete")
+                v.attr("data-slot", "button")
+                v.disabled(off)
+                v.on_click(.ConfirmDelete)
+                v.text("Disable 2FA")
+            }
+        }
+    }
+}
+
 pub fn confirm_dialog(s: State, title: str, text: str, action: str, mut v: web.View<Msg>) {
     v.div { v =>
         v.class(OVERLAY_DIALOG)

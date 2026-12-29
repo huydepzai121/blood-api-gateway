@@ -195,6 +195,10 @@ pub fn delete_user(me: User, id: i64, req: http.Request) -> http.Response needs 
     let _ = sql.tx_write<i64>({ mut tx: sql.Tx =>
         let _ = tx.exec(sql"DELETE FROM auth_sessions WHERE user_id = $id")?
         let _ = tx.exec(sql"DELETE FROM tokens WHERE user_id = $id")?
+        let _ = tx.exec(sql"DELETE FROM two_step WHERE user_id = $id")?
+        let _ = tx.exec(sql"DELETE FROM backup_codes WHERE user_id = $id")?
+        let _ = tx.exec(sql"DELETE FROM two_step_setups WHERE user_id = $id")?
+        let _ = tx.exec(sql"DELETE FROM login_flows WHERE user_id = $id")?
         let _ = tx.exec(sql"DELETE FROM users WHERE id = $id")?
         0
     })?

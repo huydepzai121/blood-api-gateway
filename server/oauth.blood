@@ -318,5 +318,5 @@ priv fn enter(e: Errand, p: Provider, who: Person) -> http.Response needs { sql.
     }
     let .Some(user) = User.find(id) else { return refuse("User has been deleted") }
     if user.status != 1 { return refuse("User has been banned") }
-    open_session(user, "oauth", e.agent)?
+    let_in(user, "oauth", e.agent)?
 }

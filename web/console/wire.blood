@@ -202,7 +202,8 @@ pub struct GroupsReply { pub success: bool = false, pub data: Map<str, GroupNote
 pub struct GroupNote { pub desc: str = "" }
 
 @derive(std.Json)
-pub struct Session { pub access_token: str = "", pub user: User = User {} }
+/// `require_verification` asks for a code before there is a session; `flow_token` goes with that code.
+pub struct Session { pub require_verification: bool = false, pub flow_token: str = "", pub access_token: str = "", pub user: User = User {} }
 
 @derive(std.Json)
 pub struct SessionReply { pub success: bool = false, pub message: str = "", pub data: Option<Session> = .None }
@@ -499,6 +500,31 @@ pub struct TextsReply { pub success: bool = false, pub message: str = "", pub da
 
 @derive(std.Json)
 pub struct CountReply { pub success: bool = false, pub message: str = "", pub data: i64 = 0 }
+
+@derive(std.Json)
+pub struct StepStatus { pub enabled: bool = false, pub locked: bool = false, pub backup_codes_remaining: i64 = 0 }
+
+@derive(std.Json)
+pub struct StepStatusReply { pub data: Option<StepStatus> = .None }
+
+/// What setting up two-step sign-in needs, or new backup codes alone.
+@derive(std.Json)
+pub struct StepSetup { pub secret: str = "", pub qr_code_data: str = "", pub backup_codes: Vec<str> = [], pub flow_token: str = "" }
+
+@derive(std.Json)
+pub struct StepSetupReply { pub data: Option<StepSetup> = .None }
+
+@derive(std.Json)
+pub struct CodeReply { pub code: str = "" }
+
+@derive(std.Json)
+pub struct ProofWay { pub method: str = "", pub available: bool = false, pub reason: Option<str> = .None }
+
+@derive(std.Json)
+pub struct ProofWays { pub methods: Vec<ProofWay> = [] }
+
+@derive(std.Json)
+pub struct ProofWaysReply { pub data: Option<ProofWays> = .None }
 
 @derive(std.Json)
 pub struct ProofToken { pub proof_token: str = "" }

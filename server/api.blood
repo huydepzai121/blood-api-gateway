@@ -57,6 +57,7 @@ pub fn answer(req: http.Request, path: str, web_dir: str, started: i64, rid: str
         "POST /api/oauth/state" => return start_flow(req)?,
         "GET /api/verification" => return send_sign_up_code(req, query)?,
         "GET /api/reset_password" => return send_reset_link(req, query)?,
+        "POST /api/user/login/2fa" => return finish_sign_in(req)?,
         "POST /api/user/reset" => return reset_password(req)?,
         "POST /api/user/auth/refresh" => return refresh_session(req)?,
         "POST /api/user/auth/logout" => return sign_out(req)?,
@@ -88,9 +89,14 @@ pub fn answer(req: http.Request, path: str, web_dir: str, started: i64, rid: str
         "POST /api/user/amount" => return quote(user, req),
         "POST /api/user/stripe/amount" => return stripe_quote(user, req),
         "POST /api/user/pay" => return start_payment(user, req)?,
+        "GET /api/user/2fa/status" => return two_step_status(user)?,
+        "POST /api/user/2fa/setup" => return start_two_step(user, req)?,
+        "POST /api/user/2fa/enable" => return finish_two_step(user, req)?,
+        "POST /api/user/2fa/disable" => return end_own_two_step(user, req)?,
+        "POST /api/user/2fa/backup_codes" => return renew_backup_codes(user, req)?,
         "GET /api/user/sessions" => return list_sessions(user, req)?,
         "POST /api/user/sessions/revoke-others" => return end_other_sessions(user, req)?,
-        "GET /api/verify/methods" => return proof_methods(query),
+        "GET /api/verify/methods" => return proof_methods(user, query)?,
         "POST /api/verify" => return verify_person(user, req)?,
         "GET /api/data/self" => return hourly(query, .Some(user.id), false)?,
         "GET /api/log/self/stat" => return if too_long(query) is .Some(why) { refuse(why) } else { log_stat(query, .Some(user.id))? },
@@ -160,6 +166,7 @@ pub fn answer(req: http.Request, path: str, web_dir: str, started: i64, rid: str
     if parts.len() >= 4 && (parts[2] == "user" || parts[2] == "redemption") {
         let id = id_of(parts[3])
         if route == "GET /api/user/$id" { return show_user(user, id) }
+        if route == "DELETE /api/user/$id/2fa" || route == "POST /api/user/$id/2fa/disable" { return reset_two_step(user, id, req)? }
         if route == "DELETE /api/user/$id" || route == "POST /api/user/$id/delete" { return delete_user(user, id, req)? }
         if route == "DELETE /api/redemption/$id" || route == "POST /api/redemption/$id/delete" { return delete_code(id)? }
         if route == "GET /api/redemption/$id" {

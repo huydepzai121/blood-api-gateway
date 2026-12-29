@@ -120,7 +120,7 @@ pub fn sign_in(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock
     if !password_matches(body.password, user.password) || user.status != 1 {
         return refuse("Username or password is incorrect, or user has been banned")
     }
-    open_session(user, "password", req.header("User-Agent") ?? "")?
+    let_in(user, "password", req.header("User-Agent") ?? "")?
 }
 
 /// Signs `user` in: a new session, its access token in the answer and its refresh token in a cookie.

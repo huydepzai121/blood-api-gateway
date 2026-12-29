@@ -508,6 +508,7 @@ pub fn reset_password(req: http.Request) -> http.Response needs { sql.Db, std.sy
     let password = random_text(12)
     let _ = sql"UPDATE users SET password = ${hash_password(password)?} WHERE id = ${found[0].id}".exec()?
     let _ = sql"DELETE FROM auth_sessions WHERE user_id = ${found[0].id}".exec()?
+    let _ = sql"DELETE FROM login_flows WHERE user_id = ${found[0].id}".exec()?
     ok_data(jstr(password))
 }
 

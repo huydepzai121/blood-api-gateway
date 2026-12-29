@@ -408,7 +408,7 @@ pub fn draw_user_menu(s: State, id: i64, mut v: web.View<Msg>) {
                     menu_item(.Unavailable, "Manage Subscriptions", "credit-card", MENU_ITEM, mut v)
                     menu_line(mut v)
                     menu_item_if(!root, .Unavailable, "Reset Passkey", "key-round", MENU_ITEM, mut v)
-                    menu_item_if(!root, .Unavailable, "Reset 2FA", "shield-alert", MENU_ITEM, mut v)
+                    menu_item_if(!root, .AskDelete(.ResetStep(id)), "Reset 2FA", "shield-alert", MENU_ITEM, mut v)
                     menu_line(mut v)
                     menu_item_if(!root, .AskDelete(.DeleteUser(id)), "Delete", "trash2", MENU_DANGER, mut v)
                 }
@@ -925,7 +925,7 @@ pub fn dialog_bar(close: Msg, label: str, msg: Msg, off: bool, mut v: web.View<M
     }
 }
 
-/// Asks for the signed-in person's password before a change that needs it.
+/// Asks for the signed-in person's password or a code before a change that needs it.
 pub fn draw_verify(s: State, mut v: web.View<Msg>) {
     let (title, text) = proof_text(s)
     v.div { v =>
@@ -947,55 +947,103 @@ pub fn draw_verify(s: State, mut v: web.View<Msg>) {
         dialog_head("shield-check", title, text, mut v)
         box(mut v, "-mx-1 min-h-0 overflow-x-hidden overflow-y-auto overscroll-contain h-[var(--dialog-content-height)]") { v =>
             box(mut v, DIALOG_BODY) { v =>
-                v.form { v =>
-                    v.class("space-y-4 py-2")
-                    v.on_submit(.SubmitProof)
+                let coded = s.way == Way.Code
+                if s.way == Way.Asking {
                     v.div { v =>
-                        v.class("group/tabs flex gap-2 data-horizontal:flex-col")
-                        if true { v.attr("data-horizontal", "") }
-                        v.attr("data-orientation", "horizontal")
-                        v.attr("data-slot", "tabs")
-                        v.div { v =>
-                            v.class(TABS_LIST)
-                            v.attr("role", "tablist")
-                            v.attr("data-orientation", "horizontal")
-                            v.attr("data-slot", "tabs-list")
-                            v.attr("data-variant", "default")
-                            v.button { v =>
-                                v.class(TAB)
-                                v.attr("type", "button")
-                                v.attr("role", "tab")
-                                v.attr("aria-selected", "true")
-                                if true { v.attr("data-active", "") }
-                                v.attr("data-slot", "tabs-trigger")
-                                v.text("Password")
+                        v.class("flex items-center gap-2 py-4")
+                        v.attr("role", "status")
+                        icon(mut v, "loader-circle", "24", "size-4 animate-spin")
+                        v.text("Loading verification methods...")
+                    }
+                } else if s.way == Way.Shut {
+                    box(mut v, "space-y-4 py-2") { v =>
+                        box(mut v, "space-y-2 text-sm") { v =>
+                            leaf(mut v, "p", "", "No verification method is available for this action.")
+                            leaf(mut v, "p", "text-muted-foreground", s.proof_problem)
+                        }
+                    }
+                } else {
+                    v.el("// Always there, so that the box below keeps its focus when the text goes.") { v =>
+                    }
+                    box(mut v, "") { v =>
+                        if !s.proof_problem.is_empty() {
+                            v.p { v =>
+                                v.class("text-destructive text-sm")
+                                v.attr("role", "alert")
+                                v.text(s.proof_problem)
                             }
                         }
+                    }
+                    v.form { v =>
+                        v.class("space-y-4 py-2")
+                        v.on_submit(.SubmitProof)
                         v.div { v =>
-                            v.class("flex-1 text-sm outline-none space-y-2")
-                            v.attr("role", "tabpanel")
-                            v.attr("data-slot", "tabs-content")
-                            v.label { v =>
-                                v.class(LABEL_LINE)
-                                v.attr("data-slot", "label")
-                                v.attr("for", "proof")
-                                v.text("Password")
+                            v.class("group/tabs flex gap-2 data-horizontal:flex-col")
+                            if true { v.attr("data-horizontal", "") }
+                            v.attr("data-orientation", "horizontal")
+                            v.attr("data-slot", "tabs")
+                            v.div { v =>
+                                v.class(TABS_LIST)
+                                v.attr("role", "tablist")
+                                v.attr("data-orientation", "horizontal")
+                                v.attr("data-slot", "tabs-list")
+                                v.attr("data-variant", "default")
+                                v.button { v =>
+                                    v.class(TAB)
+                                    v.attr("type", "button")
+                                    v.attr("role", "tab")
+                                    v.attr("aria-selected", "true")
+                                    if true { v.attr("data-active", "") }
+                                    v.attr("data-slot", "tabs-trigger")
+                                    v.text(if coded { "Authenticator code" } else { "Password" })
+                                }
                             }
-                            v.input { v =>
-                                v.class(INPUT)
-                                v.attr("id", "proof")
-                                v.attr("type", "password")
-                                v.attr("autocomplete", "current-password")
-                                v.attr("data-slot", "input")
-                                v.prop_str("value", s.proof_password)
-                                v.on_input(.Type(.ProofPassword))
+                            v.div { v =>
+                                v.class("flex-1 text-sm outline-none space-y-2")
+                                v.attr("role", "tabpanel")
+                                v.attr("data-slot", "tabs-content")
+                                if !coded {
+                                    v.label { v =>
+                                        v.class(LABEL_LINE)
+                                        v.attr("data-slot", "label")
+                                        v.attr("for", "proof")
+                                        v.text("Password")
+                                    }
+                                    v.input { v =>
+                                        v.class(INPUT)
+                                        v.attr("id", "proof")
+                                        v.attr("type", "password")
+                                        v.attr("autocomplete", "current-password")
+                                        v.attr("data-slot", "input")
+                                        v.prop_str("value", s.proof_password)
+                                        v.on_input(.Type(.ProofPassword))
+                                    }
+                                } else {
+                                    let only = s.proof == Proof.StepCodes
+                                    v.label { v =>
+                                        v.class(LABEL_LINE)
+                                        v.attr("data-slot", "label")
+                                        v.attr("for", "proof")
+                                        v.text(if only { "Authenticator code" } else { "Authenticator code or backup code" })
+                                    }
+                                    v.input { v =>
+                                        v.class(INPUT)
+                                        v.attr("id", "proof")
+                                        v.attr("autocomplete", "one-time-code")
+                                        v.attr("maxlength", if only { "6" } else { "9" })
+                                        v.attr("data-slot", "input")
+                                        v.prop_str("value", s.proof_password)
+                                        v.on_input(.Type(.ProofPassword))
+                                    }
+                                    leaf(mut v, "p", "text-muted-foreground text-sm", if only { "Enter the 6-digit authenticator code." } else { "Enter the 6-digit authenticator code or an unused backup code." })
+                                }
                             }
                         }
                     }
                 }
             }
         }
-        dialog_bar(.CloseDialog, "Verify", .SubmitProof, s.busy || s.proof_password.is_empty(), mut v)
+        dialog_bar(.CloseDialog, "Verify", .SubmitProof, s.busy || !s.can_prove(), mut v)
     }
 }
 
@@ -1010,7 +1058,17 @@ priv fn proof_text(s: State) -> (str, str) {
         .DeleteUser(_) => ("Verify to delete user", "Confirm your identity before permanently deleting the account $name."),
         .SaveUser(_) => ("Verify to update user credentials", change),
         .AddAdmin => ("Verify to create administrator", "Confirm your identity before creating an administrator account."),
-        .BindEmail | .Bind(_) => ("Security verification", "Confirm your identity before accessing this sensitive action."),
+        .Enter => ("Complete sign-in", "Verify your identity to finish signing in."),
+        .ResetStep(_) => ("Verify to reset 2FA", change),
+        .BindEmail | .Bind(_) | .StepOn | .StepCodes | .StepOff => ("Security verification", "Confirm your identity before accessing this sensitive action."),
+    }
+}
+
+pub fn draw_reset_step(s: State, id: i64, mut v: web.View<Msg>) {
+    for u in s.users {
+        if u.id == id {
+            plain_confirm("Reset Two-Factor Authentication", "Reset 2FA for ${u.username}? The user must set up 2FA again to continue using it.", "Reset 2FA", s.busy, mut v)
+        }
     }
 }
 

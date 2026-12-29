@@ -1,4 +1,4 @@
-/// Step-up checks: before a sensitive change the signed-in person enters their password again and
+/// Step-up checks: before a sensitive change the signed-in person enters their password or a code again and
 /// gets a proof that works once, for five minutes, for that change only.
 namespace server
 
@@ -18,6 +18,7 @@ priv struct ProofForm {
     method: str = "",
     scope: str = "",
     password: str = "",
+    code: str = "",
     context: ProofContext = ProofContext {},
 }
 
@@ -27,15 +28,27 @@ priv fn ProofContext.text(c: ProofContext) -> str { "user=${c.user_id} action=${
 priv fn is_scope(scope: str) -> bool {
     match scope {
         "account.binding.bind" => true,
-        "admin.user.create" | "admin.user.update" | "admin.user.delete" | "admin.user.manage" => true,
+        "admin.user.create" | "admin.user.update" | "admin.user.delete" | "admin.user.manage" | "admin.user.2fa.disable" => true,
+        "2fa.setup" | "2fa.disable" | "2fa.backup_codes.regenerate" => true,
         _ => false,
     }
 }
 
-pub fn proof_methods(query: str) -> http.Response {
+/// `GET /api/verify/methods`: someone with two-step sign-in needs a code, everyone else their password.
+pub fn proof_methods(me: User, query: str) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let scope = query_value(query, "scope")
-    if !is_scope(scope) { return refuse("Invalid parameters") }
-    ok_data("{\"scope\":${jstr(scope)},\"methods\":[{\"method\":\"password\",\"available\":true}],\"oauth_providers\":[],\"password_encryption_enabled\":false}")
+    if !is_scope(scope) { return flow_problem("SECURITY_PROOF_SCOPE_MISMATCH", "Verification does not match this action.") }
+    let coded = has_two_step(me.id)?
+    if scope == "2fa.setup" && coded { return flow_problem("TWOFA_ALREADY_ENABLED", "Two-factor authentication is already enabled.") }
+    if (scope == "2fa.disable" || scope == "2fa.backup_codes.regenerate") && !coded { return flow_problem("TWOFA_NOT_ENABLED", "Two-factor authentication is not enabled.") }
+    let way = if !coded {
+        "{\"method\":\"password\",\"available\":true}"
+    } else if two_step_locked(me.id)? {
+        "{\"method\":\"2fa\",\"available\":false,\"reason\":\"Two-factor authentication is temporarily locked.\"}"
+    } else {
+        "{\"method\":\"2fa\",\"available\":true}"
+    }
+    ok_data("{\"scope\":${jstr(scope)},\"methods\":[$way],\"oauth_providers\":[],\"password_encryption_enabled\":false}")
 }
 
 /// Names the caller's session. Unlike the access token, it stays the same for as long as they are signed in.
@@ -44,19 +57,23 @@ pub fn session_hash(req: http.Request) -> str needs { sql.Db } {
     found ?? ""
 }
 
-/// `POST /api/verify`: checks the password and hands out the proof.
+/// `POST /api/verify`: checks the password or the code and hands out the proof.
 pub fn verify_person(user: User, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let f = std.json.decode_bytes<ProofForm>(req.body_bytes()) ?? return refuse("Invalid parameters")
-    if f.method != "password" || !is_scope(f.scope) { return refuse("Invalid parameters") }
-    if !password_matches(f.password, user.password) {
-        return json_reply(200, "{\"code\":\"SECURITY_VERIFICATION_FAILED\",\"message\":\"Verification failed. Please try again.\",\"message_key\":\"Verification failed. Please try again.\",\"success\":false}")
+    if !is_scope(f.scope) { return flow_problem("SECURITY_PROOF_SCOPE_MISMATCH", "Verification does not match this action.") }
+    let coded = has_two_step(user.id)?
+    if f.method != (if coded { "2fa" } else { "password" }) { return flow_problem("SECURITY_PROOF_METHOD_MISMATCH", "This verification method is not allowed for this action.") }
+    if coded {
+        if wrong_code(user.id, f.code, f.scope == "2fa.backup_codes.regenerate")? is .Some(no) { return no }
+    } else if !password_matches(f.password, user.password) {
+        return flow_problem("SECURITY_VERIFICATION_FAILED", "Verification failed. Please try again.")
     }
     let proof = random_text(48)
     let now = now_s()
     let ends = now + PROOF_SECONDS
     let _ = sql"DELETE FROM security_proofs WHERE expires_at <= $now".exec()?
     let _ = sql"INSERT INTO security_proofs(hash, session_hash, scope, context, expires_at) VALUES(${digest(proof)}, ${session_hash(req)}, ${f.scope}, ${f.context.text()}, $ends)".exec()?
-    ok_data("{\"proof_token\":${jstr(proof)},\"expires_at\":$ends,\"method\":\"password\",\"scope\":${jstr(f.scope)}}")
+    ok_data("{\"proof_token\":${jstr(proof)},\"expires_at\":$ends,\"method\":${jstr(f.method)},\"scope\":${jstr(f.scope)}}")
 }
 
 /// Uses up the request's proof. `Some` holds the refusal when there is no proof for this very change.

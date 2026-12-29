@@ -6,6 +6,9 @@ priv const SUB_KEYS: u32 = 2
 priv const MEDIA_PHONE: u32 = 3
 priv const CLOCK_ID: u32 = 4
 priv const MEASURE_ID: u32 = 5
+/// Values of `State.copied` that are no row.
+pub const COPIED_SECRET: i64 = -2
+pub const COPIED_BACKUP: i64 = -3
 priv const TIMER_REFRESH: u32 = 6
 priv const TIMER_SEARCH: u32 = 7
 priv const TIMER_COPIED: u32 = 8
@@ -49,6 +52,14 @@ priv const REFRESH_MS: u32 = 600_000
 
 @derive(Copy, Eq, Show)
 pub enum Ask {
+    ProofWays
+    Coded
+    StepStatus
+    StepSetup
+    StepOn
+    StepCodes
+    StepOff
+    ResetStep
     Catalog
     HealthAll
     Ranks
@@ -613,6 +624,7 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
         .Security => {
             send(mut s, .Me, "GET", "/api/user/self", "", mut cmds)
             send(mut s, .Sessions, "GET", "/api/user/sessions", "", mut cmds)
+            send(mut s, .StepStatus, "GET", "/api/user/2fa/status", "", mut cmds)
         }
         .Codes => {
             s.loading = true
@@ -938,6 +950,7 @@ pub fn State.field_text(s: State, field: Field) -> str {
         .UserPassword => s.user_form.password.clone(),
         .UserRemark => s.user_form.remark.clone(),
         .ProofPassword => s.proof_password.clone(),
+        .StepCode => s.two.code.clone(),
         .QuotaAmount => s.quota_form.amount.clone(),
         .FilterCode => s.code_word.clone(),
         .CodeName => s.code_form.name.clone(),
@@ -1156,7 +1169,14 @@ priv fn typed(mut s: State, field: Field, move text: str, mut cmds: web.Cmds<Msg
             s.user_form.password_error = ""
         }
         .UserRemark => s.user_form.remark = text,
-        .ProofPassword => s.proof_password = text,
+        .ProofPassword => {
+            s.proof_password = text
+            s.proof_problem = ""
+        }
+        .StepCode => {
+            s.two.code = text
+            s.two.problem = ""
+        }
         .QuotaAmount => s.quota_form.amount = text,
         .FilterCode => {
             s.code_word = text
@@ -1437,32 +1457,85 @@ priv fn ask_proof(mut s: State, p: Proof, mut cmds: web.Cmds<Msg>) {
     s.busy = false
     s.proof = p
     s.proof_password = ""
+    s.proof_problem = ""
+    s.way = .Asking
+    s.dialog = .Verify
+    let (scope, _) = proof_scope(s)
+    send(mut s, .ProofWays, "GET", "/api/verify/methods?scope=$scope", "", mut cmds)
+}
+
+/// After the password of an account with two-step sign-in.
+priv fn ask_code(mut s: State, flow: str, mut cmds: web.Cmds<Msg>) {
+    s.route = .Otp
+    cmds.replace_state(s.path())
+    s.menu = .None
+    s.busy = false
+    s.password = ""
+    s.door.flow = flow.clone()
+    s.proof = .Enter
+    s.proof_password = ""
+    s.proof_problem = ""
+    s.way = .Code
     s.dialog = .Verify
     cmds.focus_sel("#proof")
 }
 
-priv fn submit_proof(mut s: State, mut cmds: web.Cmds<Msg>) {
-    if s.busy || s.proof_password.is_empty() { return }
-    let (scope, context) = match s.proof {
-        .None => return,
+/// The name of the change being proved and what it is about, as the server wants them.
+priv fn proof_scope(s: State) -> (str, str) {
+    match s.proof {
+        .None | .Enter => ("", "{}"),
         .Manage(id, act) => ("admin.user.manage", "{\"user_id\":$id,\"action\":\"${act.word()}\"}"),
         .DeleteUser(id) => ("admin.user.delete", "{\"user_id\":$id}"),
         .SaveUser(id) => ("admin.user.update", "{\"user_id\":$id}"),
+        .ResetStep(id) => ("admin.user.2fa.disable", "{\"user_id\":$id}"),
         .AddAdmin => ("admin.user.create", "{\"role\":$ROLE_ADMIN}"),
         .BindEmail => ("account.binding.bind", "{\"provider\":\"email\",\"email\":${json_text(s.binding.email)}}"),
         .Bind(i) => ("account.binding.bind", "{\"provider\":\"${SERVICES[i.to_u64()].0}\"}"),
+        .StepOn => ("2fa.setup", "{}"),
+        .StepCodes => ("2fa.backup_codes.regenerate", "{}"),
+        .StepOff => ("2fa.disable", "{}"),
     }
+}
+
+priv fn submit_proof(mut s: State, mut cmds: web.Cmds<Msg>) {
+    if s.busy || !s.can_prove() { return }
     s.busy = true
-    let body = json_object([
-        ("method", "\"password\""), ("scope", json_text(scope)), ("context", context), ("password", json_text(s.proof_password)),
-    ])
+    s.proof_problem = ""
+    let typed = json_text(s.proof_password.trim())
+    if s.proof == Proof.Enter {
+        send(mut s, .Coded, "POST", "/api/user/login/2fa", json_object([("flow_token", json_text(s.door.flow)), ("method", "\"2fa\""), ("code", typed)]), mut cmds)
+        return
+    }
+    let (scope, context) = proof_scope(s)
+    let body = if s.way == Way.Code {
+        json_object([("method", "\"2fa\""), ("scope", json_text(scope)), ("context", context), ("code", typed)])
+    } else {
+        json_object([("method", "\"password\""), ("scope", json_text(scope)), ("context", context), ("password", json_text(s.proof_password))])
+    }
     send(mut s, .Proved, "POST", "/api/verify", body, mut cmds)
 }
 
 /// The change the identity check was for.
 priv fn proved(mut s: State, mut cmds: web.Cmds<Msg>) {
     match s.proof {
-        .None => s.busy = false,
+        .None | .Enter => s.busy = false,
+        .StepOn => {
+            s.two = TwoStep { ready: true, now: s.two.now.clone() }
+            s.dialog = .StepSetup
+            s.busy = false
+            send(mut s, .StepSetup, "POST", "/api/user/2fa/setup", "", mut cmds)
+        }
+        .StepCodes => {
+            s.dialog = .StepCodes
+            s.busy = true
+            send(mut s, .StepCodes, "POST", "/api/user/2fa/backup_codes", "", mut cmds)
+        }
+        .StepOff => {
+            s.dialog = .StepOff
+            s.busy = true
+            send(mut s, .StepOff, "POST", "/api/user/2fa/disable", "", mut cmds)
+        }
+        .ResetStep(id) => send(mut s, .ResetStep, "POST", "/api/user/$id/2fa/disable", "", mut cmds),
         .Manage(id, act) => send(mut s, .Acted(act), "POST", "/api/user/manage", "{\"id\":$id,\"action\":\"${act.word()}\"}", mut cmds),
         .DeleteUser(id) => send(mut s, .DropUser, "POST", "/api/user/$id/delete", "", mut cmds),
         .SaveUser(id) => send_user(mut s, id, mut cmds),
@@ -2286,9 +2359,21 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             forget_passwords(mut s)
             s.cc = CcSwitch {}
             // Giving up the identity check leads back to the address.
-            let again = s.dialog == Dialog.Verify && s.proof == Proof.BindEmail
-            s.dialog = if again { .BindEmail } else { .None }
+            let from = if s.dialog == Dialog.Verify { s.proof } else { Proof.None }
+            s.dialog = match from {
+                .BindEmail => .BindEmail,
+                .StepCodes => .StepCodes,
+                .StepOff => .StepOff,
+                .ResetStep(id) => .ResetStep(id),
+                _ => .None,
+            }
             s.busy = false
+            if s.dialog == Dialog.None { s.two = TwoStep { ready: s.two.ready, now: s.two.now.clone() } }
+            if from == Proof.Enter {
+                s.door.flow = ""
+                visit(mut s, .SignIn, mut cmds)
+                cmds.replace_state(s.path())
+            }
         }
         .ConfirmDelete => {
             if s.busy { return false }
@@ -2311,6 +2396,10 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                 .DeleteKey(id) => send(mut s, .DropKey, "DELETE", "/api/token/$id/", "", mut cmds),
                 .DeleteChannel(id) => send(mut s, .DropChannel, "DELETE", "/api/channel/$id/", "", mut cmds),
                 .DeleteUser(id) => ask_proof(mut s, .DeleteUser(id), mut cmds),
+                .StepCodes => ask_proof(mut s, .StepCodes, mut cmds),
+                .StepOff => if s.two.sure { ask_proof(mut s, .StepOff, mut cmds) } else { s.busy = false },
+                .ResetStep(id) => ask_proof(mut s, .ResetStep(id), mut cmds),
+                .StepSetup => s.busy = false,
                 .DeleteCode(id) => send(mut s, .DropCode, "POST", "/api/redemption/$id/delete", "", mut cmds),
                 .ClearCodes => send(mut s, .DropDeadCodes, "POST", "/api/redemption/invalid/clear", "", mut cmds),
                 .EndSession(i) => {
@@ -2388,6 +2477,25 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             save_user(mut s, mut cmds)
         }
         .AskProof(p) => ask_proof(mut s, p, mut cmds),
+        .StepPage(n) => s.two.page = n,
+        .StepSure => s.two.sure = !s.two.sure,
+        .SubmitStep => {
+            if s.busy || s.two.code.trim().is_empty() { return false }
+            s.busy = true
+            s.two.problem = ""
+            let body = json_object([("code", json_text(s.two.code.trim())), ("flow_token", json_text(s.two.setup.flow_token))])
+            send(mut s, .StepOn, "POST", "/api/user/2fa/enable", body, mut cmds)
+        }
+        .CopySecret => {
+            cmds.clipboard_write(s.two.setup.secret)
+            s.copied = COPIED_SECRET
+            cmds.timeout(TIMER_COPIED, 2000)
+        }
+        .CopyBackup => {
+            cmds.clipboard_write(std.text.join(s.two.setup.backup_codes, "\n"))
+            s.copied = COPIED_BACKUP
+            cmds.timeout(TIMER_COPIED, 2000)
+        }
         .SubmitProof => {
             cmds.prevent_default()
             submit_proof(mut s, mut cmds)
@@ -2961,7 +3069,9 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
         .SignIn => {
             s.busy = false
             let got = (std.json.decode<SessionReply>(body) ?? SessionReply {}).data
-            if got is .Some(session) {
+            if got is .Some(session) && session.require_verification {
+                ask_code(mut s, session.flow_token, mut cmds)
+            } else if got is .Some(session) {
                 s.password = ""
                 signed_in(mut s, session.clone(), mut cmds)
                 let to = s.after
@@ -3001,6 +3111,10 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
         }
         .Entered => {
             let got = (std.json.decode<SessionReply>(body) ?? SessionReply {}).data
+            if got is .Some(session) && session.require_verification {
+                ask_code(mut s, session.flow_token, mut cmds)
+                return
+            }
             if got is .Some(session) && !session.access_token.is_empty() {
                 signed_in(mut s, session.clone(), mut cmds)
                 let to = s.home()
@@ -3428,8 +3542,88 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
                 proved(mut s, mut cmds)
             } else {
                 s.busy = false
+                s.proof_problem = r.message.clone()
+            }
+        }
+        .ProofWays => {
+            if s.dialog != Dialog.Verify { return }
+            let got = (std.json.decode<ProofWaysReply>(body) ?? ProofWaysReply {}).data
+            s.way = .Shut
+            if got is .Some(ways) && ways.methods.len() > 0 {
+                let one = ways.methods[0].clone()
+                if one.available { s.way = if one.method == "2fa" { .Code } else { .Password } }
+                s.proof_problem = (one.reason ?? "").clone()
+                cmds.focus_sel("#proof")
+            } else {
+                s.proof_problem = r.message.clone()
+            }
+        }
+        .Coded => {
+            s.busy = false
+            if s.proof != Proof.Enter || s.dialog != Dialog.Verify { return }
+            let got = (std.json.decode<SessionReply>(body) ?? SessionReply {}).data
+            if got is .Some(session) {
+                s.dialog = .None
+                s.proof = .None
+                s.proof_password = ""
+                s.door.flow = ""
+                signed_in(mut s, session.clone(), mut cmds)
+                let to = s.after
+                visit(mut s, to, mut cmds)
+                cmds.replace_state(s.path())
+                toast(mut s, true, "Signed in", mut cmds)
+            } else if (std.json.decode<CodeReply>(body) ?? CodeReply {}).code == "AUTH_FLOW_INVALID" {
+                toast(mut s, false, r.message, mut cmds)
+                s.dialog = .None
+                visit(mut s, .SignIn, mut cmds)
+                cmds.replace_state(s.path())
+            } else {
+                s.proof_problem = r.message.clone()
+            }
+        }
+        .StepStatus => {
+            if (std.json.decode<StepStatusReply>(body) ?? StepStatusReply {}).data is .Some(now) {
+                s.two.now = now.clone()
+                s.two.ready = true
+            }
+        }
+        .StepSetup => {
+            if (std.json.decode<StepSetupReply>(body) ?? StepSetupReply {}).data is .Some(setup) {
+                s.two.setup = setup.clone()
+            } else {
+                s.dialog = .None
                 toast(mut s, false, r.message, mut cmds)
             }
+        }
+        .StepOn => {
+            s.busy = false
+            let code = (std.json.decode<CodeReply>(body) ?? CodeReply {}).code
+            if code == "TWOFA_CODE_INVALID" {
+                s.two.problem = r.message.clone()
+            } else if code == "TWOFA_SETUP_INVALID" {
+                toast(mut s, false, "Setup expired. Scan the new QR code and save the new backup codes.", mut cmds)
+                ask_proof(mut s, .StepOn, mut cmds)
+            } else {
+                s.dialog = .None
+                if worked(mut s, r, "Two-factor authentication enabled successfully!", mut cmds) { load(mut s, mut cmds) }
+            }
+        }
+        .StepCodes => {
+            s.busy = false
+            let got = (std.json.decode<StepSetupReply>(body) ?? StepSetupReply {}).data
+            if worked(mut s, r, "Backup codes regenerated successfully", mut cmds) && got is .Some(setup) {
+                s.two.setup = setup.clone()
+                load(mut s, mut cmds)
+            } else {
+                s.dialog = .None
+            }
+        }
+        .StepOff => {
+            s.dialog = .None
+            if worked(mut s, r, "Two-factor authentication disabled", mut cmds) { load(mut s, mut cmds) }
+        }
+        .ResetStep => {
+            if worked(mut s, r, "Two-factor authentication reset", mut cmds) { load(mut s, mut cmds) }
         }
         .Acted(act) => {
             let done = match act {
