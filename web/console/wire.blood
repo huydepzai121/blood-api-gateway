@@ -50,6 +50,8 @@ pub struct Site {
     pub turnstile_check: bool = false
     pub turnstile_site_key: str = ""
     pub checkin_enabled: bool = false
+    pub log_export_enabled: bool = true
+    pub log_max_range_days: i64 = 365
     pub user_agreement_enabled: bool = false
     pub privacy_policy_enabled: bool = false
     pub enable_data_export: bool = true
@@ -297,6 +299,8 @@ pub struct LogRow {
     pub channel: i64 = 0
     pub channel_name: str = ""
     pub group: str = ""
+    pub ip: str = ""
+    pub request_id: str = ""
     pub other: str = ""
 }
 
@@ -562,7 +566,17 @@ pub struct LogExtra {
     pub completion_ratio: f64 = 0.0
     pub model_price: f64 = -1.0
     pub frt: f64 = 0.0
+    pub group_ratio: f64 = 1.0
+    pub cache_ratio: f64 = 1.0
+    pub cache_tokens: i64 = 0
+    pub claude: bool = false
+    pub request_path: str = ""
+    pub request_conversion: Vec<str> = []
+    pub admin_info: LogAdmin = LogAdmin {}
 }
+
+@derive(std.Json)
+pub struct LogAdmin { pub use_channel: Vec<str> = [], pub usage_billing_path: str = "" }
 
 // ── Text ─────────────────────────────────────────────────────────────────────
 
@@ -590,6 +604,12 @@ pub fn dollars(quota: i64, small: u32) -> str {
     let x = quota.to_f64() / QUOTA_PER_UNIT.to_f64()
     let size = if x < 0.0 { 0.0 - x } else { x }
     trim_decimal(x, if size >= 1.0 { 2 } else { small })
+}
+
+/// An amount as the logs show it: four decimals from one dollar up, six below.
+pub fn log_dollars(quota: i64) -> str {
+    let x = quota.to_f64() / QUOTA_PER_UNIT.to_f64()
+    trim_decimal(x, if x >= 1.0 || x <= 0.0 - 1.0 { 4 } else { 6 })
 }
 
 /// Like `dollars`, but without cents from one dollar up.

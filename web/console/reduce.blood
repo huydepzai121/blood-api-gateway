@@ -81,6 +81,7 @@ pub enum Ask {
     Logs
     Stat
     Audit
+    Export
     SaveKey(i64)
     MoreKeys(i64)
     KeyStatus(i64, i64)
@@ -555,7 +556,7 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
         .Logs => {
             s.loading = true
             if s.log.from == 0 { s.reset_range() }
-            let query = s.log_query()
+            let query = s.log_query(s.log)
             let base = if s.is_admin() && !s.log.mine { "/api/log" } else { "/api/log/self" }
             send(mut s, .Logs, "GET", "$base/?$page&$query", "", mut cmds)
             send(mut s, .Stat, "GET", "$base/stat?$query", "", mut cmds)
@@ -947,12 +948,11 @@ priv fn State.reset_range(mut s: State) {
     s.log.until = s.now + 3600
 }
 
-priv fn State.log_query(s: State) -> str {
-    let f = s.log
+priv fn State.log_query(s: State, f: LogFilter) -> str {
     let out = "type=${f.kind}&start_timestamp=${f.from}&end_timestamp=${f.until}"
     for (name, text) in [
-        ("model_name", f.model), ("group", f.group), ("token_name", f.token), ("username", f.user), ("channel", f.channel),
-        ("request_id", f.request),
+        ("model_name", f.model.clone()), ("group", f.group.clone()), ("token_name", f.token.clone()), ("username", f.user.clone()), ("channel", f.channel.clone()),
+        ("request_id", f.request.clone()),
     ] {
         let t = text.trim()
         if !t.is_empty() { out.push("&$name=${web.percent_encode(t)}") }
@@ -1917,6 +1917,7 @@ priv fn menu_selector(m: Menu, s_mobile: bool) -> str {
         .AuditResult => "#menu-audit-result",
         .AuditCategory => "#menu-audit-category",
         .Dates => "#menu-dates",
+        .ExportDates => "#menu-export-dates",
         .Columns => "#menu-columns",
         .UserRow(id) => "#menu-user-$id",
         .UserStatus => "#menu-user-status",
@@ -1977,6 +1978,11 @@ priv fn date_field(s: State, at: i64) -> str { if at == 0 { "" } else { clock_te
 /// Takes a chosen time range. The audit log follows at once, the usage log when "Search" is clicked.
 priv fn use_range(mut s: State, range: (i64, i64), mut cmds: web.Cmds<Msg>) {
     s.menu = .None
+    if s.dialog == Dialog.ExportLogs {
+        s.export_from = range.0
+        s.export_until = range.1
+        return
+    }
     if s.route == Route.Audit {
         s.audit.from = range.0
         s.audit.until = range.1
@@ -2111,8 +2117,8 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                 s.menu = m
                 s.anchor = Anchor {}
                 cmds.measure(MEASURE_ID, menu_selector(m, s.mobile))
-                if m == Menu.Dates {
-                    let (from, until) = if s.route == Route.Audit { (s.audit.from, s.audit.until) } else { (s.log.from, s.log.until) }
+                if m == Menu.Dates || m == Menu.ExportDates {
+                    let (from, until) = if m == Menu.ExportDates { (s.export_from, s.export_until) } else if s.route == Route.Audit { (s.audit.from, s.audit.until) } else { (s.log.from, s.log.until) }
                     s.dates_from = date_field(s, from)
                     s.dates_until = date_field(s, until)
                 }
@@ -2518,7 +2524,7 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             if s.busy { return false }
             s.busy = true
             match s.dialog {
-                .CcSwitch | .HumanCheck | .AuditEntry(_) | .AuditFilters => {},
+                .CcSwitch | .HumanCheck | .AuditEntry(_) | .AuditFilters | .LogDetails(_) | .ExportLogs => {},
                 .ClearChat => {
                     s.play.log.clear()
                     s.play.editing = 0
@@ -2589,7 +2595,22 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             s.audit.category = n
             reload_first(mut s, mut cmds)
         }
-        .AuditCopy(n) => if s.dialog is .AuditEntry(i) && i < s.audit.rows.len() {
+        .OpenExport => {
+            s.export_from = s.log.from
+            s.export_until = s.log.until
+            s.dialog = .ExportLogs
+        }
+        .ExportNow => if !s.busy {
+            let f = LogFilter { from: s.export_from, until: s.export_until, model: s.log.model.clone(), group: s.log.group.clone(), token: s.log.token.clone(), user: s.log.user.clone(), channel: s.log.channel.clone(), request: s.log.request.clone(), kind: s.log.kind }
+            let base = if s.is_admin() && !s.log.mine { "/api/log/export" } else { "/api/log/self/export" }
+            s.busy = true
+            send(mut s, .Export, "GET", "$base?${s.log_query(f)}", "", mut cmds)
+        },
+        .AuditCopy(n) => if s.dialog is .LogDetails(i) && i < s.logs.len() {
+            cmds.clipboard_write(s.log_copy(s.logs[i], n))
+            s.copied = 7000 + n.to_i64()
+            cmds.timeout(TIMER_COPIED, 2000)
+        } else if s.dialog is .AuditEntry(i) && i < s.audit.rows.len() {
             let e = s.audit.rows[i]
             let text = match n {
                 0 => e.user_agent.clone(),
@@ -3424,6 +3445,17 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
                 s.audit.rows = []
                 toast(mut s, false, got.message, mut cmds)
             }
+        }
+        .Export => {
+            s.busy = false
+            let (table, count) = s.logs_csv(body, s.is_admin() && !s.log.mine)
+            if !body.contains("{\"count\":") {
+                toast(mut s, false, if r.message.is_empty() { "Failed to export logs" } else { r.message.clone() }, mut cmds)
+                return
+            }
+            cmds.port(FILE_SAVER, "usage-logs-${clock_text(s, s.export_from, "%Y%m%d")}-${clock_text(s, s.export_until, "%Y%m%d")}.csv\n$table")
+            toast(mut s, true, "Exported $count logs", mut cmds)
+            if s.dialog == Dialog.ExportLogs { s.dialog = .None }
         }
         .Stat => s.stat = (std.json.decode<StatReply>(body) ?? StatReply {}).data,
         .SaveKey(_) => {

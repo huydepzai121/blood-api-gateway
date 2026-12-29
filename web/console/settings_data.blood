@@ -70,7 +70,7 @@ pub const SECTIONS: [Section; 39] = [
 ]
 
 /// Settings the gateway or the console acts on. The others are kept, and used by nothing yet.
-pub const WORKING: [str; 128] = [
+pub const WORKING: [str; 129] = [
     "TurnstileCheckEnabled",
     "TurnstileSiteKey",
     "TurnstileSecretKey",
@@ -156,6 +156,7 @@ pub const WORKING: [str; 128] = [
     "global.thinking_model_blacklist",
     "DataExportEnabled",
     "log_setting.max_range_days",
+    "log_setting.user_export_enabled",
     "DisplayTokenStatEnabled",
     "legal.user_agreement",
     "legal.privacy_policy",

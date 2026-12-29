@@ -109,6 +109,7 @@ pub enum Menu {
     AuditCategory
     /// The time range and the columns of a log page.
     Dates
+    ExportDates
     Columns
     UserRow(i64)
     UserStatus
@@ -185,6 +186,8 @@ pub enum Dialog {
     /// An entry of the audit log by its place on the page, and its filters on a phone.
     AuditEntry(u64)
     AuditFilters
+    LogDetails(u64)
+    ExportLogs
     PayConfirm
     BindEmail
     /// The identity check passed; the next click opens the service in a new window.
@@ -542,6 +545,8 @@ pub enum Msg {
     PickAuditCategory(u64)
     /// Copies part of the open entry: the client, route, request id or key, then the lines of its story.
     AuditCopy(u64)
+    OpenExport
+    ExportNow
     DatesGo
     /// One of `DATE_PRESETS`.
     DatesPreset(u64)
@@ -997,6 +1002,9 @@ pub struct State {
     /// The time range being typed, as the date fields write it.
     pub dates_from: str = ""
     pub dates_until: str = ""
+    /// The range of the logs to export.
+    pub export_from: i64 = 0
+    pub export_until: i64 = 0
     /// Hidden columns such as `log.Token`.
     pub columns_off: Vec<str> = []
 
@@ -1138,10 +1146,10 @@ pub fn State.open(init_state: str) -> State {
     State { route, door, square, paging: first_page(route, narrow), narrow, origin: (form.get("origin") ?? "").clone(), came_by: (form.get("aff") ?? "").clone(), lang: known_lang(form.get("lang") ?? "en"), rank_period, demo_still: form.get("still") is .Some(_) }
 }
 
-/// Logs show 100 lines a page, the admin lists 10 on a phone, and other lists 20.
+/// Logs show 100 lines a page, 20 on a phone, the admin lists 10 on a phone, and other lists 20.
 pub fn first_page(r: Route, narrow: bool) -> Paging {
     let short = r == Route.Channels || r == Route.Users || r == Route.Codes || r == Route.Models || r == Route.Vendors
-    Paging { size: if r == Route.Logs { 100 } else if short && narrow { 10 } else { 20 } }
+    Paging { size: if r == Route.Logs { if narrow { 20 } else { 100 } } else if short && narrow { 10 } else { 20 } }
 }
 
 // ── Routes ───────────────────────────────────────────────────────────────────

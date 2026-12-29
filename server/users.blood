@@ -173,12 +173,15 @@ priv fn adjust_quota(me: User, u: User, mode: str, value: i64) -> http.Response 
     let fixed = mode == "override"
     let changed = sql"UPDATE users SET quota = CASE WHEN $fixed THEN $change ELSE quota + $change END WHERE id = ${u.id} AND ($fixed OR abs(quota + $change) <= $MAX_WALLET)".exec()?
     if changed != 1 { return refuse("Quota value exceeds valid range") }
+    let to = match mode { "add" => u.quota + value, "subtract" => u.quota - value, _ => value }
     let what = match mode {
         "add" => "Increased user quota by $value",
         "subtract" => "Decreased user quota by $value",
-        _ => "Set user quota to $value",
+        _ => "Overrode user quota from ${u.quota} to $to",
     }
-    let other = "{\"admin_info\":{\"admin_id\":${me.id},\"admin_username\":${jstr(me.username)}}}"
+    let act = match mode { "add" => "add", "subtract" => "subtract", _ => "override" }
+    let op = "{\"action\":\"user.quota_$act\",\"params\":{\"from\":${u.quota},\"mode\":\"$act\",\"requested_quota\":$value,\"target_user_id\":${u.id},\"target_username\":${jstr(u.username)},\"to\":$to}}"
+    let other = "{\"op\":$op,\"admin_info\":{\"admin_id\":${me.id},\"admin_username\":${jstr(me.username)}}}"
     note(u, LOG_TOPUP, what, other)?
     ok_empty()
 }

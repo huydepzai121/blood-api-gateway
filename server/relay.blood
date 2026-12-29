@@ -538,7 +538,8 @@ pub fn settle(f: Flight) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     if !ok { ban_channel(f.channel_id, f.status, std.text.from_utf8_lossy(f.pending.view_of()))? }
     let kind = if ok { LOG_CONSUME } else { LOG_ERROR }
     let frt: i64 = if f.stream && f.first_ns > 0 { ((f.first_ns - f.started_ns) / 1_000_000).to_i64() } else { -1000 }
-    let other = "{\"admin_info\":{\"use_channel\":${f.tried_json()}},\"billing_source\":\"wallet\",\"cache_ratio\":${jnum(price.cache)},\"cache_tokens\":${usage.cached},\"completion_ratio\":${jnum(price.completion)},\"frt\":$frt,\"group_ratio\":${jnum(factor)},\"model_price\":${jnum(price.per_call)},\"model_ratio\":${jnum(price.model)},\"request_path\":${jstr(f.path)},\"user_group_ratio\":-1}"
+    let talk = if f.heard == f.way { "[${jstr(f.way.label())}]" } else { "[${jstr(f.way.label())},${jstr(f.heard.label())}]" }
+    let other = "{\"admin_info\":{\"usage_billing_path\":\"${if silent { "local" } else { "upstream" }}\",\"use_channel\":${f.tried_json()}},\"request_conversion\":$talk,${if f.heard is .Claude { "\"claude\":true," } else { "" }}\"billing_source\":\"wallet\",\"cache_ratio\":${jnum(price.cache)},\"cache_tokens\":${usage.cached},\"completion_ratio\":${jnum(price.completion)},\"frt\":$frt,\"group_ratio\":${jnum(factor)},\"model_price\":${jnum(price.per_call)},\"model_ratio\":${jnum(price.model)},\"request_path\":${jstr(f.path)},\"user_group_ratio\":-1}"
     let content = if ok { "" } else { "The upstream answered with status ${f.status}" }
     let at = now_s()
     let keep = !ok || setting_on("LogConsumeEnabled")

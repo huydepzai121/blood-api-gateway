@@ -39,7 +39,7 @@ def main(new_api):
     used = set()
     for f in glob.glob(ROOT + '/web/console/*.blood') + glob.glob(ROOT + '/server/*.blood'):
         text = re.sub(r"'(\\.|[^'\\])'", "0", re.sub(r'^\s*//.*$', '', open(f).read(), flags=re.M))
-        for t in literals(text): used.add(t); used.add(t.strip())
+        for t in literals(text): used.add(t); used.add(t.strip()); used.add(re.sub(r'\{\{\s*\w+\s*\}\}', '#', t))
     used -= NAMES
     extra = json.load(open(ROOT + '/web/locales-extra.json'))
     out = ROOT + '/web/public/locales'; os.makedirs(out, exist_ok=True)

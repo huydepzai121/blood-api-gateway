@@ -6,7 +6,7 @@ pub const AUDIT_COLUMNS: [(str, i64); 10] = [
     ("Time", 180), ("Username", 100), ("Event", 360), ("IP", 120), ("Client", 180), ("Method", 76), ("Route", 220), ("HTTP", 60), ("Result", 82), ("Details", 70),
 ]
 
-priv const DETAILS_ROW: str = "grid min-w-0 grid-cols-[5.25rem_minmax(0,1fr)] gap-2 text-sm sm:grid-cols-[7rem_minmax(0,1fr)] sm:gap-3"
+pub const DETAILS_ROW: str = "grid min-w-0 grid-cols-[5.25rem_minmax(0,1fr)] gap-2 text-sm sm:grid-cols-[7rem_minmax(0,1fr)] sm:gap-3"
 priv const DETAILS_VALUE: str = "min-w-0 flex-1 leading-5 wrap-anywhere break-normal whitespace-pre-wrap"
 
 priv fn dash(text: str) -> str { if text.is_empty() { "—" } else { text.clone() } }
@@ -481,14 +481,14 @@ priv fn audit_card(s: State, i: u64, mut v: web.View<Msg>) {
     }
 }
 
-priv fn details_block(label: str, mut v: web.View<Msg>, body: (mut web.View<Msg>) -> ()) {
+pub fn details_block(label: str, mut v: web.View<Msg>, body: (mut web.View<Msg>) -> ()) {
     box(mut v, "min-w-0 space-y-1.5") { v =>
         leaf(mut v, "label", DETAILS_LABEL, label)
         box(mut v, "min-w-0 space-y-1 overflow-hidden rounded-md border p-2.5 max-sm:p-2 bg-muted/30", body)
     }
 }
 
-priv fn details_plain(label: str, text: str, mono: bool, mut v: web.View<Msg>) {
+pub fn details_plain(label: str, text: str, mono: bool, mut v: web.View<Msg>) {
     if !text.is_empty() {
         box(mut v, DETAILS_ROW) { v =>
             leaf(mut v, "span", "text-muted-foreground min-w-0 text-xs", label)
@@ -520,7 +520,7 @@ priv fn details_value(s: State, label: str, copy_name: str, text: str, mono: boo
     }
 }
 
-priv fn details_facts(s: State, facts: [AuditFact], first: u64, mut v: web.View<Msg>) {
+pub fn details_facts(s: State, facts: [AuditFact], first: u64, mut v: web.View<Msg>) {
     for i in 0..facts.len() {
         let f = facts[i]
         if f.parts.is_empty() {

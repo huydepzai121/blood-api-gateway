@@ -5,6 +5,9 @@ namespace server
 @derive(Copy, std.Eq)
 pub enum Speech { OpenAi, Claude, Gemini }
 
+/// The name that logs give a format.
+pub fn Speech.label(s: Speech) -> str { match s { .OpenAi => "OpenAI Compatible", .Claude => "Claude Messages", .Gemini => "Google Gemini" } }
+
 pub enum Part {
     Text(str)
     /// A picture as base64.

@@ -25,14 +25,7 @@ priv fn log_width(s: State, admin: bool) -> i64 {
 /// Consume and Error lines carry timing.
 priv fn has_timing(l: LogRow) -> bool { l.kind == 2 || l.kind == 5 }
 
-priv fn kind_class(l: LogRow, class: str) -> str {
-    match l.kind {
-        5 => class.replace("text-success", "text-destructive"),
-        2 => class.clone(),
-        6 => class.replace("text-success", "text-info"),
-        _ => class.replace("text-success", "text-muted-foreground"),
-    }
-}
+priv fn kind_class(l: LogRow, class: str) -> str { class.replace("text-success", kind_text(l.kind)) }
 
 /// Text colour for a duration in seconds against two limits.
 priv fn speed_class(seconds: f64, good: f64, fair: f64) -> str {
@@ -41,20 +34,13 @@ priv fn speed_class(seconds: f64, good: f64, fair: f64) -> str {
     }
 }
 
-priv fn dot_class(l: LogRow) -> str {
-    match l.kind {
-        5 => "inline-block size-1.5 shrink-0 rounded-full bg-destructive",
-        2 => "inline-block size-1.5 shrink-0 rounded-full bg-success",
-        _ => "inline-block size-1.5 shrink-0 rounded-full bg-muted-foreground",
-    }
-}
-
-priv fn LogRow.extra(l: LogRow) -> LogExtra { std.json.decode<LogExtra>(l.other) ?? LogExtra {} }
+priv fn dot_class(l: LogRow) -> str { "inline-block size-1.5 shrink-0 rounded-full ${kind_text(l.kind).replace("text-", "bg-")}" }
 
 /// `Standard · $$2.5 / $$10/M`, the price of a million input and output tokens; or the log's own text.
-priv fn details_text(l: LogRow) -> str {
-    let x = l.extra()
-    if l.kind != 2 || x.model_ratio <= 0.0 { return l.content.clone() }
+priv fn details_text(s: State, l: LogRow) -> str {
+    let x = log_extra(l)
+    if l.kind == 2 && x.model_price > 0.0 { return "Per-call · $$${trim_decimal(x.model_price, 6)}" }
+    if l.kind != 2 || x.model_ratio <= 0.0 { return s.log_words(l) }
     let input = x.model_ratio * 2.0
     "Standard · $$${trim_decimal(input, 4)} / $$${trim_decimal(input * x.completion_ratio, 4)}/M"
 }
@@ -84,6 +70,11 @@ priv fn range_short(s: State) -> str {
 }
 
 pub fn draw_logs(s: State, mut v: web.View<Msg>) {
+    v.span { v =>
+        v.attr("id", FILE_SAVER)
+        v.attr("hidden", "")
+        v.attr("data-bw-hook", "save")
+    }
     box(mut v, "shrink-0 px-3 pt-3 pb-2.5 sm:px-4 sm:pt-5 sm:pb-3") { v =>
         box(mut v, TITLE_ROW) { v =>
             box(mut v, "min-w-0 flex-1") { v =>
@@ -138,8 +129,8 @@ pub fn draw_logs(s: State, mut v: web.View<Msg>) {
                                 if s.logs.is_empty() {
                                     no_logs(s, mut v)
                                 }
-                                for l in s.logs {
-                                    log_card(s, l, mut v)
+                                for i in 0..s.logs.len() {
+                                    log_card(s, i, mut v)
                                 }
                             }
                         }
@@ -181,7 +172,7 @@ priv fn stat_chip(colour: str, label: str, text: str, mut v: web.View<Msg>) {
 
 priv fn log_stats(s: State, mut v: web.View<Msg>) {
     box(mut v, "flex flex-wrap items-center gap-2") { v =>
-        stat_chip("bg-sky-500/70", "Usage", if s.hide_names { "••••" } else { "$$${dollars(s.stat.quota, 6)}" }, mut v)
+        stat_chip("bg-sky-500/70", "Usage", if s.hide_names { "••••" } else { "$$${log_dollars(s.stat.quota)}" }, mut v)
         stat_chip("bg-rose-500/65", "RPM", "${s.stat.rpm}", mut v)
         stat_chip("bg-slate-400/70", "TPM", "${s.stat.tpm}", mut v)
     }
@@ -319,12 +310,14 @@ priv fn log_bar(s: State, mut v: web.View<Msg>) {
                     v.attr("data-slot", "button")
                     v.text("Search")
                 }
-                v.button { v =>
-                    v.class(BTN_OUTLINE)
-                    v.attr("type", "button")
-                    v.attr("data-slot", "dialog-trigger")
-                    v.on_click(.Unavailable)
-                    v.text("Export")
+                if s.is_admin() || s.site.log_export_enabled {
+                    v.button { v =>
+                        v.class(BTN_OUTLINE)
+                        v.attr("type", "button")
+                        v.attr("data-slot", "dialog-trigger")
+                        v.on_click(.OpenExport)
+                        v.text("Export")
+                    }
                 }
                 view_button(s, mut v)
             }
@@ -378,12 +371,14 @@ priv fn log_card_filters(s: State, mut v: web.View<Msg>) {
                     v.attr("data-slot", "button")
                     v.text("Search")
                 }
-                v.button { v =>
-                    v.class(BTN_OUTLINE)
-                    v.attr("type", "button")
-                    v.attr("data-slot", "dialog-trigger")
-                    v.on_click(.Unavailable)
-                    v.text("Export")
+                if s.is_admin() || s.site.log_export_enabled {
+                    v.button { v =>
+                        v.class(BTN_OUTLINE)
+                        v.attr("type", "button")
+                        v.attr("data-slot", "dialog-trigger")
+                        v.on_click(.OpenExport)
+                        v.text("Export")
+                    }
                 }
                 view_button(s, mut v)
             }
@@ -413,8 +408,8 @@ priv fn log_table(s: State, mut v: web.View<Msg>) {
         v.tbody { v =>
             v.class("[&>tr]:h-15 [&_tr:last-child]:border-0")
             v.attr("data-slot", "table-body")
-            for l in s.logs {
-                log_row(s, l, admin, mut v)
+            for i in 0..s.logs.len() {
+                log_row(s, i, admin, mut v)
             }
         }
     }
@@ -429,8 +424,9 @@ priv fn log_th(name: str, width: i64, mut v: web.View<Msg>) {
     }
 }
 
-priv fn log_row(s: State, l: LogRow, admin: bool, mut v: web.View<Msg>) {
-    let x = l.extra()
+priv fn log_row(s: State, i: u64, admin: bool, mut v: web.View<Msg>) {
+    let l = s.logs[i]
+    let x = log_extra(l)
     v.tr { v =>
         v.class(LOG_ROW)
         v.key("log-${l.id}")
@@ -574,9 +570,9 @@ priv fn log_row(s: State, l: LogRow, admin: bool, mut v: web.View<Msg>) {
                 v.button { v =>
                     v.class(DETAILS_BUTTON)
                     v.attr("type", "button")
-                    v.attr("title", details_text(l))
-                    v.on_click(.Unavailable)
-                    leaf(mut v, "span", "truncate leading-snug text-foreground", details_text(l))
+                    v.attr("title", "Click to view full details")
+                    v.on_click(.AskDelete(.LogDetails(i)))
+                    leaf(mut v, "span", if l.kind == 4 || l.kind == 5 { "text-muted-foreground truncate group-hover:underline" } else { "truncate leading-snug group-hover:underline text-foreground" }, details_text(s, l))
                 }
             }
         }
@@ -615,7 +611,7 @@ priv fn log_cost(l: LogRow, mut v: web.View<Msg>) {
             v.span { v =>
                 v.class(LOG_COST)
                 v.attr("data-slot", "status-badge")
-                leaf(mut v, "span", "whitespace-nowrap", "$$${dollars(l.quota, 6)}")
+                leaf(mut v, "span", "whitespace-nowrap", "$$${log_dollars(l.quota)}")
             }
         }
     }
@@ -681,8 +677,9 @@ priv fn card_field(label: str, text: str, mut v: web.View<Msg>) {
     }
 }
 
-priv fn log_card(s: State, l: LogRow, mut v: web.View<Msg>) {
-    let x = l.extra()
+priv fn log_card(s: State, i: u64, mut v: web.View<Msg>) {
+    let l = s.logs[i]
+    let x = log_extra(l)
     let admin = s.is_admin() && !s.log.mine
     v.div { v =>
         v.class("border-border/60 bg-card min-w-0 rounded-xl border p-3.5")
@@ -733,48 +730,51 @@ priv fn log_card(s: State, l: LogRow, mut v: web.View<Msg>) {
                     }
                 }
             }
-            box(mut v, "grid min-w-0 grid-cols-2 gap-x-4 gap-y-0.5") { v =>
-                if admin {
-                    box(mut v, "flex min-w-0 items-center gap-2") { v =>
-                        span(mut v, CARD_LABEL) { v =>
-                            v.span { v =>
-                                v.class(CARD_AVATAR)
-                                v.attr("data-slot", "avatar")
-                                v.attr("data-size", "default")
+            let fields = admin || (l.channel > 0 && s.shows_log("Channel", true)) || !l.group.is_empty() || (!l.token_name.is_empty() && s.shows_log("Token", true))
+            if fields {
+                box(mut v, "grid min-w-0 grid-cols-2 gap-x-4 gap-y-0.5") { v =>
+                    if admin {
+                        box(mut v, "flex min-w-0 items-center gap-2") { v =>
+                            span(mut v, CARD_LABEL) { v =>
                                 v.span { v =>
-                                    v.class(LOG_AVATAR_TEXT)
-                                    v.attr("data-slot", "avatar-fallback")
-                                    v.attr("style", avatar_style(l.username))
-                                    v.text(initial(l.username))
+                                    v.class(CARD_AVATAR)
+                                    v.attr("data-slot", "avatar")
+                                    v.attr("data-size", "default")
+                                    v.span { v =>
+                                        v.class(LOG_AVATAR_TEXT)
+                                        v.attr("data-slot", "avatar-fallback")
+                                        v.attr("style", avatar_style(l.username))
+                                        v.text(initial(l.username))
+                                    }
+                                }
+                            }
+                            span(mut v, CARD_VALUE) { v =>
+                                leaf(mut v, "span", "truncate", s.shown(l.username))
+                            }
+                        }
+                        if l.channel > 0 && s.shows_log("Channel", true) {
+                            card_field("Channel", "${s.shown(l.channel_name)} #${l.channel}", mut v)
+                        }
+                    }
+                    if !l.token_name.is_empty() && s.shows_log("Token", true) {
+                        box(mut v, "flex min-w-0 items-center gap-2") { v =>
+                            leaf(mut v, "span", CARD_LABEL, "Token")
+                            span(mut v, CARD_VALUE) { v =>
+                                v.span { v =>
+                                    v.class(CARD_TOKEN)
+                                    v.attr("data-slot", "status-badge")
+                                    icon(mut v, "key-round", "24", "size-3.5 shrink-0")
+                                    leaf(mut v, "span", "min-w-0 truncate leading-normal", s.shown(l.token_name))
                                 }
                             }
                         }
-                        span(mut v, CARD_VALUE) { v =>
-                            leaf(mut v, "span", "truncate", s.shown(l.username))
-                        }
                     }
-                    if l.channel > 0 && s.shows_log("Channel", true) {
-                        card_field("Channel", "${s.shown(l.channel_name)} #${l.channel}", mut v)
-                    }
-                }
-                if !l.token_name.is_empty() && s.shows_log("Token", true) {
-                    box(mut v, "flex min-w-0 items-center gap-2") { v =>
-                        leaf(mut v, "span", CARD_LABEL, "Token")
-                        span(mut v, CARD_VALUE) { v =>
-                            v.span { v =>
-                                v.class(CARD_TOKEN)
-                                v.attr("data-slot", "status-badge")
-                                icon(mut v, "key-round", "24", "size-3.5 shrink-0")
-                                leaf(mut v, "span", "min-w-0 truncate leading-normal", s.shown(l.token_name))
+                    if !l.group.is_empty() {
+                        box(mut v, "flex min-w-0 items-center gap-2") { v =>
+                            leaf(mut v, "span", CARD_LABEL, "Group")
+                            span(mut v, CARD_VALUE) { v =>
+                                badge(CARD_GROUP, l.group, mut v)
                             }
-                        }
-                    }
-                }
-                if !l.group.is_empty() {
-                    box(mut v, "flex min-w-0 items-center gap-2") { v =>
-                        leaf(mut v, "span", CARD_LABEL, "Group")
-                        span(mut v, CARD_VALUE) { v =>
-                            badge(CARD_GROUP, l.group, mut v)
                         }
                     }
                 }
@@ -796,9 +796,9 @@ priv fn log_card(s: State, l: LogRow, mut v: web.View<Msg>) {
                     v.button { v =>
                         v.class(DETAILS_BUTTON)
                         v.attr("type", "button")
-                        v.attr("title", details_text(l))
-                        v.on_click(.Unavailable)
-                        leaf(mut v, "span", "truncate leading-snug text-foreground", details_text(l))
+                        v.attr("title", "Click to view full details")
+                        v.on_click(.AskDelete(.LogDetails(i)))
+                        leaf(mut v, "span", if l.kind == 4 || l.kind == 5 { "text-muted-foreground truncate group-hover:underline" } else { "truncate leading-snug group-hover:underline text-foreground" }, details_text(s, l))
                     }
                     icon(mut v, "chevron-right", "24", "text-primary pointer-events-none absolute top-4 right-0 size-4")
                 }
