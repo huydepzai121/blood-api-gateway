@@ -204,7 +204,7 @@ pub fn delete_user(me: User, id: i64, req: http.Request) -> http.Response needs 
 // ── Own account ──────────────────────────────────────────────────────────────
 
 /// `PUT /api/user/self`: the interface language, a new password or the display name, whichever is given.
-pub fn update_self(me: User, req: http.Request) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+pub fn update_self(me: User, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let f = std.json.decode_bytes<UserForm>(req.body_bytes()) ?? return refuse("Invalid parameters")
     if !f.language.is_empty() {
         if !" zh en fr ru ja vi zh-TW ".contains(" ${f.language} ") { return refuse("Invalid parameters") }
@@ -222,6 +222,7 @@ pub fn update_self(me: User, req: http.Request) -> http.Response needs { sql.Db,
     let hash = hash_password(f.password)?
     let _ = sql"UPDATE users SET password = $hash WHERE id = ${me.id}".exec()?
     let _ = sql"DELETE FROM auth_sessions WHERE user_id = ${me.id} AND access_hash <> ${session_hash(req)}".exec()?
+    tell_owner(mail_lang(req), me.email, .Password)?
     ok_empty()
 }
 

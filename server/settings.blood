@@ -156,7 +156,7 @@ pub fn setting_int(key: str) -> i64 needs { sql.Db } { std.num.parse_i64(setting
 /// Values that are accepted but never sent back.
 priv fn is_secret(key: str) -> bool {
     match key {
-        "EpayKey" | "SMTPToken" | "ResendKey" | "WorkerValidKey" | "TurnstileSecretKey" | "GitHubClientSecret" | "discord.client_secret"
+        "EpayKey" | "SMTPToken" | "ResendApiKey" | "WorkerValidKey" | "TurnstileSecretKey" | "GitHubClientSecret" | "discord.client_secret"
         | "oidc.client_secret" | "TelegramBotToken" | "telegram.client_secret" | "LinuxDOClientSecret" | "WeChatServerToken" => true,
         _ => false,
     }

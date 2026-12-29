@@ -63,11 +63,18 @@ priv fn do_job(move job: Job) -> News needs { http.Client, std.sys.Clock } {
 }
 
 /// Once a second: files the news and gives out the jobs that are due.
-pub layer Ticker.Keeper(desk: std.sync.Shared<std.sync.Mutex<Desk>>): http.Ticker needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+pub layer Ticker.Keeper(desk: std.sync.Shared<std.sync.Mutex<Desk>>, outbox: std.sync.Shared<std.sync.Mutex<Outbox>>): http.Ticker needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     fn on_tick(_now_ms: u64) -> http.TickAction {
+        post_mails(outbox) catch { e => std.sys.Stdio.eprintln("the mail queue could not be read: $e") }
         look_around(desk) catch { e => std.sys.Stdio.eprintln("background work failed: $e") }
         .Continue
     }
+}
+
+priv fn post_mails(outbox: std.sync.Shared<std.sync.Mutex<Outbox>>) needs { sql.Db } fails { sql.Error } {
+    let mails = take_mails()?
+    if mails.is_empty() { return }
+    std.sync.Shared.with_mutex(outbox, { mut b => for m in move mails { b.mails.push(move m) } })
 }
 
 priv fn look_around(desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error } {

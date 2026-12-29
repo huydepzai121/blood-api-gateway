@@ -53,6 +53,9 @@ pub fn answer(req: http.Request, path: str, web_dir: str, started: i64, rid: str
         "POST /api/user/epay/notify" => return payment_news(std.text.from_utf8_lossy(req.body_bytes()))?,
         "POST /api/user/login" => return sign_in(req)?,
         "POST /api/user/register" => return register(req)?,
+        "GET /api/verification" => return send_sign_up_code(req, query)?,
+        "GET /api/reset_password" => return send_reset_link(req, query)?,
+        "POST /api/user/reset" => return reset_password(req)?,
         "POST /api/user/auth/refresh" => return refresh_session(req)?,
         "POST /api/user/auth/logout" => return sign_out(req)?,
         _ => {},
@@ -71,6 +74,9 @@ pub fn answer(req: http.Request, path: str, web_dir: str, started: i64, rid: str
         "PUT /api/token" => return update_token(user, req, !query_value(query, "status_only").is_empty())?,
         "GET /api/log/self" => return if too_long(query) is .Some(why) { refuse(why) } else { list_logs(query, .Some(user.id))? },
         "PUT /api/user/self" => return update_self(user, req)?,
+        "POST /api/oauth/email/bind/start" => return start_binding(user, req)?,
+        "POST /api/oauth/email/bind/resend" => return resend_binding(user, req)?,
+        "POST /api/oauth/email/bind" => return finish_binding(user, req)?,
         "GET /api/user/aff" => return invite_code(user)?,
         "POST /api/user/aff_transfer" => return take_rewards(user, req)?,
         "GET /api/uptime/status" => return ok_data(if setting_on("console_setting.uptime_kuma_enabled") { option_value("kept.uptime", "[]") } else { "[]" }),
@@ -212,9 +218,9 @@ priv fn status(started: i64) -> http.Response needs { sql.Db } {
     out.push("\"docs_link\":${jstr(setting("general_setting.docs_link"))},\"quota_per_unit\":$QUOTA_PER_UNIT,")
     out.push("\"display_in_currency\":true,\"quota_display_type\":\"USD\",\"price\":${jnum(std.num.parse_f64(setting("Price").trim()) ?? 7.3)},\"usd_exchange_rate\":${jnum(std.num.parse_f64(setting("USDExchangeRate").trim()) ?? 7.3)},\"stripe_unit_price\":8,")
     out.push("\"self_use_mode_enabled\":${setting_on("SelfUseModeEnabled")},\"demo_site_enabled\":${setting_on("DemoSiteEnabled")},")
-    out.push("\"register_enabled\":${setting_on("RegisterEnabled")},\"password_login_enabled\":true,")
+    out.push("\"register_enabled\":${setting_on("RegisterEnabled")},\"password_login_enabled\":${setting_on("PasswordLoginEnabled")},")
     out.push("\"password_register_enabled\":${setting_on("PasswordRegisterEnabled")},\"password_login_encryption_enabled\":false,")
-    out.push("\"email_verification\":false,\"turnstile_check\":false,\"github_oauth\":false,\"discord_oauth\":false,")
+    out.push("\"email_verification\":${setting_on("EmailVerificationEnabled")},\"turnstile_check\":false,\"github_oauth\":false,\"discord_oauth\":false,")
     out.push("\"linuxdo_oauth\":false,\"oidc_enabled\":false,\"telegram_oauth\":false,\"wechat_login\":false,\"passkey_login\":false,")
     out.push("\"checkin_enabled\":false,\"default_collapse_sidebar\":${setting_on("DefaultCollapseSidebar")},")
     out.push("\"user_agreement_enabled\":${!setting("legal.user_agreement").trim().is_empty()},\"privacy_policy_enabled\":${!setting("legal.privacy_policy").trim().is_empty()},\"HeaderNavModules\":\"\",\"SidebarModulesAdmin\":\"\",")

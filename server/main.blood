@@ -15,6 +15,8 @@ pub fn main() -> u8 {
             }
             let db = std.os.env("SQLITE_PATH") ?? "one-api.db"
             let web = std.os.env("WEB_DIR") ?? "dist"
+            // Another address for the Resend service, for a stand-in while testing.
+            let resend = std.os.env("RESEND_URL") ?? "https://api.resend.com/emails"
             let everywhere = (std.os.env("LISTEN_ALL") ?? "") == "1"
             provide { sql.sqlite.Open(db, .{}) } {
                 create_schema()?
@@ -30,11 +32,15 @@ pub fn main() -> u8 {
                 defer std.sync.Shared.release_mutex(move flights)
                 let desk: std.sync.Shared<std.sync.Mutex<Desk>> = std.sync.Shared.new_mutex<Desk>(Desk { tested: now_s() })
                 defer std.sync.Shared.release_mutex(move desk)
-                provide { http.DnsLookup, http.HostLookup.Cached(300_000_000_000), http.SseHub.None, Ticker.Keeper(desk), http.WorkerLane.None, http.PipeLane.Live(pipe), PipeLane.Retry(flights), Exchange.Gateway(web, now_s(), flights) } {
+                let outbox: std.sync.Shared<std.sync.Mutex<Outbox>> = std.sync.Shared.new_mutex<Outbox>(Outbox {})
+                defer std.sync.Shared.release_mutex(move outbox)
+                provide { http.DnsLookup, http.HostLookup.Cached(300_000_000_000), http.SseHub.None, Ticker.Keeper(desk, outbox), http.WorkerLane.None, http.PipeLane.Live(pipe), PipeLane.Retry(flights), Exchange.Gateway(web, now_s(), flights) } {
                     provide { std.tasks.PoolTasks, http.Client.Reactor(pipe.client) } {
                         scope {
                             let watch = fork { run_errands(desk) }
                             defer std.tasks.Task.cancel(move watch)
+                            let post = fork { run_mail(outbox, resend) }
+                            defer std.tasks.Task.cancel(move post)
                             http.serve_exchange(port.to_u16(), options)?
                         }
                     }

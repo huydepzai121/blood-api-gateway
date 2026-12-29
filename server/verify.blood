@@ -9,6 +9,8 @@ pub struct ProofContext {
     pub user_id: i64 = 0,
     pub action: str = "",
     pub role: i64 = 0,
+    pub provider: str = "",
+    pub email: str = "",
 }
 
 @derive(std.Json)
@@ -20,10 +22,11 @@ priv struct ProofForm {
 }
 
 /// One spelling for each change a proof can cover.
-priv fn ProofContext.text(c: ProofContext) -> str { "user=${c.user_id} action=${c.action} role=${c.role}" }
+priv fn ProofContext.text(c: ProofContext) -> str { "user=${c.user_id} action=${c.action} role=${c.role} provider=${jstr(c.provider)} email=${jstr(c.email)}" }
 
 priv fn is_scope(scope: str) -> bool {
     match scope {
+        "account.binding.bind" => true,
         "admin.user.create" | "admin.user.update" | "admin.user.delete" | "admin.user.manage" => true,
         _ => false,
     }

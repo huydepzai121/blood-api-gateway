@@ -101,7 +101,7 @@ priv fn session_reply(user: User, access: str, refresh: str, s: SessionRow, agen
 }
 
 @derive(std.Json)
-priv struct Credentials { username: str = "", password: str = "", aff_code: str = "" }
+priv struct Credentials { username: str = "", password: str = "", aff_code: str = "", email: str = "", verification_code: str = "" }
 
 /// Verifies against this when the account doesn't exist, so timing doesn't reveal usernames.
 priv const NO_ACCOUNT: str = "argon2id$$00000000000000000000000000000000$$0000000000000000000000000000000000000000000000000000000000000000"
@@ -187,11 +187,22 @@ pub fn register(req: http.Request) -> http.Response needs { sql.Db, std.sys.Cloc
     let name = form.username.trim()
     if name.is_empty() || name.len() > 20 { return refuse("Username must be 1 to 20 characters") }
     if form.password.len() < 8 || form.password.len() > 128 { return refuse("Password must be 8 to 128 characters") }
+    let checked = setting_on("EmailVerificationEnabled")
+    let address = if checked { lower_address(form.email) } else { "" }
+    let code = form.verification_code.trim()
+    if checked {
+        if address.is_empty() || code.is_empty() { return refuse("Email verification is enabled, please enter email address and verification code") }
+        let why = address_problem(address)
+        if !why.is_empty() { return refuse(why) }
+        if !code_fits("sign-up", address, code)? { return refuse("Verification code is incorrect or has expired") }
+    }
     let taken = sql"SELECT count(*) FROM users WHERE username = $name".scalar<i64>()?
     if taken > 0 { return refuse("Username already exists or has been deleted") }
+    if checked && address_in_use(address, 0)? { return refuse("Email address is already in use") }
+    if checked && !use_code("sign-up", address, code)? { return refuse("Verification code is incorrect or has expired") }
     let hash = hash_password(form.password)?
     let inviter = inviter_of(form.aff_code)
-    let id = sql"INSERT INTO users(username, password, display_name, role, quota, aff_code, inviter_id, created_at) VALUES($name, $hash, $name, $ROLE_USER, ${std.num.max(setting_int("QuotaForNewUser"), 0)}, ${random_text(4)}, $inviter, ${now_s()}) RETURNING id".scalar<i64>()?
+    let id = sql"INSERT INTO users(username, password, display_name, role, quota, aff_code, email, inviter_id, created_at) VALUES($name, $hash, $name, $ROLE_USER, ${std.num.max(setting_int("QuotaForNewUser"), 0)}, ${random_text(4)}, $address, $inviter, ${now_s()}) RETURNING id".scalar<i64>()?
     welcome(id, inviter)?
     ok_empty()
 }
