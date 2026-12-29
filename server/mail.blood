@@ -55,7 +55,7 @@ pub fn mail_lang(req: http.Request) -> str {
     if wants.starts_with("zh") { "zh" } else { "en" }
 }
 
-priv fn in_lang(lang: str, en: str, zh: str, tw: str) -> str {
+pub fn in_lang(lang: str, en: str, zh: str, tw: str) -> str {
     match lang {
         "zh" => zh.clone(),
         "zh-TW" => tw.clone(),
@@ -190,8 +190,13 @@ priv fn mail_way() -> Option<MailWay> needs { sql.Db } {
     .Some(.Smtp { server, port: std.num.clamp(port, 1, 65_535).to_u16(), from, name, user, pass: setting("SMTPToken"), tls, upgrade, login: setting_on("SMTPForceAuthLogin") })
 }
 
-/// The mails waiting for the thread that sends them.
-pub struct Outbox { mails: Vec<Mail> = [] }
+/// The mails and notices waiting for the threads that send them.
+pub struct Outbox {
+    mails: Vec<Mail> = [],
+    posts: Vec<Post> = [],
+    /// Whose low-balance reminder could not be delivered.
+    missed: Vec<i64> = [],
+}
 
 /// Sends the mails one after another until the server stops. `resend` is the address of the Resend service.
 pub fn run_mail(box: std.sync.Shared<std.sync.Mutex<Outbox>>, resend: str)

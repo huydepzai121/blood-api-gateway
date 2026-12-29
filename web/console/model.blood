@@ -345,6 +345,14 @@ pub fn Proof.user(p: Proof) -> i64 {
 /// Every text input, so one message handles typing anywhere.
 @derive(Copy, Eq, Show)
 pub enum Field {
+    NoticeEmail
+    NoticeWebhook
+    NoticeSecret
+    NoticeBark
+    NoticeGotify
+    NoticeToken
+    NoticePriority
+    NoticeLine
     Email
     MailCode
     BindEmail
@@ -718,6 +726,7 @@ pub enum Msg {
     SaveVendor
     TestChannel(i64)
     Desk(Tool)
+    Notice(NoticeStep)
     ToggleOption(u64)
     /// Line and place of the choice.
     PickOption(u64, u64)
@@ -999,6 +1008,8 @@ pub struct State {
     pub two: TwoStep = TwoStep {}
     pub guard: Guard = Guard {}
     pub checkin: Checkin = Checkin {}
+    /// The "Settings" card of the profile.
+    pub wishes: NoticeForm = NoticeForm {}
     /// Menu entries this person hides, and the form that changes them.
     pub side_off: Vec<str> = []
     pub side_form: Vec<str> = []

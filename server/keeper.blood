@@ -19,7 +19,7 @@ pub struct Desk {
     reported: i64 = 0,
 }
 
-priv struct Round { id: i64, weighs: bool = false, total: i64, done: i64 = 0, ok: i64 = 0, bad: i64 = 0, off: i64 = 0, on: i64 = 0 }
+priv struct Round { id: i64, weighs: bool = false, tells: bool = false, total: i64, done: i64 = 0, ok: i64 = 0, bad: i64 = 0, off: i64 = 0, on: i64 = 0 }
 
 priv enum Finding { Fine, Bad, Off, On }
 
@@ -102,8 +102,14 @@ pub layer Ticker.Keeper(desk: std.sync.Shared<std.sync.Mutex<Desk>>, pulse: std.
 
 priv fn post_mails(outbox: std.sync.Shared<std.sync.Mutex<Outbox>>) needs { sql.Db } fails { sql.Error } {
     let mails = take_mails()?
-    if mails.is_empty() { return }
-    std.sync.Shared.with_mutex(outbox, { mut b => for m in move mails { b.mails.push(move m) } })
+    let posts = take_posts()?
+    let missed = std.sync.Shared.with_mutex(outbox, { mut b =>
+        for m in move mails { b.mails.push(move m) }
+        for p in move posts { b.posts.push(move p) }
+        std.mem.replace(mut b.missed, [])
+    })
+    forget_reminders(missed)?
+    rearm_reminders()?
 }
 
 priv fn report(desk: std.sync.Shared<std.sync.Mutex<Desk>>, pulse: std.sync.Shared<std.sync.Mutex<Pulse>>) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
@@ -133,7 +139,7 @@ priv fn look_around(desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { sql.Db,
                 if told is .Ok(left) {
                     if left <= 0.0 {
                         let n = sql"UPDATE channels SET status = $CHANNEL_AUTO_OFF WHERE id = $channel AND auto_ban = 1 AND status = $CHANNEL_ENABLED".exec()?
-                        if n > 0 { std.sys.Stdio.eprintln("channel #$channel was turned off: Insufficient balance") }
+                        if n > 0 { std.sys.Stdio.eprintln("channel #$channel was turned off: Insufficient balance"); tell_admins(.Off { id: channel, why: "Insufficient balance" })? }
                     }
                 }
                 tick_off(desk, .Fine)?
@@ -159,7 +165,7 @@ priv fn look_around(desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { sql.Db,
                 jobs.push(.Test { flight, call, mode: mode.clone() })
             }
         }
-        let r = Round { id: chore.id, total: jobs.len().to_i64() }
+        let r = Round { id: chore.id, tells: chore.ask().notify, total: jobs.len().to_i64() }
         begin_chore(r.id)?
         note_progress(r.id, 0, r.total)?
         if r.total == 0 { r.close()? } else { round = .Some(r) }
@@ -219,6 +225,7 @@ priv fn Round.count(mut r: Round, found: Finding) {
 
 priv fn Round.close(r: Round) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     if r.weighs { return end_chore(r.id, "{\"queried\":${r.total}}", "")? }
+    if r.tells { tell_admins(.Tested)? }
     end_chore(r.id, "{\"tested\":${r.total},\"succeeded\":${r.ok},\"failed\":${r.bad},\"disabled\":${r.off},\"enabled\":${r.on}}", "")?
 }
 
@@ -246,6 +253,7 @@ priv fn file_test(id: i64, mode: str, ms: i64, status: u16, reply: str, problem:
         if setting_on("AutomaticEnableChannelEnabled") {
             let _ = sql"UPDATE channels SET status = $CHANNEL_ENABLED WHERE id = $id AND status = $CHANNEL_AUTO_OFF".exec()?
             std.sys.Stdio.eprintln("channel #$id works again and was turned on")
+            tell_admins(.On(id))?
             return .On
         }
         return .Fine
@@ -255,6 +263,7 @@ priv fn file_test(id: i64, mode: str, ms: i64, status: u16, reply: str, problem:
         let n = sql"UPDATE channels SET status = $CHANNEL_AUTO_OFF WHERE id = $id AND auto_ban = 1 AND status = $CHANNEL_ENABLED".exec()?
         if n > 0 {
             std.sys.Stdio.eprintln("channel #$id took $ms ms to answer and was turned off")
+            tell_admins(.Off { id, why: "The answer took ${six_places(ms * 1000)} seconds, more than the limit of $most" })?
             return .Off
         }
     }

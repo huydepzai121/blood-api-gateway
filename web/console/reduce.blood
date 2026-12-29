@@ -61,6 +61,7 @@ pub enum Ask {
     CheckinDays(i64)
     CheckedIn(bool)
     SideSaved
+    NoticeSaved
     StepStatus
     StepSetup
     StepOn
@@ -1052,6 +1053,14 @@ pub fn State.field_text(s: State, field: Field) -> str {
         .Email => s.door.email.clone(),
         .MailCode => s.door.code.clone(),
         .BindEmail => s.binding.email.clone(),
+        .NoticeEmail => s.wishes.email.clone(),
+        .NoticeWebhook => s.wishes.webhook.clone(),
+        .NoticeSecret => s.wishes.secret.clone(),
+        .NoticeBark => s.wishes.bark.clone(),
+        .NoticeGotify => s.wishes.gotify.clone(),
+        .NoticeToken => s.wishes.token.clone(),
+        .NoticePriority => s.wishes.priority.clone(),
+        .NoticeLine => s.wishes.line.clone(),
         .BindNew => s.binding.new_code.clone(),
         .BindOld => s.binding.old_code.clone(),
         .ChatDraft => s.play.draft.clone(),
@@ -1159,6 +1168,14 @@ priv fn typed(mut s: State, field: Field, move text: str, mut cmds: web.Cmds<Msg
         .Email => s.door.email = text,
         .MailCode => s.door.code = text,
         .BindEmail => s.binding.email = text,
+        .NoticeEmail => s.wishes.email = text,
+        .NoticeWebhook => s.wishes.webhook = text,
+        .NoticeSecret => s.wishes.secret = text,
+        .NoticeBark => s.wishes.bark = text,
+        .NoticeGotify => s.wishes.gotify = text,
+        .NoticeToken => s.wishes.token = text,
+        .NoticePriority => s.wishes.priority = text,
+        .NoticeLine => s.wishes.line = text,
         .BindNew => s.binding.new_code = text,
         .BindOld => s.binding.old_code = text,
         .ChatDraft => s.play.draft = text,
@@ -3497,6 +3514,18 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             s.busy = true
             send(mut s, .SavePrice(true), "POST", "/api/models/price", "{\"model_name\":${json_text(s.model_form.row_name)},\"reset\":true}", mut cmds)
         }
+        .Notice(step) => match step {
+            .Way(way) => s.wishes.way = way,
+            .LowBalance => s.wishes.low = .Some(!(s.wishes.low ?? true)),
+            .Channels => s.wishes.channels = .Some(!(s.wishes.channels ?? (s.user.role >= 100))),
+            .Upstream => s.wishes.upstream = !s.wishes.upstream,
+            .Unpriced => s.wishes.unpriced = !s.wishes.unpriced,
+            .Save => {
+                if s.wishes.busy { return false }
+                s.wishes.busy = true
+                send(mut s, .NoticeSaved, "PUT", "/api/user/setting", s.wishes.json(), mut cmds)
+            },
+        },
         .Desk(tool) => return use_tool(mut s, tool, mut cmds),
         .TestChannel(id) => {
             s.menu = .None
@@ -4284,6 +4313,7 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
         .Me => {
             if (std.json.decode<MeReply>(body) ?? MeReply {}).data is .Some(me) {
                 s.user = me.clone()
+                s.wishes = NoticeForm.of(me.setting)
                 read_side(mut s)
                 adopt_lang(mut s, mut cmds)
             }
@@ -4464,6 +4494,10 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
             } else {
                 s.proof_problem = r.message.clone()
             }
+        }
+        .NoticeSaved => {
+            s.wishes.busy = false
+            if worked(mut s, r, "Settings updated successfully", mut cmds) { send(mut s, .Me, "GET", "/api/user/self", "", mut cmds) }
         }
         .SideSaved => if worked(mut s, r, "Saved successfully", mut cmds) { s.side_off = s.side_form.clone() },
         .CheckinDays(month) => {

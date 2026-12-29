@@ -50,6 +50,8 @@ pub struct Site {
     pub turnstile_check: bool = false
     pub turnstile_site_key: str = ""
     pub checkin_enabled: bool = false
+    pub quota_remind_enabled: bool = true
+    pub quota_remind_threshold: i64 = 1000
     pub log_export_enabled: bool = true
     pub log_max_range_days: i64 = 365
     pub user_agreement_enabled: bool = false

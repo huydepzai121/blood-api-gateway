@@ -207,6 +207,8 @@ priv fn setting_problem(o: Setting) -> Option<str> {
     if o.key == "monitor_setting.channel_test_mode" && v != "scheduled_all" && v != "auto_ban_only" && v != "passive_recovery" { return .Some("Invalid parameters") }
     if o.key == "channel_affinity_setting.session_mode" && v != "off" && v != "prefer" && v != "strict" { return .Some("Invalid parameters") }
     if o.key.starts_with("kept.") { return .Some("Invalid parameters") }
+    if o.key == "fetch_setting.allowed_ports" && !ports_problem(v).is_empty() { return .Some(ports_problem(v)) }
+    if o.key == "fetch_setting.ip_list" && !ips_problem(v).is_empty() { return .Some(ips_problem(v)) }
     if o.key == "list.groups" { return groups_problem(v) }
     .None
 }
@@ -369,7 +371,7 @@ pub fn over_limit(user_id: i64, group: str) -> Option<str> needs { sql.Db, std.s
 }
 
 /// Turns the channel off when the reply shows that its account no longer works.
-pub fn ban_channel(id: i64, status: u16, reply: str) needs { sql.Db } fails { sql.Error } {
+pub fn ban_channel(id: i64, status: u16, reply: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     if status == 200 || !setting_on("AutomaticDisableChannelEnabled") { return }
     let low = std.text.ascii_lower_str(reply)
     let bad = code_in(setting("AutomaticDisableStatusCodes"), status)
@@ -377,5 +379,10 @@ pub fn ban_channel(id: i64, status: u16, reply: str) needs { sql.Db } fails { sq
         let w = std.text.ascii_lower_str(word.trim())
         if !w.is_empty() && low.contains(w) { bad = true }
     }
-    if bad { let _ = sql"UPDATE channels SET status = $CHANNEL_AUTO_OFF WHERE id = $id AND auto_ban = 1 AND status = $CHANNEL_ENABLED".exec()? }
+    if !bad { return }
+    if sql"UPDATE channels SET status = $CHANNEL_AUTO_OFF WHERE id = $id AND auto_ban = 1 AND status = $CHANNEL_ENABLED".exec()? > 0 {
+        let why = failure_text(std.bytes.of_str(reply))
+        if why.is_empty() { why = "The upstream answered with an error" }
+        tell_admins(.Off { id, why: "status_code=$status, $why" })?
+    }
 }

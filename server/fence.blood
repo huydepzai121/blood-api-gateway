@@ -1,0 +1,206 @@
+/// Which addresses the server may call when a person other than an administrator chose them: the "SSRF Protection" settings.
+/// The addresses of channels are not checked, because administrators set them and they may be local, as with Ollama.
+namespace server
+
+/// The settings, taken along to the thread that makes the calls.
+pub struct Fence {
+    on: bool = true,
+    private: bool = false,
+    /// Whether the list names what is allowed, rather than what is refused.
+    only_domains: bool = false,
+    domains: Vec<str> = [],
+    only_ips: bool = false,
+    ips: Vec<str> = [],
+    ports: str = "",
+    /// Whether the addresses behind a name are checked as well.
+    resolved: bool = true,
+}
+
+pub fn Fence.now() -> Fence needs { sql.Db } {
+    Fence {
+        on: setting_on("fetch_setting.enable_ssrf_protection"),
+        private: setting_on("fetch_setting.allow_private_ip"),
+        only_domains: setting_on("fetch_setting.domain_filter_mode"),
+        domains: words_in(setting("fetch_setting.domain_list")),
+        only_ips: setting_on("fetch_setting.ip_filter_mode"),
+        ips: words_in(setting("fetch_setting.ip_list")),
+        ports: setting("fetch_setting.allowed_ports"),
+        resolved: setting_on("fetch_setting.apply_ip_filter_for_domain"),
+    }
+}
+
+/// The entries of a list written with commas, spaces or line breaks.
+priv fn words_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in text.replace("\r", "\n").replace(",", "\n").replace(" ", "\n").replace("\t", "\n").split("\n") {
+        if !part.trim().is_empty() { out.push(part.trim().lower()) }
+    }
+    out
+}
+
+/// What is wrong with a list of ports such as `80,8000-9000`, or "".
+pub fn ports_problem(text: str) -> str {
+    for word in words_in(text) {
+        if port_range(word) is .None { return "Invalid port: $word" }
+    }
+    ""
+}
+
+priv fn port_range(word: str) -> Option<(i64, i64)> {
+    let ends = word.split("-")
+    let low = std.num.parse_i64(ends[0]) ?? return .None
+    let high = low
+    if ends.len() == 2 { high = std.num.parse_i64(ends[1]) ?? return .None }
+    if ends.len() > 2 || low < 1 || high > 65_535 || low > high { .None } else { .Some((low, high)) }
+}
+
+/// What is wrong with a list of addresses such as `10.0.0.0/8`, or "".
+pub fn ips_problem(text: str) -> str {
+    for word in words_in(text) {
+        if net_of(word) is .None { return "Invalid IP address or range: $word" }
+    }
+    ""
+}
+
+/// An address as 16 bytes, with an IPv4 address in its IPv6 form, as `::ffff:1.2.3.4` is the same machine.
+priv fn ip_bytes(text: str) -> Option<[u8; 16]> {
+    let plain = if text.starts_with("[") && text.ends_with("]") { text[1..text.len() - 1].clone() } else { text.clone() }
+    match std.sys.IpAddr.parse(plain) ?? return .None {
+        .V4(ip) => {
+            let four = ip.octets()
+            .Some([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, four[0], four[1], four[2], four[3]])
+        },
+        .V6(ip) => .Some(ip.octets()),
+    }
+}
+
+/// `1.2.3.4`, `10.0.0.0/8` or `fc00::/7` as its first address and the number of bits that count.
+priv fn net_of(text: str) -> Option<([u8; 16], u64)> {
+    let parts = text.split("/")
+    if parts.len() > 2 { return .None }
+    let .Some(ip) = ip_bytes(parts[0]) else { return .None }
+    if parts.len() == 1 { return .Some((ip, 128)) }
+    let bits = std.num.parse_u64(parts[1]) ?? return .None
+    let four = !parts[0].contains(":")
+    if bits > if four { 32 } else { 128 } { return .None }
+    .Some((ip, if four { bits + 96 } else { bits }))
+}
+
+priv fn in_net(ip: [u8; 16], net: str) -> bool {
+    let .Some((base, bits)) = net_of(net) else { return false }
+    for i in 0..16 {
+        let left = if bits > i * 8 { bits - i * 8 } else { 0 }
+        if left == 0 { return true }
+        let mask: u32 = if left >= 8 { 255 } else { 256 - (1 << (8 - left).to_u32()) }
+        if (ip[i].to_u32() & mask) != (base[i].to_u32() & mask) { return false }
+    }
+    true
+}
+
+/// Addresses that are private, reserved or for special use, from the registries of IANA.
+priv const INNER_4: [str; 15] = [
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24",
+    "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4", "255.255.255.255/32",
+]
+priv const INNER_6: [str; 9] = ["::/128", "::1/128", "64:ff9b::/96", "100::/64", "2001::/23", "2001:db8::/32", "fc00::/7", "fe80::/10", "ff00::/8"]
+
+priv fn is_inner(ip: [u8; 16]) -> bool {
+    for net in INNER_4 { if in_net(ip, net) { return true } }
+    for net in INNER_6 { if in_net(ip, net) { return true } }
+    false
+}
+
+/// Why the address may not be called, or "". `behind` is the name that led to it, if there was one.
+pub fn Fence.ip_problem(f: Fence, text: str, behind: str) -> str {
+    if !f.on { return "" }
+    let told = if behind.is_empty() { text.clone() } else { "$behind resolves to $text" }
+    let .Some(ip) = ip_bytes(text) else { return "private IP address not allowed: $told" }
+    if !f.private && is_inner(ip) { return "private IP address not allowed: $told" }
+    let listed = false
+    for net in f.ips { if in_net(ip, net) { listed = true } }
+    if f.only_ips && !listed { "ip not in whitelist: $told" } else if !f.only_ips && listed { "ip in blacklist: $told" } else { "" }
+}
+
+/// Why the host may not be called on this port, or "". The addresses behind a name are checked apart from this.
+pub fn Fence.host_problem(f: Fence, host: str, port: i64) -> str {
+    if !f.on { return "" }
+    let ranges = words_in(f.ports)
+    let open = ranges.is_empty()
+    for word in ranges { if port_range(word) is .Some((low, high)) { if port >= low && port <= high { open = true } } }
+    if !open { return "port $port is not allowed" }
+    if ip_bytes(host) is .Some(_) { return f.ip_problem(host, "") }
+    // `example.com.` is the same name.
+    let name = host.lower()
+    if name.ends_with(".") { name = name[0..name.len() - 1].clone() }
+    let listed = false
+    for d in f.domains {
+        let rest = if d.starts_with("*.") { d[2..d.len()].clone() } else { "" }
+        if name == d || (!rest.is_empty() && (name == rest || name.ends_with(".$rest"))) { listed = true }
+    }
+    if f.only_domains && !listed { "domain not in whitelist: $name" } else if !f.only_domains && listed { "domain in blacklist: $name" } else { "" }
+}
+
+/// Answers a lookup with addresses that were found and checked before, so that the name can't lead elsewhere the second time.
+priv layer Checked(found: Vec<str>): http.HostLookup {
+    fn resolve(_host: str) -> Vec<str> { found.clone() }
+}
+
+/// Makes a call that the fence allows, following a few redirects, each checked like the first address. Returns the status or what went wrong.
+pub fn fenced_call(fence: Fence, first: http.ClientRequest, address: str) -> Result<u16, str>
+    needs { http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+{
+    let next = first.clone()
+    let at = address.clone()
+    for _ in 0..6 {
+        let url = http.parse_url(at) ?? return .Err("the address is not valid")
+        let why = fence.host_problem(url.host, url.port.to_i64())
+        if !why.is_empty() { return .Err("request reject: $why") }
+        let found = http.HostLookup.resolve(url.host) ?? return .Err("no address was found for ${url.host}")
+        if fence.resolved && ip_bytes(url.host) is .None {
+            for ip in found {
+                let bad = fence.ip_problem(ip, url.host)
+                if !bad.is_empty() { return .Err("request reject: $bad") }
+            }
+        }
+        let limit = http.ClientTimeout { connect_ms: 5_000, headers_ms: 10_000, total_ms: 15_000, idle_ms: 10_000 }
+        let call = next.clone().with_timeout(limit).with_max_response_bytes(65_536)
+        let got = provide { Checked(found), http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)) } {
+            try http.Client.execute(call)
+        }
+        let reply = match got {
+            .Ok(r) => r,
+            .Err(_) => return .Err("the connection failed"),
+        }
+        if !http.is_redirect(reply.status) { return .Ok(reply.status) }
+        let to = reply.headers.get("location") ?? return .Ok(reply.status)
+        let more = http.redirect_next_request(reply.status, url.scheme, url.host, url.port, to, next.clone()) ?? return .Err("bad redirect")
+        let .Some(onward) = more else { return .Ok(reply.status) }
+        at = onward.url.clone()
+        next = onward
+    }
+    .Err("too many redirects")
+}
+
+test "private addresses are refused in all their forms" {
+    let f = Fence { ports: "80,443,8000-8010" }
+    for ip in ["127.0.0.1", "10.1.2.3", "172.31.0.1", "192.168.1.1", "169.254.169.254", "100.100.0.1", "0.0.0.0", "::1", "::ffff:127.0.0.1", "fd00::1", "fe80::1", "64:ff9b::7f00:1"] {
+        assert f.ip_problem(ip, "") == "private IP address not allowed: $ip"
+    }
+    for ip in ["8.8.8.8", "172.32.0.1", "100.128.0.1", "2606:4700::1111", "::ffff:8.8.8.8"] { assert f.ip_problem(ip, "") == "" }
+    assert f.host_problem("[::1]", 80) != ""
+    assert f.host_problem("example.com", 8005) == ""
+    assert f.host_problem("example.com", 8011) == "port 8011 is not allowed"
+    assert f.ip_problem("10.0.0.1", "a.test") == "private IP address not allowed: a.test resolves to 10.0.0.1"
+}
+
+test "lists of domains and addresses" {
+    let f = Fence { domains: words_in("bad.com\n*.evil.org"), ips: words_in("8.8.8.0/24, 1.1.1.1") }
+    assert f.host_problem("BAD.com.", 443) == "domain in blacklist: bad.com"
+    assert f.host_problem("a.bad.com", 443) == ""
+    assert f.host_problem("x.evil.org", 443) != "" && f.host_problem("evil.org", 443) != "" && f.host_problem("notevil.org", 443) == ""
+    assert f.ip_problem("8.8.8.8", "") == "ip in blacklist: 8.8.8.8" && f.ip_problem("8.8.9.8", "") == "" && f.ip_problem("1.1.1.1", "") != ""
+    let only = Fence { only_domains: true, domains: ["good.com"], only_ips: true, ips: ["9.9.9.9"], private: true }
+    assert only.host_problem("good.com", 1) == "" && only.host_problem("other.com", 1) == "domain not in whitelist: other.com"
+    assert only.ip_problem("9.9.9.9", "") == "" && only.ip_problem("127.0.0.1", "") == "ip not in whitelist: 127.0.0.1"
+    assert ports_problem("80, 90-80") != "" && ports_problem("80,8000-9000") == "" && ips_problem("10.0.0.0/33") != "" && ips_problem("::/0\n1.2.3.4") == ""
+}

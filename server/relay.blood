@@ -372,7 +372,7 @@ pub fn plan_relay(req: http.Request, asked_path: str, request_id: str) -> Planne
         return .Refuse(relay_refusal(way, 404, "model_not_found", "Model $model is not configured for any group available to this request", request_id))
     }
     let price = price_in_force(model)
-    if price.is_none() && option_value("SelfUseModeEnabled", "false") != "true" {
+    if price.is_none() && option_value("SelfUseModeEnabled", "false") != "true" && !user.wishes().accept_unset_model_ratio_model {
         return .Refuse(relay_refusal(way, 500, "model_price_error", "Model $model has no price. Turn on self-use mode or set one.", request_id))
     }
     let prompt_guess = guess_prompt(body)
@@ -607,7 +607,7 @@ pub fn settle(f: Flight) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let content = if ok { "" } else { "The upstream answered with status ${f.status}" }
     let at = now_s()
     let keep = !ok || setting_on("LogConsumeEnabled")
-    let _ = sql.tx_write<i64>({ mut tx: sql.Tx =>
+    let used_more = sql.tx_write<i64>({ mut tx: sql.Tx =>
         let moved = f.hold.settle(mut tx, f.token.user_id, f.token.id, quota, f.request_id, at)?
         let other = "$head${f.hold.about(moved)}$tail"
         if ok { let _ = tx.exec(sql"UPDATE relay_hits SET ok = 1 WHERE id = (SELECT max(id) FROM relay_hits WHERE user_id = ${f.token.user_id} AND NOT ok)")? }
@@ -616,8 +616,9 @@ pub fn settle(f: Flight) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
             let _ = tx.exec(sql"UPDATE users SET used_quota = used_quota + $quota, request_count = request_count + 1 WHERE id = ${f.token.user_id}")?
             let _ = tx.exec(sql"UPDATE channels SET used_quota = used_quota + $quota WHERE id = ${f.channel_id}")?
         }
-        0
+        moved
     })?
+    if quota > 0 { remind_low(f.token.user_id, f.hold, used_more)? }
     record_health(f, usage.completion, ended)?
 }
 

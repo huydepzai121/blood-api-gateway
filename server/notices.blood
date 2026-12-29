@@ -1,0 +1,275 @@
+/// Notices to people about their account and to administrators about channels, by e-mail, webhook, Bark or Gotify.
+///
+/// Like mails, notices wait in a table until the keeper takes them out, and a thread of its own delivers them.
+namespace server
+
+/// How somebody wants to be told, kept with their other choices.
+@derive(std.Json)
+pub struct NoticeWishes {
+    pub notify_type: str = "",
+    pub quota_warning_threshold: f64 = 0.0,
+    pub quota_warning_enabled: Option<bool> = .None,
+    pub webhook_url: str = "",
+    pub webhook_secret: str = "",
+    pub notification_email: str = "",
+    pub bark_url: str = "",
+    pub gotify_url: str = "",
+    pub gotify_token: str = "",
+    pub gotify_priority: i64 = 0,
+    pub upstream_model_update_notify_enabled: Option<bool> = .None,
+    pub channel_notify_enabled: Option<bool> = .None,
+    pub accept_unset_model_ratio_model: bool = false,
+    pub language: str = "",
+}
+
+pub fn User.wishes(u: User) -> NoticeWishes { std.json.decode<NoticeWishes>(u.setting) ?? NoticeWishes {} }
+
+priv fn is_web(url: str) -> bool { url.starts_with("https://") || url.starts_with("http://") }
+
+priv fn is_url(url: str) -> bool { url.len() <= 2000 && (try http.parse_url(url)).is_ok() }
+
+priv fn kept(on: bool, value: str) -> str { if on && !value.is_empty() { jstr(value) } else { "null" } }
+
+/// `PUT /api/user/setting`: how to be told, and about what. Only the chosen way is kept.
+pub fn save_wishes(me: User, req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let f = std.json.decode_bytes<NoticeWishes>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    let way = f.notify_type.clone()
+    if f.quota_warning_threshold < 0.0 { return refuse("Reminder threshold cannot be negative") }
+    match way {
+        "email" => if !f.notification_email.is_empty() && !is_address(f.notification_email.trim()) { return refuse("Invalid email address") },
+        "webhook" => {
+            if f.webhook_url.is_empty() { return refuse("Webhook URL cannot be empty") }
+            if !is_url(f.webhook_url) || f.webhook_secret.len() > 1000 { return refuse("Invalid Webhook URL") }
+        },
+        "bark" => {
+            if f.bark_url.is_empty() { return refuse("Bark push URL cannot be empty") }
+            if !is_web(f.bark_url) { return refuse("URL must start with http:// or https://") }
+            if !is_url(bark_address(f.bark_url, "", "")) { return refuse("Invalid Bark push URL") }
+        },
+        "gotify" => {
+            if f.gotify_url.is_empty() { return refuse("Gotify server URL cannot be empty") }
+            if f.gotify_token.is_empty() { return refuse("Gotify token cannot be empty") }
+            if !is_web(f.gotify_url) { return refuse("URL must start with http:// or https://") }
+            if !is_url(f.gotify_url) || f.gotify_token.len() > 1000 { return refuse("Invalid Gotify server URL") }
+        },
+        _ => return refuse("Invalid warning type"),
+    }
+    // A null takes the field out of what is kept.
+    let patch = "{\"notify_type\":${jstr(way)},\"quota_warning_threshold\":${jnum(f.quota_warning_threshold)},\"accept_unset_model_ratio_model\":${f.accept_unset_model_ratio_model},"
+    patch.push("\"webhook_url\":${kept(way == "webhook", f.webhook_url)},\"webhook_secret\":${kept(way == "webhook", f.webhook_secret)},")
+    patch.push("\"notification_email\":${kept(way == "email", f.notification_email.trim().clone())},\"bark_url\":${kept(way == "bark", f.bark_url)},")
+    patch.push("\"gotify_url\":${kept(way == "gotify", f.gotify_url)},\"gotify_token\":${kept(way == "gotify", f.gotify_token)},")
+    let priority: i64 = if way != "gotify" { 0 } else if f.gotify_priority < 0 || f.gotify_priority > 10 { 5 } else { f.gotify_priority }
+    patch.push("\"gotify_priority\":$priority")
+    if f.quota_warning_enabled is .Some(on) { patch.push(",\"quota_warning_enabled\":$on") }
+    if me.role >= ROLE_ADMIN {
+        if f.upstream_model_update_notify_enabled is .Some(on) { patch.push(",\"upstream_model_update_notify_enabled\":$on") }
+        if f.channel_notify_enabled is .Some(on) { patch.push(",\"channel_notify_enabled\":$on") }
+    }
+    patch.push("}")
+    let _ = sql"UPDATE users SET setting = json_patch(CASE WHEN setting = '' THEN '{}' ELSE setting END, $patch) WHERE id = ${me.id}".exec()?
+    json_reply(200, "{\"data\":null,\"message\":\"Settings updated\",\"success\":true}")
+}
+
+// ── Sending ──────────────────────────────────────────────────────────────────
+
+priv struct Notice {
+    /// What it is about, such as `quota_exceed`. The webhook gets it, and it limits how often somebody is told the same.
+    kind: str,
+    title: str,
+    text: str,
+    /// The text as HTML, for a mail.
+    html: str,
+    /// The changing parts as a JSON list, for a webhook.
+    values: str = "",
+    /// Whether to tell again at the next chance when it can't be delivered.
+    again: bool = false,
+}
+
+/// Nobody is told the same thing more often than this in ten minutes.
+priv const NOTICE_LIMIT: i64 = 2
+priv const NOTICE_SPAN: i64 = 600
+
+priv fn may_tell(user_id: i64, kind: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_s()
+    let _ = sql"DELETE FROM notice_counts WHERE since <= ${now - NOTICE_SPAN}".exec()?
+    let _ = sql"INSERT INTO notice_counts(user_id, kind, since, n) VALUES($user_id, $kind, $now, 1) ON CONFLICT(user_id, kind) DO UPDATE SET n = n + 1".exec()?
+    sql"SELECT n FROM notice_counts WHERE user_id = $user_id AND kind = $kind".scalar<i64>()? <= NOTICE_LIMIT
+}
+
+priv fn tell(u: User, w: NoticeWishes, n: Notice) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if !may_tell(u.id, n.kind)? { return }
+    let url = ""
+    let body = ""
+    let secret = ""
+    match w.notify_type {
+        "webhook" => {
+            url = w.webhook_url.clone()
+            secret = w.webhook_secret.clone()
+            let values = if n.values.is_empty() { "" } else { "\"values\":${n.values}," }
+            body = "{\"type\":${jstr(n.kind)},\"title\":${jstr(n.title)},\"content\":${jstr(n.text)},$values\"timestamp\":${now_s()}}"
+        },
+        "bark" => url = bark_address(w.bark_url, n.title, n.text),
+        "gotify" => {
+            if w.gotify_token.is_empty() { return }
+            url = "${if w.gotify_url.ends_with("/") { w.gotify_url[0..w.gotify_url.len() - 1].clone() } else { w.gotify_url.clone() }}/message?token=${percent(w.gotify_token)}"
+            body = "{\"title\":${jstr(n.title)},\"message\":${jstr(n.text)},\"priority\":${w.gotify_priority}}"
+        },
+        _ => {
+            let to = if w.notification_email.is_empty() { u.email.clone() } else { w.notification_email.clone() }
+            if !to.is_empty() && mail_is_set() { put_mail(to, n.title, n.html)? }
+            return
+        },
+    }
+    if url.is_empty() { return }
+    let _ = sql"INSERT INTO notices(user_id, url, body, secret, again) VALUES(${u.id}, $url, $body, $secret, ${n.again})".exec()?
+}
+
+priv fn bark_address(url: str, title: str, text: str) -> str { url.replace("{{title}}", percent(title)).replace("{{content}}", percent(text)) }
+
+// ── Low balance ──────────────────────────────────────────────────────────────
+
+/// The balance below which somebody is reminded, or nothing when they are not.
+priv fn NoticeWishes.threshold(w: NoticeWishes) -> Option<f64> needs { sql.Db } {
+    if !setting_on("QuotaRemindEnabled") || !(w.quota_warning_enabled ?? true) { return .None }
+    .Some(if w.quota_warning_threshold > 0.0 { w.quota_warning_threshold } else { setting_int("QuotaRemindThreshold").to_f64() })
+}
+
+priv fn low_notice(way: str, lang: str, title: str, left: i64) -> Notice needs { sql.Db } {
+    let sum = dollars(std.num.max(left, 0))
+    let base = setting("ServerAddress").trim().clone()
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    let link = "$base/wallet"
+    let plain = in_lang(lang, "$title. Your remaining quota is $sum. Please top up soon.", "$title，当前剩余额度为 $sum，请及时充值。", "$title，目前剩餘額度為 $sum，請及時儲值。")
+    if way == "bark" { plain = in_lang(lang, "$title, remaining quota: $sum. Please top up soon", "$title，剩余额度：$sum，请及时充值", "$title，剩餘額度：$sum，請及時儲值") }
+    let to = html_text(link)
+    let html = in_lang(lang, "$title. Your remaining quota is $sum. Top up soon to keep using the service.<br/>Top-up link: <a href='$to'>$to</a>",
+        "$title，当前剩余额度为 $sum，为了不影响您的使用，请及时充值。<br/>充值链接：<a href='$to'>$to</a>",
+        "$title，目前剩餘額度為 $sum，為了不影響您的使用，請及時儲值。<br/>儲值連結：<a href='$to'>$to</a>")
+    let text = if way == "webhook" { html.clone() } else { plain }
+    Notice { kind: "quota_exceed", title: title.clone(), text, html, values: jlist([jstr(title), jstr(sum), jstr(link), jstr(link)]) }
+}
+
+/// Reminds whoever paid for a finished request when it took the balance, or what a plan has left, below their line. `moved` is what `Hold.settle` returned.
+pub fn remind_low(user_id: i64, hold: Hold, moved: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(u) = User.find(user_id) else { return }
+    let w = u.wishes()
+    let .Some(line) = w.threshold() else { return }
+    if hold.sub_id > 0 {
+        let before = hold.total - (hold.used - hold.taken)
+        let after = hold.total - (hold.used + moved)
+        if hold.total <= 0 || before.to_f64() < line || after.to_f64() >= line { return }
+        let title = in_lang(w.language, "Your subscription quota is running low", "您的订阅额度即将用尽", "您的訂閱額度即將用盡")
+        return tell(u, w, low_notice(w.notify_type, w.language, title, after))?
+    }
+    // What is set aside for requests still running is not spent yet.
+    let kept = sql"SELECT COALESCE(sum(amount), 0) FROM holds WHERE user_id = $user_id AND sub_id = 0".scalar<i64>()?
+    let left = u.quota + kept
+    if left.to_f64() >= line { return }
+    // Once for each time the balance falls below the line.
+    if sql"UPDATE users SET reminded = 1 WHERE id = $user_id AND reminded = 0".exec()? == 0 { return }
+    let title = in_lang(w.language, "Your quota is running low", "您的额度即将用尽", "您的額度即將用盡")
+    let n = low_notice(w.notify_type, w.language, title, left)
+    n.again = true
+    tell(u, w, n)?
+}
+
+/// Forgets the reminders of those whose balance is above their line again. Runs once a second.
+pub fn rearm_reminders() needs { sql.Db } fails { sql.Error } {
+    let line = setting_int("QuotaRemindThreshold")
+    let _ = sql"UPDATE users SET reminded = 0 WHERE reminded = 1 AND quota + (SELECT COALESCE(sum(amount), 0) FROM holds WHERE user_id = users.id AND sub_id = 0) >= COALESCE(NULLIF(json_extract(CASE WHEN setting = '' THEN '{}' ELSE setting END, '$$.quota_warning_threshold'), 0), $line)".exec()?
+}
+
+// ── Channels ─────────────────────────────────────────────────────────────────
+
+pub enum ChannelNews { Off { id: i64, why: str }, On(i64), Tested }
+
+/// Tells the administrators who want to know. Unless they chose, the root user does and others don't.
+pub fn tell_admins(news: ChannelNews) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let id = match news { .Off { id, .. } => id, .On(id) => id, .Tested => 0 }
+    let name = sql"SELECT name FROM channels WHERE id = $id".scalar_opt<str>()? ?? ""
+    for admin in sql"SELECT id FROM users WHERE status = 1 AND role >= $ROLE_ADMIN ORDER BY id".query_as<AdminRow>()? {
+        let .Some(u) = User.find(admin.id) else { continue }
+        let w = u.wishes()
+        if !(w.channel_notify_enabled ?? (u.role == ROLE_ROOT)) { continue }
+        let l = w.language.clone()
+        let (kind, title, text): (str, str, str) = match news {
+            .Off { why, .. } => {
+                let t = in_lang(l, "Channel \"$name\" (#$id) has been disabled", "通道「$name」（#$id）已被禁用", "管道「$name」（#$id）已被停用")
+                ("channel_update_${id}_$CHANNEL_AUTO_OFF", t.clone(), in_lang(l, "$t. Reason: $why", "$t，原因：$why", "$t，原因：$why"))
+            },
+            .On(_) => {
+                let t = in_lang(l, "Channel \"$name\" (#$id) has been enabled", "通道「$name」（#$id）已被启用", "管道「$name」（#$id）已被啟用")
+                ("channel_update_${id}_$CHANNEL_ENABLED", t.clone(), t)
+            },
+            .Tested => ("channel_test", in_lang(l, "Channel test completed", "通道测试完成", "管道測試完成"), in_lang(l, "All channel tests have completed", "所有通道测试已完成", "所有管道測試已完成")),
+        }
+        tell(u, w, Notice { kind, title, html: html_text(text), text })?
+    }
+}
+
+@derive(sql.Row)
+priv struct AdminRow { id: i64 }
+
+// ── Delivery ─────────────────────────────────────────────────────────────────
+
+/// A notice on its way to an address that somebody chose, with the settings at that time.
+pub struct Post { user_id: i64, url: str, body: str, secret: str, again: bool, fence: Fence }
+
+@derive(sql.Row)
+priv struct PostRow { id: i64, user_id: i64, url: str, body: str, secret: str, again: bool }
+
+/// Takes the waiting notices out of the table.
+pub fn take_posts() -> Vec<Post> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Post> = []
+    for r in sql"SELECT id, user_id, url, body, secret, again FROM notices ORDER BY id LIMIT 50".query_as<PostRow>()? {
+        let _ = sql"DELETE FROM notices WHERE id = ${r.id}".exec()?
+        out.push(Post { user_id: r.user_id, url: r.url, body: r.body, secret: r.secret, again: r.again, fence: Fence.now() })
+    }
+    out
+}
+
+/// Delivers the notices one after another until the server stops.
+pub fn run_posts(box: std.sync.Shared<std.sync.Mutex<Outbox>>)
+    needs { http.HostLookup, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks }
+{
+    try {
+        while true {
+            let next = std.sync.Shared.with_mutex(box, { mut b => (try b.posts.remove(0)).ok() })
+            let .Some(p) = move next else {
+                std.tasks.sleep(std.time.millis(300))?
+                continue
+            }
+            let why = match p.request() {
+                .Some(call) => match fenced_call(p.fence, call, p.url) {
+                    .Ok(status) => if status >= 200 && status < 300 { "" } else { "the answer had status $status" },
+                    .Err(why) => why.clone(),
+                },
+                .None => "the address or the secret has characters that can't be sent",
+            }
+            if why.is_empty() { continue }
+            // The address may hold a key, so it stays out of the log.
+            std.sys.Stdio.eprintln("a notice for user ${p.user_id} was not delivered: $why")
+            if p.again { std.sync.Shared.with_mutex(box, { mut b => b.missed.push(p.user_id) }) }
+        }
+    } catch { std.tasks.Cancelled => {} }
+}
+
+priv fn Post.request(p: Post) -> Option<http.ClientRequest> {
+    if p.body.is_empty() { return .Some(http.ClientRequest.get(p.url).with_header("User-Agent", "OneAPI-Bark-Notify/1.0") ?? return .None) }
+    let call = http.ClientRequest.post(p.url).with_json_body(p.body)
+    if !p.secret.is_empty() { call = call.with_header("X-Webhook-Signature", body_signature(p.secret, p.body)) ?? return .None }
+    .Some(call)
+}
+
+priv fn body_signature(secret: str, body: str) -> str { std.enc.hex_32(std.crypto.hmac_sha256(std.bytes.of_str(secret), std.bytes.of_str(body))) }
+
+/// Lets those be reminded again whose reminder got lost.
+pub fn forget_reminders(users: [i64]) needs { sql.Db } fails { sql.Error } {
+    for id in users { let _ = sql"UPDATE users SET reminded = 0 WHERE id = $id".exec()? }
+}
+
+test "signatures and addresses of notices" {
+    assert body_signature("key", "The quick brown fox jumps over the lazy dog") == "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+    assert bark_address("https://api.day.app/k/{{title}}/{{content}}", "Low quota", "a/b & c") == "https://api.day.app/k/Low%20quota/a%2Fb%20%26%20c"
+}

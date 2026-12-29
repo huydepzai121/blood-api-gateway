@@ -52,6 +52,8 @@ pub fn main() -> u8 {
                             defer std.tasks.Task.cancel(move beat)
                             let post = fork { run_mail(outbox, resend) }
                             defer std.tasks.Task.cancel(move post)
+                            let bell = fork { run_posts(outbox) }
+                            defer std.tasks.Task.cancel(move bell)
                             http.serve_exchange(port.to_u16(), options)?
                         }
                     }

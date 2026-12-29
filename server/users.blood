@@ -204,6 +204,7 @@ pub fn delete_user(me: User, id: i64, req: http.Request) -> http.Response needs 
         let _ = tx.exec(sql"DELETE FROM two_step_setups WHERE user_id = $id")?
         let _ = tx.exec(sql"DELETE FROM checkins WHERE user_id = $id")?
         let _ = tx.exec(sql"DELETE FROM login_flows WHERE user_id = $id")?
+        let _ = tx.exec(sql"DELETE FROM notices WHERE user_id = $id")?
         let _ = tx.exec(sql"DELETE FROM users WHERE id = $id")?
         0
     })?

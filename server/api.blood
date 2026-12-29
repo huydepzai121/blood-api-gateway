@@ -100,6 +100,7 @@ priv fn respond(req: http.Request, path: str, web_dir: str, started: i64, rid: s
         "POST /api/token" => return add_token(user, req)?,
         "PUT /api/token" => return update_token(user, req, !query_value(query, "status_only").is_empty())?,
         "GET /api/log/self" => return if too_long(query) is .Some(why) { refuse(why) } else { list_logs(query, .Some(user.id))? },
+        "PUT /api/user/setting" => return save_wishes(user, req)?,
         "PUT /api/user/self" => return update_self(user, req)?,
         "POST /api/oauth/email/bind/start" => return start_binding(user, req)?,
         "POST /api/oauth/email/bind/resend" => return resend_binding(user, req)?,
@@ -287,7 +288,7 @@ priv fn chats_of(presets: str) -> str {
 }
 
 /// Settings this version cannot change yet, at New API's defaults.
-priv const STATUS_DEFAULTS: str = "\"custom_currency_exchange_rate\":1,\"custom_currency_symbol\":\"¤\",\"default_use_auto_group\":false,\"enable_batch_update\":false,\"enable_drawing\":true,\"enable_task\":true,\"mj_notify_enabled\":false,\"passkey_allow_insecure\":false,\"passkey_attachment\":\"\",\"passkey_display_name\":\"New API\",\"passkey_rp_id\":\"localhost\",\"passkey_rp_ids\":[\"localhost\"],\"passkey_user_verification\":\"preferred\",\"quota_remind_enabled\":true,\"quota_remind_threshold\":1000,\"telegram_bot_name\":\"\",\"telegram_oauth_configured\":false,\"wechat_qrcode\":\"\""
+priv const STATUS_DEFAULTS: str = "\"custom_currency_exchange_rate\":1,\"custom_currency_symbol\":\"¤\",\"default_use_auto_group\":false,\"enable_batch_update\":false,\"enable_drawing\":true,\"enable_task\":true,\"mj_notify_enabled\":false,\"passkey_allow_insecure\":false,\"passkey_attachment\":\"\",\"passkey_display_name\":\"New API\",\"passkey_rp_id\":\"localhost\",\"passkey_rp_ids\":[\"localhost\"],\"passkey_user_verification\":\"preferred\",\"telegram_bot_name\":\"\",\"telegram_oauth_configured\":false,\"wechat_qrcode\":\"\""
 
 /// A list setting as JSON, or an empty list while its switch is off.
 priv fn shown_list(key: str, on: str) -> str needs { sql.Db } { if setting_on(on) { setting(key) } else { "[]" } }
@@ -306,6 +307,7 @@ priv fn status(started: i64) -> http.Response needs { sql.Db } {
     out.push("\"password_register_enabled\":${setting_on("PasswordRegisterEnabled")},\"password_login_encryption_enabled\":false,")
     out.push("\"email_verification\":${setting_on("EmailVerificationEnabled")},\"turnstile_check\":${setting_on("TurnstileCheckEnabled")},\"turnstile_site_key\":${jstr(setting("TurnstileSiteKey"))},\"github_oauth\":${setting_on("GitHubOAuthEnabled")},\"github_client_id\":${jstr(setting("GitHubClientId"))},\"discord_oauth\":${setting_on("discord.enabled")},\"discord_client_id\":${jstr(setting("discord.client_id"))},")
     out.push("\"linuxdo_oauth\":${setting_on("LinuxDOOAuthEnabled")},\"linuxdo_client_id\":${jstr(setting("LinuxDOClientId"))},\"linuxdo_minimum_trust_level\":${setting_int("LinuxDOMinimumTrustLevel")},\"oidc_enabled\":${setting_on("oidc.enabled")},\"oidc_client_id\":${jstr(setting("oidc.client_id"))},\"oidc_authorization_endpoint\":${jstr(setting("oidc.authorization_endpoint"))},\"oidc_display_name\":${jstr(oidc_name())},\"telegram_oauth\":false,\"wechat_login\":false,\"passkey_login\":false,")
+    out.push("\"quota_remind_enabled\":${setting_on("QuotaRemindEnabled")},\"quota_remind_threshold\":${setting_int("QuotaRemindThreshold")},")
     out.push("\"checkin_enabled\":${setting_on("checkin_setting.enabled")},\"default_collapse_sidebar\":${setting_on("DefaultCollapseSidebar")},")
     out.push("\"user_agreement_enabled\":${!setting("legal.user_agreement").trim().is_empty()},\"privacy_policy_enabled\":${!setting("legal.privacy_policy").trim().is_empty()},\"HeaderNavModules\":\"\",\"SidebarModulesAdmin\":\"\",")
     out.push("\"announcements_enabled\":${setting_on("console_setting.announcements_enabled")},\"announcements\":${shown_list("list.announcements", "console_setting.announcements_enabled")},")

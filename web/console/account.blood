@@ -1262,12 +1262,15 @@ priv fn profile_stat(icon_class: str, icon_name: str, label: str, value: str, hi
     }
 }
 
-/// This version sends no notifications, so nothing here can be saved yet.
 priv fn profile_settings(s: State, mut v: web.View<Msg>) {
+    let n = s.wishes
+    let admin = s.is_admin()
+    let any = s.site.quota_remind_enabled || admin
     v.div { v =>
         v.class(PANEL)
         v.attr("data-slot", "card")
         v.attr("data-size", "default")
+        v.attr("id", "profile-settings")
         v.div { v =>
             v.class(PANEL_HEAD)
             v.attr("data-slot", "card-header")
@@ -1279,67 +1282,100 @@ priv fn profile_settings(s: State, mut v: web.View<Msg>) {
             v.class(PANEL_BODY)
             v.attr("data-slot", "card-content")
             box(mut v, "space-y-4 sm:space-y-6") { v =>
-                box(mut v, "space-y-2.5") { v =>
-                    v.label { v =>
-                        v.class(LABEL_LINE)
-                        v.attr("data-slot", "label")
-                        v.text("Notification Method")
-                    }
-                    v.div { v =>
-                        v.class(METHOD_GROUP)
-                        v.attr("role", "group")
-                        v.attr("aria-label", "Notification Method")
-                        v.attr("data-slot", "toggle-group")
-                        v.attr("data-variant", "outline")
-                        v.attr("data-size", "lg")
-                        v.attr("data-spacing", "2")
-                        v.attr("style", "--gap: 2;")
-                        method_item("mail", "Email", true, mut v)
-                        method_item("webhook", "Webhook", false, mut v)
-                        method_item("bell", "Bark", false, mut v)
-                        method_item("server", "Gotify", false, mut v)
-                    }
+                if !any {
+                    leaf(mut v, "p", "text-muted-foreground text-sm", "No notifications are available to you right now")
                 }
-                box(mut v, "space-y-1.5") { v =>
-                    v.label { v =>
-                        v.class(LABEL_LINE)
-                        v.attr("data-slot", "label")
-                        v.attr("for", "notifyEmail")
-                        v.text("Notification Email")
-                    }
-                    v.input { v =>
-                        v.class(SETTING_INPUT)
-                        v.attr("id", "notifyEmail")
-                        v.attr("type", "email")
-                        v.attr("readonly", "")
-                        v.attr("placeholder", "Leave empty to use account email")
-                        v.attr("data-slot", "input")
-                    }
-                }
-                box(mut v, "space-y-2.5") { v =>
-                    leaf(mut v, "h4", "text-sm font-medium", "Notifications to receive")
-                    box(mut v, "bg-muted/20 min-w-0 space-y-3 rounded-xl border px-3 py-2.5") { v =>
-                        setting_switch("Low balance reminder", "Remind me once when my balance drops below the threshold", true, mut v)
-                        box(mut v, "border-border/70 ml-2 min-w-0 border-l pl-3 space-y-1.5 pb-1") { v =>
-                            v.label { v =>
-                                v.class(LABEL_LINE)
-                                v.attr("data-slot", "label")
-                                v.attr("for", "threshold")
-                                v.text("Reminder threshold (USD)")
-                            }
-                            v.input { v =>
-                                v.class(SETTING_INPUT)
-                                v.attr("id", "threshold")
-                                v.attr("type", "text")
-                                v.attr("readonly", "")
-                                v.attr("placeholder", "0.002")
-                                v.attr("data-slot", "input")
-                            }
-                            leaf(mut v, "p", "text-muted-foreground text-xs", "Leave empty to use the site default ($$0.002)")
+                if any {
+                    box(mut v, "space-y-2.5") { v =>
+                        v.label { v =>
+                            v.class(LABEL_LINE)
+                            v.attr("data-slot", "label")
+                            v.text("Notification Method")
                         }
-                        if s.is_admin() {
-                            setting_switch("Channel notifications", "When a channel is disabled or re-enabled automatically, or a test of all channels finishes", true, mut v)
-                            setting_switch("Upstream Model Updates", "Only available for admins. When enabled, you will receive a summary notification via your selected method when the scheduled model check detects upstream model changes or check failures.", false, mut v)
+                        v.div { v =>
+                            v.class(METHOD_GROUP)
+                            v.attr("role", "group")
+                            v.attr("aria-label", "Notification Method")
+                            v.attr("data-slot", "toggle-group")
+                            v.attr("data-variant", "outline")
+                            v.attr("data-size", "lg")
+                            v.attr("data-spacing", "2")
+                            v.attr("style", "--gap: 2;")
+                            method_item("mail", "Email", .Email, n.way, mut v)
+                            method_item("webhook", "Webhook", .Webhook, n.way, mut v)
+                            method_item("bell", "Bark", .Bark, n.way, mut v)
+                            method_item("server", "Gotify", .Gotify, n.way, mut v)
+                        }
+                    }
+                    if n.way == .Email {
+                        notice_field(s, "notifyEmail", "Notification Email", "email", "Leave empty to use account email", .NoticeEmail, "", mut v)
+                    }
+                    if n.way == .Webhook {
+                        notice_field(s, "webhookUrl", "Webhook URL", "url", "https://example.com/webhook", .NoticeWebhook, "", mut v)
+                        notice_secret(s, "webhookSecret", "Webhook Secret", "Enter secret key", .NoticeSecret, "", mut v)
+                    }
+                    if n.way == .Bark {
+                        notice_field(s, "barkUrl", "Bark Push URL", "url", "https://api.day.app/yourkey/{{title}}/{{content}}", .NoticeBark, "bark", mut v)
+                    }
+                    if n.way == .Gotify {
+                        notice_field(s, "gotifyUrl", "Gotify Server URL", "url", "https://gotify.example.com", .NoticeGotify, "Enter the full URL of your Gotify server", mut v)
+                        notice_secret(s, "gotifyToken", "Gotify Application Token", "Enter application token", .NoticeToken, "Token obtained from your Gotify application", mut v)
+                        notice_field(s, "gotifyPriority", "Message Priority", "number", "5", .NoticePriority, "Priority level from 0 (lowest) to 10 (highest), default is 5", mut v)
+                        box(mut v, "bg-muted/50 rounded-lg border p-3 sm:p-4") { v =>
+                            leaf(mut v, "h5", "mb-1.5 text-sm font-medium sm:mb-2", "Setup Instructions")
+                            v.ol { v =>
+                                v.class("text-muted-foreground space-y-1 text-xs")
+                                leaf(mut v, "li", "", "1. Create an application in your Gotify server")
+                                leaf(mut v, "li", "", "2. Copy the application token")
+                                leaf(mut v, "li", "", "3. Enter your Gotify server URL and token above")
+                            }
+                            v.p { v =>
+                                v.class("text-muted-foreground mt-3 text-xs")
+                                v.text("Learn more:")
+                                v.text(" ")
+                                v.el("a") { v =>
+                                    v.class("text-primary underline underline-offset-4")
+                                    v.attr("href", "https://gotify.net/")
+                                    v.attr("target", "_blank")
+                                    v.attr("rel", "noopener noreferrer")
+                                    v.text("Gotify Documentation")
+                                }
+                            }
+                        }
+                    }
+                    box(mut v, "space-y-2.5") { v =>
+                        leaf(mut v, "h4", "text-sm font-medium", "Notifications to receive")
+                        box(mut v, "bg-muted/20 min-w-0 space-y-3 rounded-xl border px-3 py-2.5") { v =>
+                            if s.site.quota_remind_enabled {
+                                setting_switch("Low balance reminder", "Remind me once when my balance drops below the threshold", n.low ?? true, .Notice(.LowBalance), mut v)
+                            }
+                            if s.site.quota_remind_enabled && (n.low ?? true) {
+                                let usual = dollars(s.site.quota_remind_threshold, 6)
+                                box(mut v, "border-border/70 ml-2 min-w-0 border-l pl-3 space-y-1.5 pb-1") { v =>
+                                    v.label { v =>
+                                        v.class(LABEL_LINE)
+                                        v.attr("data-slot", "label")
+                                        v.attr("for", "threshold")
+                                        v.text(s.say("{{name}} (USD)", [("name", s.tr("Reminder threshold"))]))
+                                    }
+                                    v.input { v =>
+                                        v.class(SETTING_INPUT)
+                                        v.attr("id", "threshold")
+                                        v.attr("type", "number")
+                                        v.attr("min", "0")
+                                        v.attr("step", "0.000001")
+                                        v.attr("placeholder", usual)
+                                        v.attr("data-slot", "input")
+                                        v.prop_str("value", s.field_text(.NoticeLine))
+                                        v.on_input(.Type(.NoticeLine))
+                                    }
+                                    leaf(mut v, "p", "text-muted-foreground text-xs", s.say("Leave empty to use the site default ({{amount}})", [("amount", "$$$usual")]))
+                                }
+                            }
+                            if admin {
+                                setting_switch("Channel notifications", "When a channel is disabled or re-enabled automatically, or a test of all channels finishes", n.channels ?? (s.user.role >= 100), .Notice(.Channels), mut v)
+                                setting_switch("Upstream Model Updates", "Only available for admins. When enabled, you will receive a summary notification via your selected method when the scheduled model check detects upstream model changes or check failures.", n.upstream, .Notice(.Upstream), mut v)
+                            }
                         }
                     }
                 }
@@ -1358,7 +1394,7 @@ priv fn profile_settings(s: State, mut v: web.View<Msg>) {
                             }
                             leaf(mut v, "p", "text-muted-foreground text-xs sm:text-sm", "Allow using models without price configuration")
                         }
-                        switch(false, "Accept Unpriced Models", .Unavailable, mut v)
+                        switch(n.unpriced, "Accept Unpriced Models", .Notice(.Unpriced), mut v)
                     }
                 }
                 box(mut v, "flex justify-end") { v =>
@@ -1366,8 +1402,12 @@ priv fn profile_settings(s: State, mut v: web.View<Msg>) {
                         v.class(BTN_PRIMARY)
                         v.attr("type", "button")
                         v.attr("data-slot", "button")
-                        v.on_click(.Unavailable)
-                        v.text("Save Settings")
+                        v.disabled(n.busy)
+                        v.on_click(.Notice(.Save))
+                        if n.busy {
+                            icon(mut v, "loader-circle", "24", "mr-2 h-4 w-4 animate-spin")
+                        }
+                        v.text({if n.busy { "Saving..." } else { "Save Settings" }})
                     }
                 }
             }
@@ -1375,7 +1415,74 @@ priv fn profile_settings(s: State, mut v: web.View<Msg>) {
     }
 }
 
-priv fn method_item(icon_name: str, label: str, on: bool, mut v: web.View<Msg>) {
+priv fn notice_field(s: State, name: str, label: str, kind: str, hint: str, field: Field, help: str, mut v: web.View<Msg>) {
+    box(mut v, "space-y-1.5") { v =>
+        v.label { v =>
+            v.class(LABEL_LINE)
+            v.attr("data-slot", "label")
+            v.attr("for", name)
+            v.text(label)
+        }
+        v.input { v =>
+            v.class(SETTING_INPUT)
+            v.attr("id", name)
+            v.attr("type", kind)
+            v.attr("placeholder", hint)
+            v.attr("data-slot", "input")
+            v.prop_str("value", s.field_text(field))
+            v.on_input(.Type(field))
+        }
+        notice_help(help, mut v)
+    }
+}
+
+priv fn notice_secret(s: State, name: str, label: str, hint: str, field: Field, help: str, mut v: web.View<Msg>) {
+    box(mut v, "space-y-1.5") { v =>
+        v.label { v =>
+            v.class(LABEL_LINE)
+            v.attr("data-slot", "label")
+            v.attr("for", name)
+            v.text(label)
+        }
+        box(mut v, "relative rounded-md") { v =>
+            v.input { v =>
+                v.class(INPUT)
+                v.attr("id", name)
+                v.attr("type", if s.show_password { "text" } else { "password" })
+                v.attr("placeholder", hint)
+                v.attr("autocomplete", "new-password")
+                v.attr("data-slot", "input")
+                v.prop_str("value", s.field_text(field))
+                v.on_input(.Type(field))
+            }
+            v.button { v =>
+                v.class(PASSWORD_EYE)
+                v.attr("data-slot", "button")
+                v.attr("type", "button")
+                v.attr("aria-label", if s.show_password { "Hide password" } else { "Show password" })
+                v.on_click(.ShowPassword)
+                icon(mut v, if s.show_password { "eye" } else { "eye-off" }, "18", "")
+            }
+        }
+        notice_help(help, mut v)
+    }
+}
+
+priv fn notice_help(help: str, mut v: web.View<Msg>) {
+    if help == "bark" {
+        v.p { v =>
+            v.class("text-muted-foreground text-xs")
+            v.text("Template variables:")
+            v.text(" {{title}}, {{content}}")
+        }
+    }
+    if !help.is_empty() && help != "bark" {
+        leaf(mut v, "p", "text-muted-foreground text-xs", help)
+    }
+}
+
+priv fn method_item(icon_name: str, label: str, way: NoticeWay, chosen: NoticeWay, mut v: web.View<Msg>) {
+    let on = way == chosen
     v.button { v =>
         v.class(METHOD_ITEM)
         v.attr("type", "button")
@@ -1385,13 +1492,13 @@ priv fn method_item(icon_name: str, label: str, on: bool, mut v: web.View<Msg>) 
         v.attr("data-variant", "outline")
         v.attr("data-size", "lg")
         v.attr("data-spacing", "2")
-        v.on_click(.Unavailable)
+        v.on_click(.Notice(.Way(way)))
         icon(mut v, icon_name, "24", "h-4 w-4 sm:h-5 sm:w-5")
         leaf(mut v, "span", "max-w-full truncate text-xs font-medium sm:text-sm", label)
     }
 }
 
-priv fn setting_switch(label: str, text: str, on: bool, mut v: web.View<Msg>) {
+priv fn setting_switch(label: str, text: str, on: bool, msg: Msg, mut v: web.View<Msg>) {
     box(mut v, "flex min-w-0 flex-row items-center justify-between gap-4 py-2.5") { v =>
         box(mut v, "min-w-0 space-y-0.5") { v =>
             v.label { v =>
@@ -1401,7 +1508,7 @@ priv fn setting_switch(label: str, text: str, on: bool, mut v: web.View<Msg>) {
             }
             leaf(mut v, "p", "text-muted-foreground text-xs", text)
         }
-        switch(on, label, .Unavailable, mut v)
+        switch(on, label, msg, mut v)
     }
 }
 
