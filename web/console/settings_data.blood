@@ -70,7 +70,12 @@ pub const SECTIONS: [Section; 39] = [
 ]
 
 /// Settings the gateway or the console acts on. The others are kept, and used by nothing yet.
-pub const WORKING: [str; 153] = [
+pub const WORKING: [str; 158] = [
+    "MjAccountFilterEnabled",
+    "MjActionCheckSuccessEnabled",
+    "MjForwardUrlEnabled",
+    "MjModeClearEnabled",
+    "MjNotifyEnabled",
     "general_setting.ping_interval_enabled",
     "general_setting.ping_interval_seconds",
     "TopupGroupRatio",

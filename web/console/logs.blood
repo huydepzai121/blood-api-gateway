@@ -147,9 +147,6 @@ pub fn draw_logs(s: State, mut v: web.View<Msg>) {
                             box(mut v, "flex flex-col h-full min-h-0") { v =>
                                 box(mut v, TABLE_SCROLL) { v =>
                                     log_table(s, mut v)
-                                    if s.logs.is_empty() {
-                                        no_logs(s, mut v)
-                                    }
                                 }
                             }
                         }
@@ -165,7 +162,7 @@ pub fn draw_logs(s: State, mut v: web.View<Msg>) {
     }
 }
 
-priv fn no_logs(s: State, mut v: web.View<Msg>) {
+pub fn no_logs(s: State, mut v: web.View<Msg>) {
     list_note(s, "No Logs Found", "No usage logs available. Logs will appear here once API calls are made.", mut v)
 }
 
@@ -185,7 +182,7 @@ priv fn log_stats(s: State, mut v: web.View<Msg>) {
     }
 }
 
-priv fn date_button(s: State, mut v: web.View<Msg>) {
+pub fn date_button(s: State, mut v: web.View<Msg>) {
     box(mut v, DATE_CELL) { v =>
         v.button { v =>
             v.class(DATE_BUTTON)
@@ -202,7 +199,7 @@ priv fn date_button(s: State, mut v: web.View<Msg>) {
     }
 }
 
-priv fn log_input(s: State, field: Field, hint: str, mut v: web.View<Msg>) {
+pub fn log_input(s: State, field: Field, hint: str, mut v: web.View<Msg>) {
     box(mut v, FILTER_CELL) { v =>
         v.input { v =>
             v.class(FILTER_INPUT)
@@ -415,6 +412,9 @@ priv fn log_table(s: State, mut v: web.View<Msg>) {
         v.tbody { v =>
             v.class("[&>tr]:h-15 [&_tr:last-child]:border-0")
             v.attr("data-slot", "table-body")
+            if s.logs.is_empty() {
+                table_note(s, "No Logs Found", "No usage logs available. Logs will appear here once API calls are made.", mut v)
+            }
             for i in 0..s.logs.len() {
                 log_row(s, i, admin, mut v)
             }
@@ -453,7 +453,7 @@ priv fn log_row(s: State, i: u64, admin: bool, mut v: web.View<Msg>) {
                 if l.channel > 0 {
                     box(mut v, "flex max-w-[160px] flex-col gap-0.5") { v =>
                         box(mut v, "relative inline-flex w-fit items-center gap-1") { v =>
-                            badge(LOG_CHANNEL, "#${l.channel}", mut v)
+                            copy_badge(channel_class(l.channel), "#${l.channel}", "${l.channel}", mut v)
                         }
                         leaf(mut v, "span", LOG_CHANNEL_NAME, s.shown(l.channel_name))
                     }
@@ -464,20 +464,7 @@ priv fn log_row(s: State, i: u64, admin: bool, mut v: web.View<Msg>) {
             v.td { v =>
                 v.class(LOG_TD)
                 v.attr("data-slot", "table-cell")
-                box(mut v, "flex items-center gap-1.5 text-left") { v =>
-                    v.span { v =>
-                        v.class(LOG_AVATAR)
-                        v.attr("data-slot", "avatar")
-                        v.attr("data-size", "default")
-                        v.span { v =>
-                            v.class(LOG_AVATAR_TEXT)
-                            v.attr("data-slot", "avatar-fallback")
-                            v.attr("style", avatar_style(l.username))
-                            v.text(initial(l.username))
-                        }
-                    }
-                    leaf(mut v, "span", LOG_USER, s.shown(l.username))
-                }
+                person_button(s, l.user_id, l.username, LOG_USER, mut v)
             }
         }
         if s.shows_log("Token", admin) {

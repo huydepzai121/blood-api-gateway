@@ -57,9 +57,6 @@ pub fn draw_plans(s: State, mut v: web.View<Msg>) {
                             box(mut v, "flex flex-col h-full min-h-0") { v =>
                                 box(mut v, TABLE_SCROLL) { v =>
                                     plan_table(s, rows, mut v)
-                                    if rows.is_empty() {
-                                        list_note(s, "No subscription plans yet", "Click \"Create Plan\" to create your first subscription plan", mut v)
-                                    }
                                 }
                             }
                         }
@@ -124,6 +121,9 @@ priv fn plan_table(s: State, rows: [PlanRow], mut v: web.View<Msg>) {
         v.tbody { v =>
             v.class("[&>tr]:h-15 [&_tr:last-child]:border-0")
             v.attr("data-slot", "table-body")
+            if rows.is_empty() {
+                table_note(s, "No subscription plans yet", "Click \"Create Plan\" to create your first subscription plan", mut v)
+            }
             for p in rows {
                 plan_row(s, p, mut v)
             }

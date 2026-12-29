@@ -38,6 +38,9 @@ pub enum Route {
     Keys
     Logs
     Audit
+    /// Pictures ordered from Midjourney, and tasks such as videos.
+    Drawings
+    Tasks
     System
     Users
     Plans
@@ -249,6 +252,15 @@ pub enum Dialog {
     AuditEntry(u64)
     AuditFilters
     LogDetails(u64)
+    /// About an order for a picture or a task, by its place on the page.
+    DrawingImage(u64)
+    DrawingPrompt(u64)
+    DrawingFailure(u64)
+    TaskDetails(u64)
+    TaskResults(u64)
+    WorkFilters
+    /// What the logs tell about the person of a line.
+    Person
     /// An announcement on the overview, by its place.
     News(u64)
     ExportLogs
@@ -654,6 +666,13 @@ pub enum Msg {
     CloseDialog
     ConfirmDelete
     LogMine(bool)
+    /// Between the logs of pictures and of tasks.
+    WorkTab(bool)
+    OpenResults(u64)
+    ResultsAgain
+    /// Loads a picture, video or sound once more.
+    MediaAgain(u64)
+    OpenPerson(i64)
     AuditMine(bool)
     NodesReload
     TasksReload
@@ -966,6 +985,22 @@ pub struct PriceForm {
 
 pub struct VendorForm { pub name: str = "", pub description: str = "", pub icon: str = "", pub name_error: str = "" }
 
+/// The logs of pictures and tasks, and what is open there.
+pub struct WorkBook {
+    pub drawings: Vec<DrawingRow> = []
+    pub tasks: Vec<JobRow> = []
+    pub found: TaskFound = TaskFound {}
+    /// Waiting for the results, or for the person.
+    pub asking: bool = false
+    pub failed: bool = false
+    /// Names of the pictures, videos and sounds that loaded, and of those that did not.
+    pub good: Vec<str> = []
+    pub bad: Vec<str> = []
+    /// Bumped to load them again.
+    pub round: u64 = 0
+    pub person: Option<PersonRow> = .None
+}
+
 pub struct LogFilter {
     pub model: str = ""
     pub group: str = ""
@@ -1189,6 +1224,7 @@ pub struct State {
     pub log: LogFilter = LogFilter {}
     pub hide_names: bool = false
     pub audit: AuditBook = AuditBook {}
+    pub works: WorkBook = WorkBook {}
     pub sys: SystemPage = SystemPage {}
     /// The time range being typed, as the date fields write it.
     pub dates_from: str = ""
@@ -1346,7 +1382,7 @@ pub fn State.open(init_state: str) -> State {
 /// Logs show 100 lines a page, 20 on a phone, the admin lists 10 on a phone, and other lists 20.
 pub fn first_page(r: Route, narrow: bool) -> Paging {
     let short = r == Route.Channels || r == Route.Users || r == Route.Codes || r == Route.Plans || r == Route.Models || r == Route.Vendors
-    Paging { size: if r == Route.Logs { if narrow { 20 } else { 100 } } else if short && narrow { 10 } else { 20 } }
+    Paging { size: if r == Route.Logs || r == Route.Drawings || r == Route.Tasks { if narrow { 20 } else { 100 } } else if short && narrow { 10 } else { 20 } }
 }
 
 // ── Routes ───────────────────────────────────────────────────────────────────
@@ -1405,6 +1441,8 @@ pub fn route_of(target: str) -> Route {
         "/keys" => return .Keys,
         "/usage-logs" | "/usage-logs/common" => return .Logs,
         "/usage-logs/audit" => return .Audit,
+        "/usage-logs/drawing" => return .Drawings,
+        "/usage-logs/task" => return .Tasks,
         "/system-info" => return .System,
         "/users" => return .Users,
         "/redemption-codes" => return .Codes,
@@ -1457,6 +1495,8 @@ pub fn route_path(r: Route) -> str {
         .Keys => "/keys",
         .Logs => "/usage-logs/common",
         .Audit => "/usage-logs/audit",
+        .Drawings => "/usage-logs/drawing",
+        .Tasks => "/usage-logs/task",
         .System => "/system-info",
         .Users => "/users",
         .Codes => "/redemption-codes",
@@ -1516,6 +1556,7 @@ pub fn route_title(r: Route) -> str {
         .Keys => "API Keys",
         .Logs => "Common Logs",
         .Audit => "Audit Logs",
+        .Drawings | .Tasks => "Task Logs",
         .System => "System Info",
         .Users => "Users",
         .Codes => "Redemption Codes",
@@ -1709,6 +1750,7 @@ pub fn State.shows(s: State, item: NavItem) -> bool {
     let settings = item.path.starts_with("/system-settings")
     if settings && s.user.role < ROLE_ROOT { return false }
     let name = if settings { "/system-settings" } else if item.path.starts_with("/dashboard") { "/dashboard" } else { item.path.clone() }
+    if name == "/usage-logs/task" { return !s.hides("side.$name") || !s.hides("side.drawing") }
     !s.hides("side.$name")
 }
 

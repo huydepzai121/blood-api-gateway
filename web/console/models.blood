@@ -178,9 +178,6 @@ pub fn draw_models(s: State, mut v: web.View<Msg>) {
                             box(mut v, "flex flex-col h-full min-h-0") { v =>
                                 box(mut v, TABLE_SCROLL) { v =>
                                     model_table(s, mut v)
-                                    if s.models.is_empty() {
-                                        list_note(s, "No Models Found", "No models available. Create your first model to get started.", mut v)
-                                    }
                                 }
                             }
                         }
@@ -277,6 +274,9 @@ priv fn model_table(s: State, mut v: web.View<Msg>) {
         v.tbody { v =>
             v.class("[&>tr]:h-15 [&_tr:last-child]:border-0")
             v.attr("data-slot", "table-body")
+            if s.models.is_empty() {
+                table_note(s, "No Models Found", "No models available. Create your first model to get started.", mut v)
+            }
             for i in 0..s.models.len() {
                 model_line(s, i, s.models[i], mut v)
             }
@@ -1614,9 +1614,6 @@ pub fn draw_vendors(s: State, mut v: web.View<Msg>) {
                             box(mut v, "flex flex-col h-full min-h-0") { v =>
                                 box(mut v, TABLE_SCROLL) { v =>
                                     vendor_table(s, mut v)
-                                    if s.vendors.is_empty() {
-                                        list_note(s, "No vendors found", "Add a vendor or adjust your search.", mut v)
-                                    }
                                 }
                             }
                         }
@@ -1669,6 +1666,9 @@ priv fn vendor_table(s: State, mut v: web.View<Msg>) {
         v.tbody { v =>
             v.class("[&>tr]:h-15 [&_tr:last-child]:border-0")
             v.attr("data-slot", "table-body")
+            if s.vendors.is_empty() {
+                table_note(s, "No vendors found", "Add a vendor or adjust your search.", mut v)
+            }
             for one in s.vendors {
                 v.tr { v =>
                     v.class(HEAD_ROW)

@@ -141,7 +141,7 @@ const LONG = 'word '.repeat(8000) + 'slow';
   await row.getByRole('button', { name: 'Enable' }).click(); await admin.click('#confirm-ask');
   ok('and offered again', await says(admin, 'Has been enabled'));
   await admin.click('#menu-plan-sort-0'); await admin.getByRole('menuitem', { name: 'Desc' }).click();
-  ok('the list can be sorted', (await admin.locator('tbody tr').first().innerText()).includes(title));
+  ok('the list can be sorted', (await admin.locator('tbody tr:not(:has([data-slot=empty]))').first().innerText()).includes(title));
 
   const d = await newcomer(1000000);
   await admin.goto(base + '/users'); await admin.getByPlaceholder(/Filter by/).fill(d.name); await admin.waitForTimeout(900);

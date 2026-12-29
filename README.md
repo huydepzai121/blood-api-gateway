@@ -11,6 +11,7 @@ It is a modified version, started in December 2026, and not an official New API 
 - Two-factor sign-in with backup codes, Turnstile, daily check-in, and menu entries an administrator hides.
 - The public home page and its footer, Rankings, and chat presets: pages inside the console, apps that open from an API key, CC Switch and AstrLink.
 - Overview and dashboards: balance, usage, charts by model and by user, announcements, API addresses, FAQ, Uptime Kuma status, model health.
+- Pictures and videos: the Midjourney routes under `/mj` and videos through `/v1/videos` and `/v1/video/generations` (OpenAI channels and Sora). Orders are followed until they are done, a failed one is paid back, and Task Logs shows them with their results.
 - Channels: list, filters by status, provider and group, hidden columns, sort, create, edit, copy, enable, disable, delete, models fetched from the provider, balances of one or all channels, tests of one or many models on an endpoint of choice, and scheduled tests that switch channels off and on.
 - API keys: list, filter, create, edit, copy, enable, disable, delete, quota, expiry, group and model limits, and the list of API addresses. The tables of keys, users, codes, models and vendors have columns that can be hidden.
 - Notices of a low balance and of channels that were turned off or on, by e-mail, webhook, Bark or Gotify, with a filter (SSRF protection) on the addresses people may enter.
@@ -30,13 +31,14 @@ It is a modified version, started in December 2026, and not an official New API 
 
 ## What does not work yet
 
-- Pages: Task and Drawing Logs, Deployments, Plugins, Request processing. System Info has no management of log files, and logs leave out request policy decisions.
+- Pages: Deployments, Plugins, Request processing. System Info has no management of log files, and logs leave out request policy decisions.
 - Sign-in through Telegram, WeChat and custom OAuth providers.
 - Payment through Creem or Waffo, and Epay with RSA signatures.
 - Passkey attestation is not checked, and domains are not compared with the public suffix list. Tested with Chromium's virtual authenticator, not with a real device.
 - E-mail needs a server with TLS 1.3 and a valid certificate; there is no way to skip the check, and no NTLM sign-in.
 - Exports of tables other than the usage logs, batch and tag modes of the channel list, upstream model updates, model and price sync.
-- Saved but without effect: drawing, worker proxy, io.net, Grok, disk cache and performance monitor, dashboard defaults (as in the original), model price table (prices are set under Models), log files.
+- Tasks of other providers (Kling, Suno, Vidu and so on), which the original runs as JavaScript plugins. Sora through `/v1/responses`, the notification address of a Midjourney order, and prices of tasks in steps or by formula.
+- Saved but without effect: worker proxy, io.net, Grok, disk cache and performance monitor, dashboard defaults (as in the original), model price table (prices are set under Models), log files.
 - Session affinity follows the two standard rules only, the thinking blacklist takes no `re:` patterns, and scheduled tests run one at a time.
 - Thinking effort is taken from the request and from the usual name endings, but not from `@effort:` or `@thinking:` in a model name, nor from DeepSeek's `-none`, `-low` and `-max` endings.
 - Prices for images and audio, and prices in steps or by formula, are missing. The rows on the Group Pricing page can be dragged with a mouse only; on a phone use the arrows.
@@ -44,7 +46,7 @@ It is a modified version, started in December 2026, and not an official New API 
 - Model pages leave out the rate limit table, because the original fills it with example figures.
 - Buttons for unfinished features answer "Not part of this version yet".
 - Notices are drawn as Markdown without raw HTML, formulas or diagrams. Balances and usage follow the display currency; the price of a model is always typed in dollars.
-- Payment, e-mail, sign-in services, Claude, Gemini and Uptime Kuma were tested against stand-in servers only, never with real accounts.
+- Payment, e-mail, sign-in services, Midjourney, Sora, Claude, Gemini and Uptime Kuma were tested against stand-in servers only, never with real accounts.
 - Blood is pre-alpha and its TLS code has not been audited. Do not put this on the public internet with real keys yet.
 
 ## Run
@@ -72,11 +74,12 @@ blood check --all-errors
 blood test
 python3 tools/effects.py ./gateway                  # settings that change what the server does; own database
 python3 tools/ping.py ./gateway                     # pings in quiet streams; own database
+python3 tools/tasks.py ./gateway                    # Midjourney and videos with a stand-in provider; own database
 python3 tools/billing.py                           # see its first lines
 RUN=folder node tools/settings-flow.cjs             # own database
 RUN=folder node tools/formats.mjs                   # official OpenAI, Claude and Gemini clients
 node tools/flow.cjs http://localhost:3000 shots     # empty database
-node tools/{account,auth,chat,playground,square,pay,stripe,twofa,passkey,checkin,audit,logs,system,plans,channels,notices,groups,cache,currency,look}-flow.cjs # a test server; the first lines of each say what it needs
+node tools/{account,auth,chat,playground,square,pay,stripe,twofa,passkey,checkin,audit,logs,system,plans,channels,notices,groups,cache,currency,look,tasks}-flow.cjs # a test server; the first lines of each say what it needs
 ```
 
 The browser tests need Playwright. Browsers allow passkeys on localhost only, so `tools/passkey-flow.cjs` wants `http://localhost:PORT`. They change settings and balances, so never run them against a real server.

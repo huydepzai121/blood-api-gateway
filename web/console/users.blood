@@ -59,9 +59,6 @@ pub fn draw_users(s: State, mut v: web.View<Msg>) {
                     box(mut v, "flex flex-col h-full min-h-0") { v =>
                         box(mut v, TABLE_SCROLL) { v =>
                             user_table(s, mut v)
-                            if s.users.is_empty() {
-                                list_note(s, "No Users Found", "No users available. Try adjusting your search or filters.", mut v)
-                            }
                         }
                     }
                 }
@@ -163,6 +160,9 @@ priv fn user_table(s: State, mut v: web.View<Msg>) {
         v.tbody { v =>
             v.class("[&>tr]:h-15 [&_tr:last-child]:border-0")
             v.attr("data-slot", "table-body")
+            if s.users.is_empty() {
+                table_note(s, "No Users Found", "No users available. Try adjusting your search or filters.", mut v)
+            }
             for u in s.users {
                 user_row(s, u, mut v)
             }

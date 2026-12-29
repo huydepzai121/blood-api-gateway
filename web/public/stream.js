@@ -266,6 +266,27 @@
     },
   };
 
+  // A click copies `data-copy`; answers copied "<what to say>".
+  hooks.copy = {
+    mounted(el, ctx) {
+      el.addEventListener("click", (event) => {
+        event.stopPropagation();
+        navigator.clipboard?.writeText(el.dataset.copy || "").then(() => ctx.push("copied", el.dataset.said || ""), () => {});
+      });
+    },
+  };
+
+  // Tells whether a picture, video or sound could be loaded: media "1\n<data-name>" or "0\n<data-name>".
+  hooks.media = {
+    mounted(el, ctx) {
+      const tell = (ok) => ctx.push("media", `${ok ? 1 : 0}\n${el.dataset.name}`);
+      el.addEventListener("error", () => tell(false));
+      if (el.tagName !== "IMG") { if (el.error) tell(false); return; }
+      if (el.complete && el.src) return tell(el.naturalWidth > 0);
+      el.addEventListener("load", () => tell(true));
+    },
+  };
+
   hooks.pay = {
     onPort(_el, message) {
       const { url, data } = JSON.parse(message);

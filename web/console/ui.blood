@@ -110,6 +110,18 @@ pub fn badge(class: str, label: str, mut v: web.View<Msg>) {
     }
 }
 
+/// A label whose click copies `text`.
+pub fn copy_badge(class: str, label: str, text: str, mut v: web.View<Msg>) {
+    v.span { v =>
+        v.class(class)
+        v.attr("data-slot", "status-badge")
+        v.attr("title", "Click to copy: $text")
+        v.attr("data-bw-hook", "copy")
+        v.attr("data-copy", text)
+        leaf(mut v, "span", "min-w-0 truncate leading-normal", label)
+    }
+}
+
 /// The message under a form field, when there is one.
 pub fn field_error(problem: str, mut v: web.View<Msg>) {
     if !problem.is_empty() {
@@ -183,7 +195,7 @@ pub fn pager_bar(s: State, mut v: web.View<Msg>) {
                 pager_step(PAGER_END, 1, p.page <= 1, "Go to first page", "chevrons-left", mut v)
                 pager_step(PAGER_STEP, p.page - 1, p.page <= 1, "Go to previous page", "chevron-left", mut v)
                 box(mut v, "flex items-center") { v =>
-                    for n in pages_near(p.page, last) {
+                    for n in pages_near(p.page, if p.total == 0 { 0 } else { last }) {
                         if n == 0 {
                             leaf(mut v, "span", "text-muted-foreground px-1 text-sm", "...")
                         } else {
@@ -233,14 +245,65 @@ priv fn pages_near(page: i64, last: i64) -> Vec<i64> {
 
 /// Shown instead of rows while loading or when there are none.
 pub fn list_note(s: State, title: str, text: str, mut v: web.View<Msg>) {
-    v.div { v =>
-        v.class("flex min-h-60 flex-col items-center justify-center gap-2 p-6 text-center")
-        v.attr("role", "status")
-        if s.loading {
+    if s.loading {
+        v.div { v =>
+            v.class("flex min-h-60 flex-col items-center justify-center p-6")
+            v.attr("role", "status")
             icon(mut v, "loader-circle", "24", "text-muted-foreground size-5 animate-spin")
-        } else {
-            leaf(mut v, "p", "text-sm font-medium", title)
-            leaf(mut v, "p", "text-muted-foreground max-w-sm text-sm", text)
+        }
+    } else {
+        v.div { v =>
+            v.class("rounded-lg border p-6")
+            v.attr("role", "status")
+            empty_note(title, text, EMPTY_BOX.replace("p-6", "border-none p-0"), mut v)
+        }
+    }
+}
+
+/// The same as the only row of a table.
+pub fn table_note(s: State, title: str, text: str, mut v: web.View<Msg>) {
+    v.tr { v =>
+        v.class(HEAD_ROW)
+        v.attr("data-slot", "table-row")
+        v.td { v =>
+            v.class("align-middle whitespace-nowrap [&:has([role=checkbox])]:pr-0 h-[400px] p-0")
+            v.attr("colspan", "30")
+            v.attr("data-slot", "table-cell")
+            v.attr("role", "status")
+            if s.loading {
+                box(mut v, "flex items-center justify-center") { v =>
+                    icon(mut v, "loader-circle", "24", "text-muted-foreground size-5 animate-spin")
+                }
+            } else {
+                empty_note(title, text, EMPTY_BOX, mut v)
+            }
+        }
+    }
+}
+
+priv fn empty_note(title: str, text: str, class: str, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class(class)
+        v.attr("data-slot", "empty")
+        v.div { v =>
+            v.class("flex max-w-sm flex-col items-center gap-2")
+            v.attr("data-slot", "empty-header")
+            v.div { v =>
+                v.class(EMPTY_ICON)
+                v.attr("data-slot", "empty-icon")
+                v.attr("data-variant", "icon")
+                icon(mut v, "database", "24", "size-6")
+            }
+            v.div { v =>
+                v.class("text-sm font-medium tracking-tight")
+                v.attr("data-slot", "empty-title")
+                v.text(title)
+            }
+            v.div { v =>
+                v.class("text-muted-foreground [&>a:hover]:text-primary text-sm/relaxed [&>a]:underline [&>a]:underline-offset-4")
+                v.attr("data-slot", "empty-description")
+                v.text(text)
+            }
         }
     }
 }

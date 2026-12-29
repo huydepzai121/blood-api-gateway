@@ -83,6 +83,7 @@ priv fn draw_shell(s: State, mut v: web.View<Msg>) {
                             .Keys => draw_keys(s, mut v),
                             .Logs => draw_logs(s, mut v),
                             .Audit => draw_audit(s, mut v),
+                            .Drawings | .Tasks => draw_work_logs(s, mut v),
                             .System => draw_system(s, mut v),
                             .Channels => draw_channels(s, mut v),
                             .Users => draw_users(s, mut v),
@@ -165,6 +166,13 @@ pub fn draw_layers(s: State, mut v: web.View<Msg>) {
         .ExportLogs => draw_export(s, mut v),
         .AuditEntry(i) => draw_audit_entry(s, i, mut v),
         .AuditFilters => draw_audit_drawer(s, mut v),
+        .DrawingImage(i) => draw_drawing_image(s, i, mut v),
+        .DrawingPrompt(i) => draw_drawing_prompt(s, i, mut v),
+        .DrawingFailure(i) => draw_drawing_failure(s, i, mut v),
+        .TaskDetails(i) => draw_task_details(s, i, mut v),
+        .TaskResults(i) => draw_task_results(s, i, mut v),
+        .WorkFilters => draw_work_drawer(s, mut v),
+        .Person => draw_person(s, mut v),
         .PayConfirm => draw_pay_confirm(s, mut v),
         .BindEmail => draw_bind_email(s, mut v),
         .BindGo => draw_bind_go(s, mut v),
@@ -540,7 +548,7 @@ priv fn draw_nav_group(s: State, group: str, mut v: web.View<Msg>) {
 
 priv fn draw_nav_item(s: State, item: NavItem, mut v: web.View<Msg>) {
     let to = route_of(item.path)
-    let on = to == s.route
+    let on = to == s.route || (to == Route.Tasks && s.route == Route.Drawings)
     if item.path == "/chat" {
         if s.has_side_chat() {
             draw_side_chat(s, item, mut v)

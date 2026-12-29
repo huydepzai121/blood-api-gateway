@@ -46,7 +46,7 @@ pub fn State.preset_range(s: State, n: u64) -> (i64, i64) {
 
 /// What stands before the dot in `State.columns_off` for the open page.
 pub fn State.column_page(s: State) -> str {
-    match s.route { .Audit => "audit", .Channels => "channel", .Keys => "key", .Users => "user", .Codes => "code", .Models => "model", .Vendors => "vendor", _ => "log" }
+    match s.route { .Audit => "audit", .Drawings => "draw", .Tasks => "task", .Channels => "channel", .Keys => "key", .Users => "user", .Codes => "code", .Models => "model", .Vendors => "vendor", _ => "log" }
 }
 
 // The tables whose columns can be hidden: what each column is called and how wide it is.
@@ -114,6 +114,12 @@ pub fn State.column_names(s: State) -> Vec<str> {
     let out: Vec<str> = []
     if s.route == Route.Audit {
         for (name, _) in AUDIT_COLUMNS { if name != "Details" { out.push(name.clone()) } }
+    } else if s.route == Route.Drawings || s.route == Route.Tasks {
+        let admin = s.is_admin() && !s.log.mine
+        for (name, _) in if s.route == Route.Drawings { DRAW_COLUMNS } else { JOB_COLUMNS } {
+            let guarded = name == "Channel" || name == "User" || name == "Plugin" || name == "Submit Result"
+            if name != "Duration" && name != "Artifacts" && (admin || !guarded) { out.push(name.clone()) }
+        }
     } else if !page_columns(s.column_page()).is_empty() {
         for (name, _) in page_columns(s.column_page()) { if !stays("${s.column_page()}.$name") { out.push(name.clone()) } }
     } else if s.route == Route.Channels {

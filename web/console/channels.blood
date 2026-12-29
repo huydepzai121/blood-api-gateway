@@ -169,9 +169,6 @@ pub fn draw_channels(s: State, mut v: web.View<Msg>) {
                         box(mut v, "flex flex-col h-full min-h-0") { v =>
                             box(mut v, TABLE_SCROLL) { v =>
                                 channel_table(s, mut v)
-                                if s.channels.is_empty() {
-                                    no_channels(s, mut v)
-                                }
                             }
                         }
                     }
@@ -576,6 +573,9 @@ priv fn channel_table(s: State, mut v: web.View<Msg>) {
         v.tbody { v =>
             v.class("[&>tr]:h-15 [&_tr:last-child]:border-0")
             v.attr("data-slot", "table-body")
+            if s.channels.is_empty() {
+                table_note(s, "No Channels Found", "No channels available. Create your first channel to get started.", mut v)
+            }
             for c in s.channels {
                 v.tr { v =>
                     v.class(if c.status == 1 { HEAD_ROW } else { ROW_OFF })

@@ -134,6 +134,17 @@ pub fn State.quota_hint(s: State) -> str { if s.shows_tokens() { "Enter quota in
 pub fn State.quota_help(s: State) -> str { if s.shows_tokens() { "Enter the quota amount in tokens" } else { s.in_coin("Enter the quota amount in {{currency}}") } }
 
 /// `625k` from a thousand up.
+/// `950`, `1.2K` or `3M`: a count in few letters.
+pub fn compact(n: i64) -> str {
+    let size = std.num.max(n, -n).to_f64()
+    // What would round up to a thousand of a unit belongs to the next one.
+    let steps: [(f64, f64, str); 3] = [(999_950_000.0, 1_000_000_000.0, "B"), (999_950.0, 1_000_000.0, "M"), (1000.0, 1000.0, "K")]
+    for (least, unit, mark) in steps {
+        if size >= least { return "${trim_decimal(n.to_f64() / unit, 1)}$mark" }
+    }
+    "$n"
+}
+
 priv fn short_tokens(quota: i64) -> str {
     if quota >= 1000 || quota <= -1000 { "${if quota < 0 { "-" } else { "" }}${trim_decimal(std.num.max(quota, -quota).to_f64() / 1000.0, 1)}k" } else { "$quota" }
 }

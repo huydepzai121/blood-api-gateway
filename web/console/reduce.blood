@@ -107,6 +107,11 @@ pub enum Ask {
     Logs
     Stat
     Audit
+    Drawings
+    Works
+    /// The results of a task.
+    Found
+    Person
     Nodes
     ActiveTasks
     TaskHistory
@@ -232,7 +237,7 @@ pub struct Call {
 
 priv fn is_list(ask: Ask) -> bool {
     match ask {
-        .CleanTask | .Nodes | .ActiveTasks | .TaskHistory | .LinkModels | .Catalog | .HealthAll | .Ranks | .HealthOne | .Keys | .Channels | .Logs | .Audit | .Stat | .Users | .Groups | .Codes | .Plans | .Subs | .Offers | .OwnSubs | .Me | .Sessions | .Orders | .Quote(_) | .Usage | .Models | .Vendors | .Options | .Uptime | .PageText => true,
+        .CleanTask | .Nodes | .ActiveTasks | .TaskHistory | .LinkModels | .Catalog | .HealthAll | .Ranks | .HealthOne | .Keys | .Channels | .Logs | .Audit | .Drawings | .Works | .Found | .Person | .Stat | .Users | .Groups | .Codes | .Plans | .Subs | .Offers | .OwnSubs | .Me | .Sessions | .Orders | .Quote(_) | .Usage | .Models | .Vendors | .Options | .Uptime | .PageText => true,
         _ => false,
     }
 }
@@ -338,6 +343,11 @@ priv fn visit(mut s: State, to: Route, mut cmds: web.Cmds<Msg>) {
     if next != s.route {
         s.paging = first_page(next, s.narrow)
         s.usage = []
+        // The logs of pictures and tasks start without filters, and so do the usage logs after them.
+        let from_works = s.route == Route.Drawings || s.route == Route.Tasks
+        let to_works = next == Route.Drawings || next == Route.Tasks
+        if to_works || (from_works && next == Route.Logs) { s.log = LogFilter { mine: s.log.mine && (from_works || s.route == Route.Logs) } }
+        if to_works { s.works = WorkBook {} }
     }
     s.route = next
     s.menu = .None
@@ -662,6 +672,20 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
             let base = if s.is_admin() && !s.audit.mine { "/api/audit/" } else { "/api/audit/self" }
             send(mut s, .Audit, "GET", "$base?$page${s.audit.query()}", "", mut cmds)
         }
+        .Drawings | .Tasks => {
+            s.loading = true
+            if s.log.from == 0 { s.reset_range() }
+            let pictures = s.route == Route.Drawings
+            // Orders for pictures count in milliseconds.
+            let unit = if pictures { 1000 } else { 1 }
+            let query = "$page&start_timestamp=${s.log.from * unit}&end_timestamp=${s.log.until * unit}"
+            let word = web.percent_encode(s.log.request.trim())
+            if !word.is_empty() { query.push("&${if pictures { "mj_id" } else { "task_id" }}=$word") }
+            let own = !s.is_admin() || s.log.mine
+            let channel = web.percent_encode(s.log.channel.trim())
+            if !own && !channel.is_empty() { query.push("&channel_id=$channel") }
+            send(mut s, if pictures { .Drawings } else { .Works }, "GET", "/api/${if pictures { "mj" } else { "task" }}${if own { "/self" } else { "/" }}?$query", "", mut cmds)
+        }
         .Users => {
             s.loading = true
             let out = "/api/user/?$page"
@@ -826,7 +850,7 @@ priv fn hunt_key(mut s: State, key: str, mut cmds: web.Cmds<Msg>) -> bool {
     true
 }
 
-priv fn keeps_columns(name: str) -> bool { name.starts_with("key.") || name.starts_with("log.") || name.starts_with("audit.") || name.starts_with("channel.") }
+priv fn keeps_columns(name: str) -> bool { name.starts_with("key.") || name.starts_with("log.") || name.starts_with("audit.") || name.starts_with("draw.") || name.starts_with("task.") || name.starts_with("channel.") }
 
 priv fn use_theme(s: State, mut cmds: web.Cmds<Msg>) {
     let dark = s.theme == "dark" || (s.theme == "system" && s.device_dark)
@@ -973,6 +997,11 @@ priv fn chat_news(mut s: State, name: str, data: str, mut cmds: web.Cmds<Msg>) -
             s.guard.token = data.clone()
             if s.dialog == Dialog.HumanCheck { if data.is_empty() { s.guard.round += 1 } else { check_in(mut s, mut cmds) } }
         }
+        "media" => {
+            // Whether something in a preview could be loaded: "1\n<name>" or "0\n<name>".
+            if ms == 1 { s.works.good.push(rest) } else { s.works.bad.push(rest) }
+        }
+        "copied" => toast(mut s, true, if data.is_empty() { "Copied to clipboard" } else { data.clone() }, mut cmds),
         "linked" => {
             // The query a service sent back to the window that was opened.
             let got = std.json.decode<LinkAnswer>(data) ?? LinkAnswer {}
@@ -3038,6 +3067,12 @@ priv fn reload_first(mut s: State, mut cmds: web.Cmds<Msg>) {
     load(mut s, mut cmds)
 }
 
+priv fn ask_results(mut s: State, i: u64, mut cmds: web.Cmds<Msg>) {
+    if i >= s.works.tasks.len() { return }
+    s.works.asking = true
+    send(mut s, .Found, "GET", "/api/task/${web.percent_encode(s.works.tasks[i].task_id)}/artifacts", "", mut cmds)
+}
+
 pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -> bool {
     match msg {
         .Go(to) => {
@@ -3561,6 +3596,10 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             s.drop_price = false
             s.menu = .None
             s.dialog = d
+            if d is .DrawingImage(_) {
+                s.works.good = []
+                s.works.bad = []
+            }
             s.plans.advance = true
             if d is .BuyPlan(_) {
                 let ways = s.wallet.shop_ways()
@@ -3610,7 +3649,7 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             if s.busy { return false }
             s.busy = true
             match s.dialog {
-                .Hunt | .CcSwitch | .HumanCheck | .AuditEntry(_) | .AuditFilters | .LogDetails(_) | .News(_) | .ExportLogs | .RateSet | .Rate => {},
+                .Hunt | .CcSwitch | .HumanCheck | .AuditEntry(_) | .AuditFilters | .LogDetails(_) | .DrawingImage(_) | .DrawingPrompt(_) | .DrawingFailure(_) | .TaskDetails(_) | .TaskResults(_) | .WorkFilters | .Person | .News(_) | .ExportLogs | .RateSet | .Rate => {},
                 .ClearChat => {
                     s.play.log.clear()
                     s.play.editing = 0
@@ -3687,6 +3726,30 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             s.log.mine = on
             reload_first(mut s, mut cmds)
         }
+        .WorkTab(pictures) => go(mut s, if pictures { .Drawings } else { .Tasks }, mut cmds),
+        .OpenResults(i) => if i < s.works.tasks.len() {
+            s.menu = .None
+            s.dialog = .TaskResults(i)
+            s.works.found = TaskFound {}
+            s.works.failed = false
+            s.works.good = []
+            s.works.bad = []
+            ask_results(mut s, i, mut cmds)
+        },
+        .ResultsAgain => if s.dialog is .TaskResults(i) && !s.works.asking { ask_results(mut s, i, mut cmds) },
+        .MediaAgain(n) => {
+            let name = if n < s.works.found.artifacts.len() { s.works.found.artifacts[n].key.clone() } else { "old" }
+            let left: Vec<str> = []
+            for one in s.works.bad { if !one.starts_with("$name ") { left.push(one.clone()) } }
+            s.works.bad = left
+        }
+        .OpenPerson(id) => if id > 0 {
+            s.menu = .None
+            s.dialog = .Person
+            s.works.person = .None
+            s.works.asking = true
+            send(mut s, .Person, "GET", "/api/user/$id", "", mut cmds)
+        },
         .NodesReload => if !s.sys.nodes_busy { load_nodes(mut s, mut cmds) },
         .TasksReload => if !s.sys.active_busy { load_active(mut s, mut cmds) },
         .TasksReset => {
@@ -3785,10 +3848,12 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
         .LogSearch => {
             cmds.prevent_default()
             if !s.log.chosen { s.log.until = s.now + 3600 }
+            if s.dialog == Dialog.WorkFilters { s.dialog = .None }
             reload_first(mut s, mut cmds)
         }
         .LogReset => {
             s.log = LogFilter { mine: s.log.mine, expanded: s.log.expanded }
+            if s.dialog == Dialog.WorkFilters { s.dialog = .None }
             reload_first(mut s, mut cmds)
         }
         .ToggleFilters => s.filters_open = !s.filters_open,
@@ -4759,6 +4824,41 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
                 s.audit.rows = []
                 toast(mut s, false, got.message, mut cmds)
             }
+        }
+        .Drawings => {
+            s.loading = false
+            let got = std.json.decode<DrawingsReply>(body) ?? DrawingsReply { message: r.message.clone() }
+            if got.data is .Some(page) {
+                s.paging.total = page.total
+                s.works.drawings = page.items.clone()
+            } else {
+                s.works.drawings = []
+                toast(mut s, false, if got.message.is_empty() { "Failed to load logs" } else { got.message.clone() }, mut cmds)
+            }
+        }
+        .Works => {
+            s.loading = false
+            let got = std.json.decode<WorksReply>(body) ?? WorksReply { message: r.message.clone() }
+            if got.data is .Some(page) {
+                s.paging.total = page.total
+                s.works.tasks = page.items.clone()
+            } else {
+                s.works.tasks = []
+                toast(mut s, false, if got.message.is_empty() { "Failed to load logs" } else { got.message.clone() }, mut cmds)
+            }
+        }
+        .Found => {
+            s.works.asking = false
+            s.works.round += 1
+            let got = std.json.decode<FoundReply>(body) ?? FoundReply {}
+            s.works.failed = !got.success || got.data is .None
+            if got.data is .Some(found) { s.works.found = found.clone() }
+        }
+        .Person => {
+            s.works.asking = false
+            let got = std.json.decode<PersonReply>(body) ?? PersonReply { message: r.message.clone() }
+            s.works.person = got.data.clone()
+            if !got.success { toast(mut s, false, if got.message.is_empty() { "Failed to fetch user information" } else { got.message.clone() }, mut cmds) }
         }
         .Export => {
             s.busy = false

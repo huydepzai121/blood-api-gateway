@@ -298,6 +298,7 @@ pub struct ChannelsReply { pub success: bool = false, pub message: str = "", pub
 @derive(std.Json)
 pub struct LogRow {
     pub id: i64 = 0
+    pub user_id: i64 = 0
     pub created_at: i64 = 0
     @std.Json(rename: "type")
     pub kind: i64 = 0
@@ -317,6 +318,151 @@ pub struct LogRow {
     pub request_id: str = ""
     pub other: str = ""
 }
+
+/// An order for a picture. Times are in milliseconds.
+@derive(std.Json)
+pub struct DrawingRow {
+    pub id: i64 = 0
+    pub code: i64 = 0
+    pub action: str = ""
+    pub mj_id: str = ""
+    pub prompt: str = ""
+    pub prompt_en: str = ""
+    pub submit_time: i64 = 0
+    pub finish_time: i64 = 0
+    pub image_url: str = ""
+    pub status: str = ""
+    pub progress: str = ""
+    pub fail_reason: str = ""
+    pub channel_id: i64 = 0
+}
+
+@derive(std.Json)
+pub struct DrawingPage { pub total: i64 = 0, pub items: Vec<DrawingRow> = [] }
+
+@derive(std.Json)
+pub struct DrawingsReply { pub success: bool = false, pub message: str = "", pub data: Option<DrawingPage> = .None }
+
+@derive(std.Json)
+pub struct PluginMaker { pub name: str = "", pub url: str = "" }
+
+/// Which plugin ran a task.
+@derive(std.Json)
+pub struct PluginInfo {
+    pub key: str = ""
+    pub name: str = ""
+    pub version: str = ""
+    pub author: Option<PluginMaker> = .None
+    pub api_version: i64 = 0
+    pub generation: i64 = 0
+}
+
+pub fn PluginInfo.maker(p: PluginInfo) -> str { if p.author is .Some(a) { a.name.trim().clone() } else { "" } }
+
+@derive(std.Json)
+pub struct AdminInfo { pub request_id: str = "", pub request_path: str = "", pub task_plugin: Option<PluginInfo> = .None }
+
+@derive(std.Json)
+pub struct RootInfo { pub task_plugin: Option<PluginInfo> = .None, pub upstream_task_id: str = "", pub node_name: str = "" }
+
+@derive(std.Json)
+pub struct TaskModels { pub origin_model_name: str = "", pub upstream_model_name: str = "" }
+
+/// A task such as a video or a song. Times are in seconds.
+@derive(std.Json)
+pub struct JobRow {
+    pub id: i64 = 0
+    pub task_id: str = ""
+    pub platform: str = ""
+    pub user_id: i64 = 0
+    pub username: str = ""
+    pub group: str = ""
+    pub channel_id: i64 = 0
+    pub quota: i64 = 0
+    pub action: str = ""
+    pub status: str = ""
+    pub fail_reason: str = ""
+    pub submit_time: i64 = 0
+    pub start_time: i64 = 0
+    pub finish_time: i64 = 0
+    pub progress: str = ""
+    pub properties: TaskModels = TaskModels {}
+    pub legacy_video_available: bool = false
+    pub admin_info: Option<AdminInfo> = .None
+    pub root_info: Option<RootInfo> = .None
+}
+
+pub fn JobRow.plugin(t: JobRow) -> Option<PluginInfo> { if t.admin_info is .Some(a) { a.task_plugin.clone() } else { .None } }
+
+@derive(std.Json)
+pub struct JobPage { pub total: i64 = 0, pub items: Vec<JobRow> = [] }
+
+@derive(std.Json)
+pub struct WorksReply { pub success: bool = false, pub message: str = "", pub data: Option<JobPage> = .None }
+
+/// One file a task made.
+@derive(std.Json)
+pub struct ResultFile {
+    pub key: str = ""
+    @std.Json(rename: "type")
+    pub kind: str = ""
+    pub content_url: str = ""
+    pub mime_type: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct ClipNotes { pub tags: Option<str> = .None, pub duration: Option<f64> = .None }
+
+/// A song.
+@derive(std.Json)
+pub struct ClipRow {
+    pub audio_url: str = ""
+    pub title: Option<str> = .None
+    pub tags: Option<str> = .None
+    pub duration: Option<f64> = .None
+    pub image_url: Option<str> = .None
+    pub image_large_url: Option<str> = .None
+    pub metadata: Option<ClipNotes> = .None
+}
+
+pub fn ClipRow.cover(c: ClipRow) -> str {
+    let small = c.image_url ?? ""
+    if small.is_empty() { (c.image_large_url ?? "").clone() } else { small.clone() }
+}
+
+pub fn ClipRow.length(c: ClipRow) -> f64 {
+    let own = c.duration ?? 0.0
+    if own == 0.0 && c.metadata is .Some(m) { m.duration ?? 0.0 } else { own }
+}
+
+pub fn ClipRow.tag_line(c: ClipRow) -> str {
+    let own = c.tags ?? ""
+    if own.is_empty() && c.metadata is .Some(m) { (m.tags ?? "").clone() } else { own.clone() }
+}
+
+@derive(std.Json)
+pub struct TaskFound { pub artifacts: Vec<ResultFile> = [], pub legacy_content_url: Option<str> = .None, pub legacy_audio_clips: Vec<ClipRow> = [] }
+
+@derive(std.Json)
+pub struct FoundReply { pub success: bool = false, pub message: str = "", pub data: Option<TaskFound> = .None }
+
+/// What the logs show about a person.
+@derive(std.Json)
+pub struct PersonRow {
+    pub username: str = ""
+    pub display_name: str = ""
+    pub quota: i64 = 0
+    pub used_quota: i64 = 0
+    pub request_count: i64 = 0
+    pub group: str = ""
+    pub aff_code: str = ""
+    pub aff_count: i64 = 0
+    pub aff_quota: i64 = 0
+    pub remark: str = ""
+}
+
+@derive(std.Json)
+pub struct PersonReply { pub success: bool = false, pub message: str = "", pub data: Option<PersonRow> = .None }
 
 @derive(std.Json)
 pub struct LogPage { pub total: i64 = 0, pub items: Vec<LogRow> = [] }
