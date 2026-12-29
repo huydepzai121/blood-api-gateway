@@ -1,0 +1,28 @@
+namespace jsrun
+
+/// jsrun PLUGIN.js CALLS.json: each call is [path, arg, …]; prints one line of JSON per call.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let a = std.os.args()
+    if a.len() < 2 { return 2 }
+    let source = std.sys.Fs.read_text(a[0]) ?? return 2
+    let calls = std.sys.Fs.read_text(a[1]) ?? return 2
+    let p = match try js.Plugin.load(source, 1_700_000_000) { .Ok(p) => p, .Err(e) => { let _ = try std.sys.Stdio.write_out("load: ${e.message}\n"); return 1 } }
+    let done: u64 = 0
+    let list = std.json.Cursor.new(std.bytes.of_str(calls))
+    loop {
+        let .Some(c) = (try list.next_elem()).ok() ?? .None else { return 0 }
+        done += 1
+        // A machine keeps all it makes; a request gets a new one, and so do these from time to time.
+        if done % 300 == 0 { p = js.Plugin.load(source, 1_700_000_000) ?? return 3 }
+        let path = ""
+        let args: Vec<str> = []
+        let first = true
+        loop {
+            let .Some(x) = (try c.next_elem()).ok() ?? .None else { break }
+            if first { path = x.as_str() ?? "" } else { args.push(std.text.from_utf8_lossy(x.raw() ?? return 3)) }
+            first = false
+        }
+        let line = match try p.call(path, args) { .Ok(t) => if t.is_empty() { "undefined" } else { t }, .Err(e) => "error: ${e.message}" }
+        let _ = try std.sys.Stdio.write_out("$line\n")
+    }
+}

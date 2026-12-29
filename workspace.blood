@@ -1,5 +1,5 @@
 Workspace {
-    members: ["server", "web/console", "vendor/blood-web/web"]
+    members: ["js", "tools/jsrun", "server", "web/console", "vendor/blood-web/web"]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
