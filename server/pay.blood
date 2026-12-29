@@ -1,0 +1,253 @@
+/// Online payment through an Epay gateway, the default one of New API: a signed form takes the buyer to the
+/// gateway, and the gateway calls back once the money arrived. Prices are never taken from the browser.
+namespace server
+
+priv const PAID: str = "success"
+priv const UNPAID: str = "pending"
+priv const EPAY: str = "epay"
+priv const ORDER_COLUMNS: str = "id, user_id, amount, credit_quota, money, trade_no, payment_method, payment_provider, create_time, complete_time, status"
+/// People see their own orders of the last 30 days; administrators see all.
+priv const OWN_ORDERS_S: i64 = 2_592_000
+
+@derive(sql.Row)
+priv struct Order {
+    id: i64, user_id: i64, amount: i64, credit_quota: i64, money: f64, trade_no: str, payment_method: str,
+    payment_provider: str, create_time: i64, complete_time: i64, status: str,
+}
+
+priv fn Order.json(o: Order) -> str {
+    let out = "{\"id\":${o.id},\"user_id\":${o.user_id},\"amount\":${o.amount},\"credit_quota\":${o.credit_quota},\"money\":${jnum(o.money)},"
+    out.push("\"trade_no\":${jstr(o.trade_no)},\"payment_method\":${jstr(o.payment_method)},\"payment_provider\":${jstr(o.payment_provider)},")
+    out.push("\"create_time\":${o.create_time},\"complete_time\":${o.complete_time},\"status\":${jstr(o.status)}}")
+    out
+}
+
+@derive(std.Json)
+priv struct PayForm { amount: i64 = 0, payment_method: str = "" }
+
+@derive(std.Json)
+priv struct TradeForm { trade_no: str = "" }
+
+/// What the console needs to offer: ways to pay, amounts and discounts.
+pub fn topup_info() -> http.Response needs { sql.Db } {
+    let on = agreed()
+    let ways = if on { setting("PayMethods") } else { "[]" }
+    let out = "{\"amount_options\":${setting("payment_setting.amount_options")},\"creem_products\":\"[]\",\"discount\":${setting("payment_setting.amount_discount")},"
+    out.push("\"enable_creem_topup\":false,\"enable_online_topup\":${on && gateway() is .Some(_) && !ways_to_pay().is_empty()},\"enable_redemption\":$on,")
+    out.push("\"enable_stripe_topup\":false,\"enable_waffo_pancake_topup\":false,\"enable_waffo_topup\":false,\"min_topup\":${setting_int("MinTopUp")},")
+    out.push("\"pay_methods\":$ways,\"payment_compliance_confirmed\":$on,\"payment_compliance_terms_version\":\"v1\",\"stripe_min_topup\":1,")
+    out.push("\"topup_link\":${jstr(setting("TopUpLink"))},\"waffo_min_topup\":1,\"waffo_pancake_min_topup\":1,\"waffo_pay_methods\":null}")
+    ok_data(out)
+}
+
+priv struct Gateway { address: str, id: str, key: str }
+
+priv fn gateway() -> Option<Gateway> needs { sql.Db } {
+    let g = Gateway { address: setting("PayAddress").trim().clone(), id: setting("EpayId").trim().clone(), key: setting("EpayKey").trim().clone() }
+    if g.address.is_empty() || g.id.is_empty() || g.key.is_empty() { .None } else { .Some(g) }
+}
+
+/// The `type` of every way to pay.
+priv fn ways_to_pay() -> Vec<str> needs { sql.Db } {
+    let out: Vec<str> = []
+    for way in std.json.decode<Vec<std.Map<str, str>>>(setting("PayMethods")) ?? [] {
+        if way.get_cloned_str("type") is .Some(kind) { out.push(kind) }
+    }
+    out
+}
+
+/// Payment endpoints answer errors with `message: "error"` and the text in `data`.
+priv fn pay_error(text: str) -> http.Response { json_reply(200, "{\"message\":\"error\",\"data\":${jstr(text)}}") }
+
+/// Price in the gateway's currency: dollars × price × ratio of the buyer's group × discount of that amount.
+priv fn cost_of(me: User, amount: i64) -> f64 needs { sql.Db } {
+    let ratios = std.json.decode<std.Map<str, f64>>(setting("TopupGroupRatio")) ?? std.Map.new()
+    let discounts = std.json.decode<std.Map<str, f64>>(setting("payment_setting.amount_discount")) ?? std.Map.new()
+    let ratio = ratios.get(me.grp) ?? 1.0
+    let discount = discounts.get("$amount") ?? 1.0
+    let price = std.num.parse_f64(setting("Price").trim()) ?? 0.0
+    amount.to_f64() * price * (if ratio == 0.0 { 1.0 } else { ratio }) * (if discount <= 0.0 { 1.0 } else { discount })
+}
+
+priv fn amount_problem(me: User, amount: i64) -> Option<str> needs { sql.Db } {
+    let least = setting_int("MinTopUp")
+    if amount < least { return .Some("Top-up amount cannot be less than $least") }
+    if amount <= 0 { return .Some("Invalid top-up amount") }
+    let unit = QUOTA_PER_UNIT.to_i64()
+    if amount > MAX_WALLET / unit { return .Some("Top-up amount cannot exceed ${MAX_WALLET / unit}") }
+    if me.quota > MAX_WALLET - amount * unit { return .Some("Wallet quota limit exceeded") }
+    if cost_of(me, amount) < 0.01 { return .Some("Payment amount is too low") }
+    .None
+}
+
+/// `POST /api/user/amount`: what the amount costs.
+pub fn quote(me: User, req: http.Request) -> http.Response needs { sql.Db } {
+    let f = std.json.decode_bytes<PayForm>(req.body_bytes()) ?? return pay_error("Invalid parameters")
+    if amount_problem(me, f.amount) is .Some(why) { return pay_error(why) }
+    json_reply(200, "{\"message\":\"success\",\"data\":\"${std.text.fmt_f64_fixed(cost_of(me, f.amount), 2)}\"}")
+}
+
+/// `POST /api/user/pay`: writes the order down and answers the signed form that the browser posts to the gateway.
+pub fn start_payment(me: User, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if !agreed() { return pay_error(NOT_AGREED) }
+    let f = std.json.decode_bytes<PayForm>(req.body_bytes()) ?? return pay_error("Invalid parameters")
+    if amount_problem(me, f.amount) is .Some(why) { return pay_error(why) }
+    if !ways_to_pay().contains(f.payment_method) { return pay_error("Payment method does not exist") }
+    let .Some(g) = gateway() else { return pay_error("Payment information has not been configured by administrator") }
+    let now = now_s()
+    let trade_no = "USR${me.id}NO${random_text(6)}$now"
+    let money = std.text.fmt_f64_fixed(cost_of(me, f.amount), 2)
+    let home = trimmed_base(setting("ServerAddress"))
+    let back = trimmed_base(setting("CustomCallbackAddress"))
+    let callback = if back.is_empty() { home.clone() } else { back }
+    let params: Vec<(str, str)> = [
+        ("device", "pc"), ("money", money.clone()), ("name", "TUC${f.amount}"), ("notify_url", "$callback/api/user/epay/notify"),
+        ("out_trade_no", trade_no.clone()), ("pid", g.id.clone()), ("return_url", "$home/usage-logs"), ("type", f.payment_method.clone()),
+    ]
+    let .Some(sign) = signature(params, g.key) else { return pay_error("Failed to start payment") }
+    params.push(("sign", sign))
+    params.push(("sign_type", "MD5"))
+    let price = std.num.parse_f64(money) ?? 0.0
+    let quota = f.amount * QUOTA_PER_UNIT.to_i64()
+    let _ = sql"INSERT INTO top_ups(user_id, amount, credit_quota, money, trade_no, payment_method, payment_provider, create_time, status) VALUES(${me.id}, ${f.amount}, $quota, $price, $trade_no, ${f.payment_method}, $EPAY, $now, $UNPAID)".exec()?
+    let fields: Vec<str> = []
+    for (name, value) in params { fields.push("${jstr(name)}:${jstr(value)}") }
+    let data = jlist(fields)
+    json_reply(200, "{\"message\":\"success\",\"data\":{${data[1..data.len() - 1]}},\"url\":${jstr("${trimmed_base(g.address)}/submit.php")}}")
+}
+
+priv fn trimmed_base(address: str) -> str {
+    let a = address.trim()
+    let n = a.len()
+    while a[0..n].ends_with("/") { n -= 1 }
+    a[0..n].clone()
+}
+
+/// Epay's MD5 signature: the filled parameters sorted by name, then the merchant's key. A value with `&`
+/// could be read as two parameters, so it has no signature.
+priv fn signature(params: [(str, str)], key: str) -> Option<str> {
+    let parts: Vec<(str, str)> = []
+    for (name, value) in params {
+        if name == "sign" || name == "sign_type" || value.is_empty() { continue }
+        if name.contains("&") || name.contains("=") || value.contains("&") { return .None }
+        parts.push((name.clone(), value.clone()))
+    }
+    parts.sort_by({ a, b => std.text.cmp(a.0, b.0) })
+    let line = ""
+    for i in 0..parts.len() {
+        if i > 0 { line.push("&") }
+        line.push("${parts[i].0}=${parts[i].1}")
+    }
+    line.push(key)
+    .Some(std.enc.hex_str(std.crypto.md5(std.bytes.of_str(line))))
+}
+
+test "Epay signature" {
+    let params: Vec<(str, str)> = [
+        ("type", "alipay"), ("out_trade_no", "USR1NOICpUJI1798502705"), ("money", "73.00"), ("name", "TUC10"), ("device", "pc"), ("pid", "1001"),
+        ("notify_url", "http://localhost:3000/api/user/epay/notify"), ("return_url", "http://localhost:3000/usage-logs"), ("sign_type", "MD5"), ("empty", ""),
+    ]
+    // Made by New API for the same order.
+    assert (signature(params, "epay-test-key") ?? "") == "86f58e2ec365952c627e899800afd173"
+    params.push(("extra", "a&b=c"))
+    assert signature(params, "epay-test-key") is .None
+}
+
+/// Compares in the same time however much of `b` is right.
+priv fn same_text(a: str, b: str) -> bool { digest(a) == digest(b) }
+
+/// The gateway's call after a payment, `GET` or form `POST`, answered with a plain `success` or `fail`.
+/// The gateway repeats it until it reads `success`, so a repeated call must not credit twice.
+pub fn payment_news(query: str) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let done = payment_accepted(query)?
+    http.Response.text(200, if done { "success" } else { "fail" })
+}
+
+priv fn payment_accepted(query: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if !agreed() || query.len() > 8192 { return false }
+    let .Some(g) = gateway() else { return false }
+    let params: Vec<(str, str)> = []
+    for pair in query.split("&") {
+        let name = pair[0..(try pair.find("=")).ok() ?? pair.len()].clone()
+        if name.is_empty() { continue }
+        for p in params { if p.0 == name { return false } }
+        let value = query_value(query, name)
+        params.push((name, value))
+    }
+    let .Some(sign) = signature(params, g.key) else { return false }
+    if !same_text(sign, query_value(query, "sign")) { return false }
+    if query_value(query, "trade_status") != "TRADE_SUCCESS" { return true }
+    match settle_order(query_value(query, "out_trade_no"), query_value(query, "type"), true)? {
+        .Credited(o) => {
+            if User.find(o.user_id) is .Some(u) {
+                note(u, LOG_TOPUP, "Online top-up succeeded, amount added: ＄${six_places(o.credit_quota * 2)}, payment amount: ${std.text.fmt_f64_fixed(o.money, 6)}", "")?
+            }
+            true
+        }
+        .Already => true,
+        .Refused(_) => false,
+    }
+}
+
+priv enum Settled { Credited(Order), Already, Refused(str) }
+
+/// Marks the order paid and credits its buyer in one transaction, so it happens once or not at all.
+priv fn settle_order(trade_no: str, method: str, from_gateway: bool) -> Settled needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_s()
+    sql.tx_write<Settled>({ mut tx: sql.Tx =>
+        let found = tx.query_opt<Order>(sql"SELECT ${sql.unsafe_raw(ORDER_COLUMNS)} FROM top_ups WHERE trade_no = $trade_no")?
+        match found {
+            .None => .Refused("Top-up order does not exist"),
+            .Some(o) => {
+                if from_gateway && o.payment_provider != EPAY {
+                    .Refused("Top-up order does not exist")
+                } else if o.status == PAID {
+                    .Already
+                } else if o.status != UNPAID {
+                    .Refused("Order is not pending payment and cannot be completed")
+                } else {
+                    let paid_with = if method.is_empty() { o.payment_method.clone() } else { method.clone() }
+                    let credited = tx.exec(sql"UPDATE users SET quota = quota + ${o.credit_quota} WHERE id = ${o.user_id} AND quota <= ${MAX_WALLET - o.credit_quota}")?
+                    if credited == 1 {
+                        let _ = tx.exec(sql"UPDATE top_ups SET status = $PAID, complete_time = $now, payment_method = $paid_with WHERE id = ${o.id}")?
+                        .Credited(o)
+                    } else {
+                        .Refused("Wallet quota limit exceeded")
+                    }
+                }
+            }
+        }
+    })?
+}
+
+/// `POST /api/user/topup/complete`: an administrator vouches that the money arrived.
+pub fn complete_order(me: User, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let f = std.json.decode_bytes<TradeForm>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    if f.trade_no.is_empty() { return refuse("Invalid parameters") }
+    match settle_order(f.trade_no, "", false)? {
+        .Credited(o) => {
+            if User.find(o.user_id) is .Some(u) {
+                let other = "{\"admin_info\":{\"admin_id\":${me.id},\"admin_username\":${jstr(me.username)}}}"
+                note(u, LOG_TOPUP, "Administrator completed the order, amount added: ＄${six_places(o.credit_quota * 2)}, payment amount: ${std.text.fmt_f64_fixed(o.money, 6)}", other)?
+            }
+            ok_empty()
+        }
+        .Already => ok_empty(),
+        .Refused(why) => refuse(why),
+    }
+}
+
+/// Orders, newest first: one person's, or everyone's.
+pub fn list_orders(query: str, owner: Option<i64>) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let page = Page.of(query)
+    let word = query_value(query, "keyword")
+    let parts: Vec<sql.Query> = []
+    if owner is .Some(id) { parts.push(sql"user_id = $id AND create_time >= ${now_s() - OWN_ORDERS_S}") }
+    if !word.is_empty() { parts.push(sql"trade_no LIKE ${like_any(word)} ESCAPE '!'") }
+    let filter = sql.where_all(parts)
+    let total = sql"SELECT count(*) FROM top_ups $filter".scalar<i64>()?
+    let rows = sql"SELECT ${sql.unsafe_raw(ORDER_COLUMNS)} FROM top_ups $filter ORDER BY id DESC LIMIT ${page.size} OFFSET ${page.offset()}".query_as<Order>()?
+    let items: Vec<str> = []
+    for o in rows { items.push(o.json()) }
+    ok_data(page.json(total, items, ""))
+}

@@ -20,7 +20,9 @@ priv const CHAT_CHOICE_KEY: str = "playground_config"
 pub const CHAT_WIRE: str = "chat-wire"
 pub const CHAT_LIST: str = "chat-list"
 pub const FILE_SAVER: str = "file-saver"
+pub const PAY_FORM: str = "pay-form"
 priv const TIMER_THOUGHT: u32 = 800_000_000
+priv const TIMER_ORDERS: u32 = 800000001
 priv const STORE_LANG: u32 = 12
 priv const STORE_THEME: u32 = 15
 priv const MEDIA_DARK: u32 = 16
@@ -85,6 +87,11 @@ pub enum Ask {
     Invite
     TopupInfo
     Redeem
+    /// The price of an amount; `true` opens the confirmation with it.
+    Quote(bool)
+    Pay
+    Orders
+    FinishOrder
     Sessions
     EndSession(bool)
     EndOthers
@@ -120,7 +127,7 @@ pub struct Call {
 
 priv fn is_list(ask: Ask) -> bool {
     match ask {
-        .Catalog | .HealthAll | .HealthOne | .Keys | .Channels | .Logs | .Stat | .Users | .Groups | .Codes | .Me | .Sessions | .Usage | .Models | .Vendors | .Options => true,
+        .Catalog | .HealthAll | .HealthOne | .Keys | .Channels | .Logs | .Stat | .Users | .Groups | .Codes | .Me | .Sessions | .Orders | .Quote(_) | .Usage | .Models | .Vendors | .Options => true,
         _ => false,
     }
 }
@@ -341,6 +348,7 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
         .Wallet => {
             send(mut s, .Me, "GET", "/api/user/self", "", mut cmds)
             send(mut s, .Invite, "GET", "/api/user/aff", "", mut cmds)
+            s.wallet.amount = ""
             send(mut s, .TopupInfo, "GET", "/api/user/topup/info", "", mut cmds)
         }
         .Security => send(mut s, .Sessions, "GET", "/api/user/sessions", "", mut cmds),
@@ -652,6 +660,8 @@ pub fn State.field_text(s: State, field: Field) -> str {
         .CodeQuota => s.code_form.quota.clone(),
         .CodeCount => s.code_form.count.clone(),
         .RedeemCode => s.redeem_text.clone(),
+        .TopupAmount => s.wallet.amount.clone(),
+        .OrderSearch => s.wallet.word.clone(),
         .OldPassword => s.old_password.clone(),
         .DashFromDay => s.dash_form.from_day.clone(),
         .DashFromTime => s.dash_form.from_time.clone(),
@@ -704,6 +714,16 @@ priv fn typed(mut s: State, field: Field, move text: str, mut cmds: web.Cmds<Msg
             s.password_error = ""
         }
         .RedeemCode => s.redeem_text = text,
+        .TopupAmount => {
+            s.wallet.amount = text
+            s.wallet.preset = 0
+            ask_price(mut s, false, mut cmds)
+        }
+        .OrderSearch => {
+            s.wallet.word = text
+            s.wallet.page = 1
+            cmds.timeout(TIMER_ORDERS, 350)
+        }
         .DashFromDay => {
             s.dash_form.from_day = text
             s.dash_form.quick = 0
@@ -1361,6 +1381,7 @@ priv fn menu_selector(m: Menu, s_mobile: bool) -> str {
         .ChatMore(id) => "#menu-chat-$id",
         .Account => "#menu-account",
         .AccountPhone => "#menu-account-phone",
+        .OrdersSize => "#menu-orders-size",
         .Theme => "#menu-theme",
         .ThemePhone => "#menu-theme-phone",
         .SquareSort => "#menu-square-sort",
@@ -1397,6 +1418,31 @@ priv fn menu_selector(m: Menu, s_mobile: bool) -> str {
         .Bell => "#menu-bell",
         .Option(i) => "#menu-opt-$i",
     }
+}
+
+/// Asks what the typed amount costs. The answer for an amount typed earlier no longer counts.
+priv fn ask_price(mut s: State, open: bool, mut cmds: web.Cmds<Msg>) {
+    let i: u64 = 0
+    while i < s.calls.len() {
+        if s.calls[i].ask is .Quote(_) { let _ = try s.calls.swap_remove(i) } else { i += 1 }
+    }
+    let n = s.wallet.count()
+    let payable = false
+    for w in 0..s.wallet.info.pay_methods.len() { if n >= s.wallet.least(w) { payable = true } }
+    if !payable || !s.wallet.info.enable_online_topup {
+        s.wallet.cost = 0.0
+        s.wallet.asking = false
+        return
+    }
+    s.wallet.asking = true
+    send(mut s, .Quote(open), "POST", "/api/user/amount", "{\"amount\":$n}", mut cmds)
+}
+
+priv fn load_orders(mut s: State, mut cmds: web.Cmds<Msg>) {
+    s.wallet.loading = true
+    let base = if s.is_admin() { "/api/user/topup" } else { "/api/user/topup/self" }
+    let word = web.percent_encode(s.wallet.word.trim())
+    send(mut s, .Orders, "GET", "$base?p=${s.wallet.page}&page_size=${s.wallet.size}&keyword=$word", "", mut cmds)
 }
 
 /// Back to the first page of the list, with whatever filter changed.
@@ -1717,6 +1763,11 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             cmds.focus_sel("#confirm-delete")
         }
         .CloseDialog => {
+            if s.dialog == Dialog.Orders && s.wallet.finishing != 0 {
+                s.wallet.finishing = 0
+                s.busy = false
+                return true
+            }
             forget_passwords(mut s)
             s.dialog = .None
             s.busy = false
@@ -1750,6 +1801,12 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                 }
                 .EndOthers => send(mut s, .EndOthers, "POST", "/api/user/sessions/revoke-others", "", mut cmds),
                 .AdjustQuota(_) | .Verify | .ChangePassword | .DashFilter | .DashPrefs | .None => s.busy = false,
+                .Orders => {
+                    let no = ""
+                    for o in s.wallet.orders { if o.id == s.wallet.finishing { no = o.trade_no.clone() } }
+                    send(mut s, .FinishOrder, "POST", "/api/user/topup/complete", json_object([("trade_no", json_text(no))]), mut cmds)
+                }
+                .PayConfirm => s.busy = false,
                 .CleanLogs => send(mut s, .CleanLogs, "DELETE", "/api/log/?target_timestamp=${s.now - s.clean_days * 86_400}", "", mut cmds),
                 .DeleteModel(id) => {
                     let how = "remove_from_channels=${s.drop_from_channels}&remove_pricing=${s.drop_price}"
@@ -1850,6 +1907,52 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             }
             s.busy = true
             send(mut s, .Redeem, "POST", "/api/user/topup", json_object([("key", json_text(key))]), mut cmds)
+        }
+        .TopupPreset(n) => {
+            s.wallet.amount = "$n"
+            s.wallet.preset = n
+            ask_price(mut s, false, mut cmds)
+        }
+        .PickWay(i) => {
+            if s.wallet.way_busy || s.wallet.count() < s.wallet.least(i) { return false }
+            s.wallet.way = i
+            s.wallet.way_busy = true
+            ask_price(mut s, true, mut cmds)
+        }
+        .Pay => {
+            if s.busy { return false }
+            s.busy = true
+            let way = s.wallet.way_part(s.wallet.way, "type")
+            let body = json_object([("amount", "${s.wallet.count()}"), ("payment_method", json_text(way))])
+            send(mut s, .Pay, "POST", "/api/user/pay", body, mut cmds)
+        }
+        .OpenOrders => {
+            s.wallet.word = ""
+            s.wallet.page = 1
+            s.wallet.finishing = 0
+            s.wallet.orders = []
+            s.dialog = .Orders
+            cmds.focus_sel("#order-search")
+            load_orders(mut s, mut cmds)
+        }
+        .OrdersPage(n) => {
+            s.wallet.page = n
+            load_orders(mut s, mut cmds)
+        }
+        .OrdersSize(n) => {
+            s.menu = .None
+            s.wallet.size = n
+            s.wallet.page = 1
+            load_orders(mut s, mut cmds)
+        }
+        .OrderCopy(id) => {
+            for o in s.wallet.orders { if o.id == id { cmds.clipboard_write(o.trade_no) } }
+            s.copied = id
+            cmds.timeout(TIMER_COPIED, 2000)
+        }
+        .FinishOrder(id) => {
+            s.wallet.finishing = id
+            cmds.focus_sel("#confirm-delete")
         }
         .CopyInvite => {
             cmds.clipboard_write(s.invite_link())
@@ -2184,6 +2287,9 @@ pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool 
             if k.key != "Escape" { return false }
             if s.menu != Menu.None {
                 s.menu = .None
+            } else if s.dialog == Dialog.Orders && s.wallet.finishing != 0 {
+                s.wallet.finishing = 0
+                s.busy = false
             } else if s.dialog != Dialog.None {
                 s.dialog = .None
                 s.busy = false
@@ -2203,6 +2309,8 @@ pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool 
             }
             if id == TIMER_SEARCH {
                 reload_first(mut s, mut cmds)
+            } else if id == TIMER_ORDERS {
+                load_orders(mut s, mut cmds)
             } else if id == TIMER_THOUGHT {
                 for i in 0..s.play.log.len() { if s.play.log[i].stage != Stage.Arriving { s.play.log[i].thinking_open = false } }
             } else if id == TIMER_COPIED {
@@ -2532,7 +2640,58 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
             }
         }
         .Invite => s.invite = (std.json.decode<TextReply>(body) ?? TextReply {}).data,
-        .TopupInfo => s.can_redeem = (std.json.decode<TopupReply>(body) ?? TopupReply {}).data.enable_redemption,
+        .TopupInfo => {
+            s.wallet.info = (std.json.decode<TopupReply>(body) ?? TopupReply {}).data.clone()
+            s.wallet.ready = true
+            s.wallet.way_busy = false
+            if s.wallet.amount.is_empty() {
+                s.wallet.amount = "${s.wallet.least(0)}"
+                s.wallet.preset = 0
+                ask_price(mut s, false, mut cmds)
+            }
+        }
+        .Quote(open) => {
+            s.wallet.asking = false
+            s.wallet.way_busy = false
+            let got = std.json.decode<PayReply>(body) ?? PayReply {}
+            let cost = std.num.parse_f64(got.data) ?? 0.0
+            s.wallet.cost = if got.message == "success" { cost } else { 0.0 }
+            if !open { return }
+            if s.wallet.cost > 0.0 {
+                s.dialog = .PayConfirm
+                cmds.focus_sel("#pay-now")
+            } else {
+                toast(mut s, false, if got.data.is_empty() { "Payment request failed" } else { got.data }, mut cmds)
+            }
+        }
+        .Pay => {
+            s.busy = false
+            if (std.json.decode<PayState>(body) ?? PayState {}).message == "success" {
+                s.dialog = .None
+                cmds.port(PAY_FORM, body)
+                toast(mut s, true, "Redirecting to payment page...", mut cmds)
+            } else {
+                let why = (std.json.decode<PayReply>(body) ?? PayReply {}).data
+                toast(mut s, false, if why.is_empty() { "Payment request failed" } else { why }, mut cmds)
+            }
+        }
+        .Orders => {
+            s.wallet.loading = false
+            let got = std.json.decode<OrdersReply>(body) ?? OrdersReply { message: "Failed to load billing history" }
+            if got.success {
+                s.wallet.orders = got.data.items.clone()
+                s.wallet.total = got.data.total
+            } else {
+                toast(mut s, false, got.message, mut cmds)
+            }
+        }
+        .FinishOrder => {
+            if worked(mut s, r, "Order completed successfully", mut cmds) {
+                s.wallet.finishing = 0
+                load_orders(mut s, mut cmds)
+                send(mut s, .Me, "GET", "/api/user/self", "", mut cmds)
+            }
+        }
         .Redeem => {
             let added = (std.json.decode<CountReply>(body) ?? CountReply {}).data
             if worked(mut s, r, "Redemption successful! Added: $$${dollars(added, 4)}", mut cmds) {

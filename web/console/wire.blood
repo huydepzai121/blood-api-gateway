@@ -324,7 +324,40 @@ pub struct SavedPrefs {
 pub struct MeReply { pub data: Option<User> = .None }
 
 @derive(std.Json)
-pub struct TopupInfo { pub enable_redemption: bool = false }
+pub struct TopupInfo {
+    pub enable_redemption: bool = false
+    pub enable_online_topup: bool = false
+    pub amount_options: Vec<f64> = []
+    pub discount: std.Map<str, f64> = std.Map.new()
+    pub min_topup: i64 = 1
+    /// Each has a `name`, a `type`, maybe an `icon` and a smallest amount `min_topup`.
+    pub pay_methods: Vec<std.Map<str, str>> = []
+}
+
+@derive(std.Json)
+pub struct Order {
+    pub id: i64 = 0
+    pub user_id: i64 = 0
+    pub amount: i64 = 0
+    pub money: f64 = 0.0
+    pub trade_no: str = ""
+    pub payment_method: str = ""
+    pub create_time: i64 = 0
+    pub status: str = ""
+}
+
+@derive(std.Json)
+pub struct OrderPage { pub total: i64 = 0, pub items: Vec<Order> = [] }
+
+@derive(std.Json)
+pub struct OrdersReply { pub success: bool = false, pub message: str = "", pub data: OrderPage = OrderPage {} }
+
+/// Payment calls say `success` or `error` in `message`; the price or the error text is in `data`.
+@derive(std.Json)
+pub struct PayReply { pub message: str = "", pub data: str = "" }
+
+@derive(std.Json)
+pub struct PayState { pub message: str = "" }
 
 @derive(std.Json)
 pub struct TopupReply { pub data: TopupInfo = TopupInfo {} }

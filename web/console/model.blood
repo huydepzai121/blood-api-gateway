@@ -52,6 +52,7 @@ pub enum Menu {
     LangPick
     Account
     AccountPhone
+    OrdersSize
     Theme
     ThemePhone
     SquareSort
@@ -134,6 +135,49 @@ pub enum Dialog {
     DeleteModel(i64)
     DeleteVendor(i64)
     CleanLogs
+    PayConfirm
+    Orders
+}
+
+/// The form for paying online, and the list of orders.
+pub struct Wallet {
+    pub ready: bool = false
+    pub info: TopupInfo = TopupInfo { enable_redemption: true }
+    pub amount: str = ""
+    pub preset: i64 = 0
+    /// Price of `amount` as the server quoted it.
+    pub cost: f64 = 0.0
+    pub asking: bool = false
+    /// Place in `info.pay_methods`.
+    pub way: u64 = 0
+    pub way_busy: bool = false
+    pub orders: Vec<Order> = []
+    pub total: i64 = 0
+    pub page: i64 = 1
+    pub size: i64 = 10
+    pub word: str = ""
+    pub loading: bool = false
+    /// Order that an administrator is about to mark as paid, or 0.
+    pub finishing: i64 = 0
+}
+
+pub fn Wallet.count(w: Wallet) -> i64 { std.num.parse_i64(w.amount.trim()) ?? 0 }
+
+/// Smallest amount that way to pay number `i` takes.
+pub fn Wallet.least(w: Wallet, i: u64) -> i64 {
+    if i >= w.info.pay_methods.len() { return w.info.min_topup }
+    let own = w.info.pay_methods[i].get_cloned_str("min_topup") ?? ""
+    std.num.max(w.info.min_topup, std.num.parse_i64(own.trim()) ?? 0)
+}
+
+pub fn Wallet.way_part(w: Wallet, i: u64, name: str) -> str {
+    if i >= w.info.pay_methods.len() { return "" }
+    w.info.pay_methods[i].get_cloned_str(name) ?? ""
+}
+
+pub fn Wallet.discount(w: Wallet, amount: i64) -> f64 {
+    let d = w.info.discount.get("$amount") ?? 1.0
+    if d <= 0.0 { 1.0 } else { d }
 }
 
 /// What an administrator can do to an account from its row menu.
@@ -223,6 +267,8 @@ pub enum Field {
     CodeQuota
     CodeCount
     RedeemCode
+    TopupAmount
+    OrderSearch
     OldPassword
     DashFromDay
     DashFromTime
@@ -381,6 +427,16 @@ pub enum Msg {
     CodeExpiry(i64)
     SaveCode
     Redeem
+    TopupPreset(i64)
+    /// Opens the confirmation for this way to pay.
+    PickWay(u64)
+    Pay
+    OpenOrders
+    OrdersPage(i64)
+    OrdersSize(i64)
+    OrderCopy(i64)
+    /// Asks before order number … counts as paid.
+    FinishOrder(i64)
     CopyInvite
     CopyUserId
     OpenPassword
@@ -764,7 +820,7 @@ pub struct State {
     /// `https://host` of this page, for links to it.
     pub origin: str = ""
     pub invite: str = ""
-    pub can_redeem: bool = true
+    pub wallet: Wallet = Wallet {}
     pub redeem_text: str = ""
     pub sessions: Vec<LoginSession> = []
     pub old_password: str = ""

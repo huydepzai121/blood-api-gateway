@@ -70,7 +70,7 @@ pub const SECTIONS: [Section; 39] = [
 ]
 
 /// Settings the gateway or the console acts on. The others are kept, and used by nothing yet.
-pub const WORKING: [str; 31] = [
+pub const WORKING: [str; 46] = [
     "SystemName",
     "Logo",
     "Notice",
@@ -102,6 +102,21 @@ pub const WORKING: [str; 31] = [
     "DefaultCollapseSidebar",
     "SelfUseModeEnabled",
     "LogConsumeEnabled",
+    "Price",
+    "USDExchangeRate",
+    "MinTopUp",
+    "PayMethods",
+    "payment_setting.amount_options",
+    "payment_setting.amount_discount",
+    "TopupGroupRatio",
+    "PayAddress",
+    "CustomCallbackAddress",
+    "EpayId",
+    "EpayKey",
+    "claude.default_max_tokens",
+    "perf_metrics_setting.enabled",
+    "perf_metrics_setting.bucket_time",
+    "perf_metrics_setting.retention_days",
 ]
 
 priv fn open(class: str) -> Item { Item { part: .Open, options: class.clone() } }
@@ -377,6 +392,36 @@ priv fn billing_group_pricing() -> Vec<Item> {
 priv fn billing_payment() -> Vec<Item> {
     [
         special("compliance"),
+        open("space-y-4"),
+        open(""),
+        words_of("h3", "text-lg font-medium", "General Settings"),
+        words_of("p", "text-muted-foreground text-sm", "Shared configuration for all payment gateways"),
+        end(),
+        open("grid gap-6 md:grid-cols-2"),
+        number("Price", "Price (local currency / USD)", "", "How much to charge for each US dollar of balance (Epay)"),
+        number("MinTopUp", "Minimum top-up (USD)", "", "Smallest USD amount users can recharge (Epay)"),
+        end(),
+        table("PayMethods", "Payment methods", "The type is sent to Epay as the type parameter.", "Add method", "name=Name|type=Payment type key|icon=Icon|min_topup=Min Top-up", "No payment methods configured"),
+        open("grid gap-6 md:grid-cols-2 md:items-start"),
+        json_box("payment_setting.amount_options", "Top-up amount options", "Preset recharge amounts (JSON array)"),
+        json_box("payment_setting.amount_discount", "Amount discount", "Discount map by recharge amount (JSON object)"),
+        end(),
+        json_box("TopupGroupRatio", "Top-up group ratios", "Multiplier for recharge pricing based on user groups."),
+        end(),
+        rule(),
+        open("space-y-4"),
+        open(""),
+        words_of("h3", "text-lg font-medium", "Epay Gateway"),
+        words_of("p", "text-muted-foreground text-sm", "Configuration for Epay payment integration"),
+        end(),
+        open("grid gap-6 md:grid-cols-2"),
+        field("PayAddress", "Epay endpoint", "https://pay.example.com", "Base address provided by your Epay service"),
+        field("CustomCallbackAddress", "Callback address", "https://gateway.example.com", "Optional callback override. Leave blank to use server address"),
+        field("EpayId", "Epay merchant ID", "10001", ""),
+        secret("EpayKey", "Epay secret key", "Enter new key to update", "Leave blank unless rotating the secret"),
+        end(),
+        end(),
+        words_of("p", "text-muted-foreground text-sm", "Stripe, Creem and Waffo are not part of this version yet, and Epay works with MD5 signatures only."),
     ]
 }
 

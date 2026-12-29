@@ -39,6 +39,8 @@ pub fn answer(req: http.Request, path: str, web_dir: str, started: i64, rid: str
         "GET /api/pricing" => return if may_see(req, "nav.pricing") { price_list(current_user(req))? } else { forbidden() },
         "GET /api/perf-metrics/summary" => return if may_see(req, "nav.pricing") { health_summary(query, current_user(req))? } else { forbidden() },
         "GET /api/perf-metrics" => return if may_see(req, "nav.pricing") { health_of(query, current_user(req))? } else { forbidden() },
+        "GET /api/user/epay/notify" => return payment_news(query)?,
+        "POST /api/user/epay/notify" => return payment_news(std.text.from_utf8_lossy(req.body_bytes()))?,
         "POST /api/user/login" => return sign_in(req)?,
         "POST /api/user/register" => return register(req)?,
         "POST /api/user/auth/refresh" => return refresh_session(req)?,
@@ -62,6 +64,9 @@ pub fn answer(req: http.Request, path: str, web_dir: str, started: i64, rid: str
         "GET /api/user/aff" => return invite_code(user)?,
         "GET /api/user/topup/info" => return topup_info(),
         "POST /api/user/topup" => return redeem(user, req)?,
+        "GET /api/user/topup/self" => return list_orders(query, .Some(user.id))?,
+        "POST /api/user/amount" => return quote(user, req),
+        "POST /api/user/pay" => return start_payment(user, req)?,
         "GET /api/user/sessions" => return list_sessions(user, req)?,
         "POST /api/user/sessions/revoke-others" => return end_other_sessions(user, req)?,
         "GET /api/verify/methods" => return proof_methods(query),
@@ -106,6 +111,8 @@ pub fn answer(req: http.Request, path: str, web_dir: str, started: i64, rid: str
         "POST /api/user" => return add_user(user, req)?,
         "PUT /api/user" => return update_user(user, req)?,
         "POST /api/user/manage" => return manage_user(user, req)?,
+        "GET /api/user/topup" => return list_orders(query, .None)?,
+        "POST /api/user/topup/complete" => return complete_order(user, req)?,
         "GET /api/redemption" | "GET /api/redemption/search" => return list_codes(query)?,
         "POST /api/redemption" => return add_codes(user, req)?,
         "PUT /api/redemption" => return update_code(req, !query_value(query, "status_only").is_empty())?,
@@ -180,7 +187,7 @@ priv fn status(started: i64) -> http.Response needs { sql.Db } {
     let out = "{\"setup\":${is_set_up()},\"start_time\":$started,\"version\":${jstr(VERSION)},\"system_name\":${jstr(setting("SystemName"))},"
     out.push("\"logo\":${jstr(setting("Logo"))},\"theme\":\"default\",\"footer_html\":${jstr(setting("Footer"))},")
     out.push("\"docs_link\":${jstr(setting("general_setting.docs_link"))},\"quota_per_unit\":$QUOTA_PER_UNIT,")
-    out.push("\"display_in_currency\":true,\"quota_display_type\":\"USD\",\"price\":7.3,\"usd_exchange_rate\":7.3,\"stripe_unit_price\":8,")
+    out.push("\"display_in_currency\":true,\"quota_display_type\":\"USD\",\"price\":${jnum(std.num.parse_f64(setting("Price").trim()) ?? 7.3)},\"usd_exchange_rate\":${jnum(std.num.parse_f64(setting("USDExchangeRate").trim()) ?? 7.3)},\"stripe_unit_price\":8,")
     out.push("\"self_use_mode_enabled\":${setting_on("SelfUseModeEnabled")},\"demo_site_enabled\":${setting_on("DemoSiteEnabled")},")
     out.push("\"register_enabled\":${setting_on("RegisterEnabled")},\"password_login_enabled\":true,")
     out.push("\"password_register_enabled\":${setting_on("PasswordRegisterEnabled")},\"password_login_encryption_enabled\":false,")

@@ -40,6 +40,7 @@ pub fn default_of(key: str) -> str {
         "ModelRequestRateLimitSuccessCount" => "1000",
         "PasswordLoginEnabled" => "true",
         "PasswordRegisterEnabled" => "true",
+        "PayMethods" => "[{\"icon\":\"SiAlipay\",\"name\":\"支付宝\",\"type\":\"alipay\"},{\"icon\":\"SiWechat\",\"name\":\"微信\",\"type\":\"wxpay\"},{\"icon\":\"LuCreditCard\",\"min_topup\":\"50\",\"name\":\"自定义1\",\"type\":\"custom1\"}]",
         "Price" => "7.3",
         "QuotaForInvitee" => "0",
         "QuotaForInviter" => "0",
@@ -57,6 +58,7 @@ pub fn default_of(key: str) -> str {
         "TaskEnabled" => "true",
         "TelegramOAuthEnabled" => "false",
         "TurnstileCheckEnabled" => "false",
+        "TopupGroupRatio" => "{\"default\":1,\"svip\":1,\"vip\":1}",
         "USDExchangeRate" => "7.3",
         "WeChatAuthEnabled" => "false",
         "WorkerAllowHttpImageRequestEnabled" => "false",
@@ -154,7 +156,7 @@ pub fn setting_int(key: str) -> i64 needs { sql.Db } { std.num.parse_i64(setting
 /// Values that are accepted but never sent back.
 priv fn is_secret(key: str) -> bool {
     match key {
-        "SMTPToken" | "ResendKey" | "WorkerValidKey" | "TurnstileSecretKey" | "GitHubClientSecret" | "discord.client_secret"
+        "EpayKey" | "SMTPToken" | "ResendKey" | "WorkerValidKey" | "TurnstileSecretKey" | "GitHubClientSecret" | "discord.client_secret"
         | "oidc.client_secret" | "TelegramBotToken" | "telegram.client_secret" | "LinuxDOClientSecret" | "WeChatServerToken" => true,
         _ => false,
     }
@@ -195,6 +197,13 @@ priv fn setting_problem(o: Setting) -> Option<str> {
     if d.starts_with("{") || d.starts_with("[") {
         if !is_json(v) { return .Some("${o.key} is not valid JSON") }
     }
+    if o.key == "PayMethods" && (try std.json.decode<Vec<std.Map<str, str>>>(v)).is_err() { return .Some("${o.key} is not valid JSON") }
+    if (o.key == "TopupGroupRatio" || o.key == "payment_setting.amount_discount") && (try std.json.decode<std.Map<str, f64>>(v)).is_err() {
+        return .Some("${o.key} is not valid JSON")
+    }
+    if o.key == "payment_setting.amount_options" && (try std.json.decode<Vec<i64>>(v)).is_err() { return .Some("${o.key} is not valid JSON") }
+    if o.key == "payment_setting.epay_sign_type" && v != "MD5" { return .Some("Only MD5 signatures work in this version") }
+    if o.key == "PayAddress" && !v.is_empty() && !v.starts_with("https://") && !v.starts_with("http://") { return .Some("Invalid parameters") }
     if o.key == "list.groups" { return groups_problem(v) }
     .None
 }

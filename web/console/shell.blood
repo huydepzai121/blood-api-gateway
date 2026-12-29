@@ -112,6 +112,8 @@ pub fn draw_layers(s: State, mut v: web.View<Msg>) {
         .CleanLogs => confirm_dialog(s, "Clean logs", "This permanently removes every log entry older than the chosen time. The usage dashboards are built from the same entries.", "Clean logs", mut v),
         .DeleteModel(id) => draw_delete_model(s, id, mut v),
         .DeleteVendor(id) => draw_delete_vendor(s, id, mut v),
+        .PayConfirm => draw_pay_confirm(s, mut v),
+        .Orders => draw_orders(s, mut v),
         .DashFilter => draw_dash_filter(s, mut v),
         .DashPrefs => draw_dash_prefs(s, mut v),
     }
@@ -123,6 +125,7 @@ pub fn draw_layers(s: State, mut v: web.View<Msg>) {
             .Theme | .ThemePhone => draw_theme_menu(s, mut v),
             .SquareSort => draw_square_sorts(s, mut v),
             .SquareHead => draw_square_head(s, mut v),
+            .OrdersSize => draw_order_sizes(s, mut v),
             .PageSize => draw_page_sizes(s, mut v),
             .KeyRow(id) => draw_key_menu(s, id, mut v),
             .KeyStatus => draw_key_statuses(s, mut v),

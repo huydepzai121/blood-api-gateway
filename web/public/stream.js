@@ -68,4 +68,28 @@
       setTimeout(() => URL.revokeObjectURL(link.href), 1000);
     },
   };
+
+  // Port message: the server's answer {url, data}. Posts the signed order to the payment gateway, in a new
+  // tab where the browser allows that after a request (Safari does not).
+  hooks.pay = {
+    onPort(_el, message) {
+      const { url, data } = JSON.parse(message);
+      if (!/^https?:\/\//.test(url)) return;
+      const form = document.createElement("form");
+      form.action = url;
+      form.method = "POST";
+      const agent = navigator.userAgent;
+      if (!agent.includes("Safari") || agent.includes("Chrome")) form.target = "_blank";
+      for (const [name, value] of Object.entries(data)) {
+        const input = document.createElement("input");
+        input.type = "hidden";
+        input.name = name;
+        input.value = value;
+        form.append(input);
+      }
+      document.body.append(form);
+      form.submit();
+      form.remove();
+    },
+  };
 })();

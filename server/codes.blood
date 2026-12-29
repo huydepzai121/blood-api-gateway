@@ -7,7 +7,7 @@ priv const CODE_COLUMNS: str = "id, user_id, key, status, name, quota, created_t
 priv const CODE_UNUSED: i64 = 1
 priv const CODE_DISABLED: i64 = 2
 priv const CODE_USED: i64 = 3
-priv const NOT_AGREED: str = "Payment, redemption, subscription, and invitation reward features are disabled. The administrator must confirm compliance terms before enabling them."
+pub const NOT_AGREED: str = "Payment, redemption, subscription, and invitation reward features are disabled. The administrator must confirm compliance terms before enabling them."
 
 @derive(sql.Row)
 pub struct Code {
@@ -45,7 +45,7 @@ pub fn Code.find(id: i64) -> Option<Code> needs { sql.Db } {
     sql"SELECT ${sql.unsafe_raw(CODE_COLUMNS)} FROM redemptions WHERE id = $id".query_opt<Code>() ?? .None
 }
 
-priv fn agreed() -> bool needs { sql.Db } { option_value("payment_setting.compliance_confirmed", "false") == "true" }
+pub fn agreed() -> bool needs { sql.Db } { option_value("payment_setting.compliance_confirmed", "false") == "true" }
 
 /// The root user takes responsibility for the payment features, once for the whole system.
 pub fn confirm_terms(me: User, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
@@ -57,11 +57,6 @@ pub fn confirm_terms(me: User, req: http.Request) -> http.Response needs { sql.D
     set_option("payment_setting.compliance_confirmed_at", "$now")?
     set_option("payment_setting.compliance_confirmed_by", "${me.id}")?
     ok_data("{\"confirmed\":true,\"terms_version\":\"v1\",\"confirmed_at\":$now,\"confirmed_by\":${me.id}}")
-}
-
-pub fn topup_info() -> http.Response needs { sql.Db } {
-    let on = agreed()
-    ok_data("{\"amount_options\":[10,20,50,100,200,500],\"creem_products\":\"[]\",\"discount\":{},\"enable_creem_topup\":false,\"enable_online_topup\":false,\"enable_redemption\":$on,\"enable_stripe_topup\":false,\"enable_waffo_pancake_topup\":false,\"enable_waffo_topup\":false,\"min_topup\":1,\"pay_methods\":[],\"payment_compliance_confirmed\":$on,\"payment_compliance_terms_version\":\"v1\",\"stripe_min_topup\":1,\"topup_link\":${jstr(setting("TopUpLink"))},\"waffo_min_topup\":1,\"waffo_pancake_min_topup\":1,\"waffo_pay_methods\":null}")
 }
 
 pub fn list_codes(query: str) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
@@ -150,7 +145,7 @@ pub fn delete_codes(req: http.Request) -> http.Response needs { sql.Db } fails {
 }
 
 /// Millionths as a decimal number: `10000000` is `10.000000`.
-priv fn six_places(millionths: i64) -> str {
+pub fn six_places(millionths: i64) -> str {
     let rest = "${millionths % 1_000_000}"
     while rest.len() < 6 { rest = "0$rest" }
     "${millionths / 1_000_000}.$rest"

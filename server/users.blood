@@ -2,7 +2,7 @@
 namespace server
 
 /// New API's ceiling for a balance.
-priv const MAX_WALLET: i64 = 500_000_000_000_000
+pub const MAX_WALLET: i64 = 500_000_000_000_000
 
 priv fn User.admin_json(u: User, remark: str) -> str {
     let out = "{\"id\":${u.id},\"username\":${jstr(u.username)},\"password\":\"\",\"original_password\":\"\",\"display_name\":${jstr(u.display_name)},"

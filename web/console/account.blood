@@ -12,6 +12,11 @@ priv const TWO_COLUMNS: str = "grid gap-4 sm:gap-5 xl:grid-cols-[minmax(0,1fr)_m
 
 pub fn draw_wallet(s: State, mut v: web.View<Msg>) {
     page_heading("Wallet", mut v)
+    v.span { v =>
+        v.attr("id", PAY_FORM)
+        v.attr("hidden", "")
+        v.attr("data-bw-hook", "pay")
+    }
     box(mut v, ACCOUNT_BODY) { v =>
         box(mut v, "mx-auto flex w-full max-w-7xl flex-col gap-4 sm:gap-5") { v =>
             box(mut v, "grid grid-cols-3 divide-x rounded-lg border") { v =>
@@ -34,8 +39,9 @@ pub fn draw_wallet(s: State, mut v: web.View<Msg>) {
                                     v.button { v =>
                                         v.class(HISTORY_BUTTON)
                                         v.attr("type", "button")
+                                        v.attr("id", "order-history")
                                         v.attr("data-slot", "button")
-                                        v.on_click(.Unavailable)
+                                        v.on_click(.OpenOrders)
                                         icon(mut v, "receipt", "24", "h-4 w-4")
                                         v.text("Order History")
                                     }
@@ -45,17 +51,21 @@ pub fn draw_wallet(s: State, mut v: web.View<Msg>) {
                         v.div { v =>
                             v.class("group-data-[size=sm]/card:px-3 p-3 sm:p-5 space-y-4 sm:space-y-6")
                             v.attr("data-slot", "card-content")
-                            v.div { v =>
-                                v.class(ALERT_PLAIN)
-                                v.attr("data-slot", "alert")
-                                v.attr("role", "alert")
+                            if s.wallet.info.enable_online_topup {
+                                pay_form(s, mut v)
+                            } else if s.wallet.ready {
                                 v.div { v =>
-                                    v.class(ALERT_TEXT)
-                                    v.attr("data-slot", "alert-description")
-                                    v.text("Online topup is not enabled. Please use redemption code or contact administrator.")
+                                    v.class(ALERT_PLAIN)
+                                    v.attr("data-slot", "alert")
+                                    v.attr("role", "alert")
+                                    v.div { v =>
+                                        v.class(ALERT_TEXT)
+                                        v.attr("data-slot", "alert-description")
+                                        v.text("Online topup is not enabled. Please use redemption code or contact administrator.")
+                                    }
                                 }
                             }
-                            if s.can_redeem {
+                            if s.wallet.info.enable_redemption {
                                 box(mut v, "space-y-2.5 border-t pt-4 sm:space-y-3 sm:pt-6") { v =>
                                     box(mut v, "flex items-center gap-2") { v =>
                                         v.span { v =>
@@ -175,6 +185,558 @@ test "counts are grouped by thousands" {
     assert grouped(1234567) == "1,234,567"
     assert grouped(-1000) == "-1,000"
 }
+
+/// Amounts, the price and the ways to pay.
+priv fn pay_form(s: State, mut v: web.View<Msg>) {
+    let w = s.wallet
+    let count = w.count()
+    box(mut v, "space-y-4 sm:space-y-6") { v =>
+        if !w.info.amount_options.is_empty() {
+            box(mut v, "space-y-2.5 sm:space-y-3") { v =>
+                v.label { v =>
+                    v.class(REDEEM_LABEL)
+                    v.attr("data-slot", "label")
+                    v.text("Amount")
+                }
+                box(mut v, "grid grid-cols-2 gap-1.5 sm:gap-3 md:grid-cols-4") { v =>
+                    for option in w.info.amount_options {
+                        preset_button(s, option.to_i64(), mut v)
+                    }
+                }
+            }
+        }
+        box(mut v, "space-y-2.5 sm:space-y-3") { v =>
+            v.label { v =>
+                v.class(REDEEM_LABEL)
+                v.attr("data-slot", "label")
+                v.attr("for", "topup-amount")
+                v.text("Custom Amount")
+            }
+            box(mut v, "grid grid-cols-[minmax(0,1fr)_minmax(110px,0.55fr)] gap-2 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-center") { v =>
+                v.input { v =>
+                    v.class(AMOUNT_INPUT)
+                    v.attr("id", "topup-amount")
+                    v.attr("type", "number")
+                    v.attr("min", "${w.info.min_topup}")
+                    v.attr("placeholder", "Minimum ${w.info.min_topup}")
+                    v.attr("data-slot", "input")
+                    v.prop_str("value", w.amount)
+                    v.on_input(.Type(.TopupAmount))
+                }
+                box(mut v, "bg-muted/30 flex min-h-9 items-center justify-between gap-2 rounded-md border px-3 lg:min-w-52") { v =>
+                    leaf(mut v, "span", "text-muted-foreground truncate text-xs", "Amount to pay:")
+                    if w.asking {
+                        v.div { v =>
+                            v.class("bg-muted animate-pulse rounded-md h-5 w-16")
+                            v.attr("data-slot", "skeleton")
+                        }
+                    } else {
+                        v.span { v =>
+                            v.class("text-sm font-semibold")
+                            v.attr("id", "topup-cost")
+                            v.text(local_price(w.cost))
+                        }
+                    }
+                }
+            }
+        }
+        box(mut v, "space-y-2.5 sm:space-y-3") { v =>
+            v.label { v =>
+                v.class(REDEEM_LABEL)
+                v.attr("data-slot", "label")
+                v.text("Payment Method")
+            }
+            if w.info.pay_methods.is_empty() {
+                v.div { v =>
+                    v.class(ALERT_PLAIN)
+                    v.attr("data-slot", "alert")
+                    v.attr("role", "alert")
+                    v.div { v =>
+                        v.class(ALERT_TEXT)
+                        v.attr("data-slot", "alert-description")
+                        v.text("No payment methods available. Please contact administrator.")
+                    }
+                }
+            } else {
+                box(mut v, "grid grid-cols-2 gap-1.5 sm:gap-3 lg:grid-cols-3") { v =>
+                    for i in 0..w.info.pay_methods.len() {
+                        let least = w.least(i)
+                        let name = w.way_part(i, "name")
+                        let low = least > count
+                        let off = low || w.way_busy
+                        v.button { v =>
+                            v.class(WAY_BUTTON)
+                            v.attr("type", "button")
+                            v.attr("data-slot", "button")
+                            v.attr("aria-label", if low { "$name. ${s.tr("Minimum topup amount: $least")}" } else { name.clone() })
+                            v.attr("title", if low { "Minimum topup amount: $least" } else { "" })
+                            v.disabled(off)
+                            v.on_click(.PickWay(i))
+                            if w.way_busy && w.way == i {
+                                icon(mut v, "loader-circle", "24", "h-4 w-4 animate-spin")
+                            } else {
+                                way_icon(w, i, mut v)
+                            }
+                            span(mut v, "flex min-w-0 flex-col items-start gap-0.5") { v =>
+                                v.span { v =>
+                                    v.class("max-w-full truncate")
+                                    v.attr("translate", "no")
+                                    v.text(name)
+                                }
+                                if low {
+                                    leaf(mut v, "span", "text-muted-foreground max-w-full truncate text-[11px] leading-4 font-normal", "Minimum: $least")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn preset_button(s: State, amount: i64, mut v: web.View<Msg>) {
+    let full = amount.to_f64() * s.site.price
+    let part = s.wallet.discount(amount)
+    v.button { v =>
+        v.class(if s.wallet.preset == amount { PRESET_ON } else { PRESET })
+        v.attr("type", "button")
+        v.attr("data-slot", "button")
+        v.on_click(.TopupPreset(amount))
+        box(mut v, "flex w-full items-center justify-between") { v =>
+            leaf(mut v, "div", "text-base font-semibold sm:text-lg", grouped(amount))
+            if part < 1.0 {
+                leaf(mut v, "div", "text-xs font-medium text-green-600", "${((1.0 - part) * 100.0 + 0.5).to_i64()}% OFF")
+            }
+        }
+        box(mut v, "text-muted-foreground mt-1.5 w-full text-xs sm:mt-2") { v =>
+            v.text("Pay ${local_price(full * part)}")
+            if part < 1.0 {
+                v.text(" ")
+                leaf(mut v, "span", "text-green-600", "• Save ${local_price(full - full * part)}")
+            }
+        }
+    }
+}
+
+priv fn way_icon(w: Wallet, i: u64, mut v: web.View<Msg>) {
+    let kind = w.way_part(i, "type")
+    if kind == "alipay" || kind == "wxpay" {
+        icon(mut v, "brand-$kind", "1", "em h-4 w-4")
+    } else {
+        icon(mut v, "credit-card", "24", "h-4 w-4")
+    }
+}
+
+/// An amount in the local currency, without a sign: `3,285`, `693.5`.
+priv fn local_price(x: f64) -> str {
+    let text = trim_decimal(x, if x >= 1.0 { 2 } else { 4 })
+    let dot = (try text.find(".")).ok() ?? text.len()
+    "${grouped(std.num.parse_i64(text[0..dot]) ?? 0)}${text[dot..text.len()]}"
+}
+
+test "prices in the local currency" {
+    assert local_price(3285.0) == "3,285"
+    assert local_price(693.5) == "693.5"
+    assert local_price(0.073) == "0.073"
+    assert local_price(0.0) == "0"
+}
+
+pub fn draw_pay_confirm(s: State, mut v: web.View<Msg>) {
+    let w = s.wallet
+    let part = w.discount(w.count())
+    let cut = part < 1.0 && w.cost > 0.0
+    v.div { v =>
+        v.class(OVERLAY_DIALOG)
+        if true { v.attr("data-open", "") }
+        v.attr("role", "presentation")
+        v.attr("data-slot", "alert-dialog-overlay")
+        v.on_click(.CloseDialog)
+    }
+    v.div { v =>
+        v.class(PAY_DIALOG)
+        if true { v.attr("data-open", "") }
+        v.attr("role", "alertdialog")
+        v.attr("aria-modal", "true")
+        v.attr("aria-label", "Confirm Payment")
+        v.attr("tabindex", "-1")
+        v.attr("data-slot", "alert-dialog-content")
+        v.attr("data-size", "default")
+        v.div { v =>
+            v.class(DIALOG_HEAD_LINE)
+            v.attr("data-slot", "alert-dialog-header")
+            v.h2 { v =>
+                v.class(PAY_TITLE)
+                v.attr("data-slot", "alert-dialog-title")
+                v.text("Confirm Payment")
+            }
+            v.p { v =>
+                v.class(DIALOG_TEXT)
+                v.attr("data-slot", "alert-dialog-description")
+                v.text("Review your payment details")
+            }
+        }
+        box(mut v, "space-y-3 py-3 sm:space-y-4 sm:py-4") { v =>
+            box(mut v, "flex items-center justify-between") { v =>
+                leaf(mut v, "span", "text-muted-foreground text-sm", "Topup Amount")
+                leaf(mut v, "span", "text-lg font-semibold", "$$${grouped(w.count())}")
+            }
+            box(mut v, "flex items-center justify-between") { v =>
+                leaf(mut v, "span", "text-muted-foreground text-sm", "You Pay")
+                box(mut v, "flex items-baseline gap-2") { v =>
+                    leaf(mut v, "span", "text-2xl font-semibold", local_price(w.cost))
+                    if cut {
+                        leaf(mut v, "span", "text-muted-foreground text-sm line-through", local_price(w.cost / part))
+                    }
+                }
+            }
+            if cut {
+                box(mut v, "bg-muted/50 rounded-lg p-3") { v =>
+                    box(mut v, "flex items-center justify-between text-sm") { v =>
+                        leaf(mut v, "span", "text-muted-foreground", "You save")
+                        leaf(mut v, "span", "font-semibold text-green-600", local_price(w.cost / part - w.cost))
+                    }
+                }
+            }
+            box(mut v, "border-t pt-4") { v =>
+                box(mut v, "flex items-center justify-between") { v =>
+                    leaf(mut v, "span", "text-muted-foreground text-sm", "Payment Method")
+                    box(mut v, "flex items-center gap-2") { v =>
+                        way_icon(w, w.way, mut v)
+                        v.span { v =>
+                            v.class("font-medium")
+                            v.attr("translate", "no")
+                            v.text(w.way_part(w.way, "name"))
+                        }
+                    }
+                }
+            }
+        }
+        v.div { v =>
+            v.class(PAY_FOOT)
+            v.attr("data-slot", "alert-dialog-footer")
+            v.button { v =>
+                v.class(BTN_OUTLINE)
+                v.attr("type", "button")
+                v.attr("data-slot", "alert-dialog-cancel")
+                v.disabled(s.busy)
+                v.on_click(.CloseDialog)
+                v.text("Cancel")
+            }
+            v.button { v =>
+                v.class(BTN_PRIMARY)
+                v.attr("type", "button")
+                v.attr("id", "pay-now")
+                v.attr("data-slot", "alert-dialog-action")
+                v.disabled(s.busy)
+                v.on_click(.Pay)
+                if s.busy {
+                    icon(mut v, "loader-circle", "24", "mr-2 h-4 w-4 animate-spin")
+                }
+                v.text("Confirm Payment")
+            }
+        }
+    }
+}
+
+pub fn draw_orders(s: State, mut v: web.View<Msg>) {
+    let w = s.wallet
+    let pages = std.num.max((w.total + w.size - 1) / w.size, 1)
+    v.div { v =>
+        v.class(OVERLAY_DIALOG)
+        if true { v.attr("data-open", "") }
+        v.attr("role", "presentation")
+        v.attr("data-slot", "dialog-overlay")
+        v.on_click(.CloseDialog)
+    }
+    v.div { v =>
+        v.class(ORDERS_DIALOG)
+        if true { v.attr("data-open", "") }
+        v.attr("role", "dialog")
+        v.attr("aria-modal", "true")
+        v.attr("aria-label", "Billing History")
+        v.attr("tabindex", "-1")
+        v.attr("data-slot", "dialog-content")
+        v.attr("style", "--dialog-content-height: auto;")
+        dialog_head("", "Billing History", "View your topup transaction records and payment history", mut v)
+        box(mut v, "-mx-1 min-h-0 overflow-x-hidden overflow-y-auto overscroll-contain h-[var(--dialog-content-height)]") { v =>
+            box(mut v, ORDERS_BODY) { v =>
+                box(mut v, "min-h-0 space-y-3") { v =>
+                    box(mut v, "flex items-center gap-2") { v =>
+                        box(mut v, "relative flex-1") { v =>
+                            icon(mut v, "search", "24", "text-muted-foreground absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2")
+                            v.input { v =>
+                                v.class(ORDERS_SEARCH)
+                                v.attr("id", "order-search")
+                                v.attr("type", "text")
+                                v.attr("autocomplete", "off")
+                                v.attr("data-slot", "input")
+                                v.attr("placeholder", "Search by order number...")
+                                v.prop_str("value", w.word)
+                                v.on_input(.Type(.OrderSearch))
+                            }
+                        }
+                        v.button { v =>
+                            v.class(ORDERS_SIZE)
+                            v.attr("type", "button")
+                            v.attr("id", "menu-orders-size")
+                            v.attr("role", "combobox")
+                            v.attr("aria-label", "Rows per page")
+                            v.attr("aria-expanded", if s.menu == Menu.OrdersSize { "true" } else { "false" })
+                            v.attr("data-slot", "select-trigger")
+                            v.attr("data-size", "default")
+                            v.on_click(.OpenMenu(.OrdersSize))
+                            v.span { v =>
+                                v.class("flex flex-1 text-left")
+                                v.attr("data-slot", "select-value")
+                                v.text("${w.size} / page")
+                            }
+                            icon(mut v, "caret", "24", "text-muted-foreground pointer-events-none size-4")
+                        }
+                    }
+                    box(mut v, "max-h-[min(54vh,520px)] overflow-y-auto pr-1") { v =>
+                        if w.orders.is_empty() && w.loading {
+                            box(mut v, "space-y-3") { v =>
+                                for _ in 0..5 {
+                                    box(mut v, "rounded-lg border p-3 sm:p-4") { v =>
+                                        box(mut v, "flex items-start justify-between") { v =>
+                                            box(mut v, "flex-1 space-y-2") { v =>
+                                                v.div { v =>
+                                                    v.class("bg-muted animate-pulse rounded-md h-4 w-48")
+                                                    v.attr("data-slot", "skeleton")
+                                                }
+                                                v.div { v =>
+                                                    v.class("bg-muted animate-pulse rounded-md h-3 w-32")
+                                                    v.attr("data-slot", "skeleton")
+                                                }
+                                            }
+                                            v.div { v =>
+                                                v.class("bg-muted animate-pulse rounded-md h-5 w-16")
+                                                v.attr("data-slot", "skeleton")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else if w.orders.is_empty() {
+                            box(mut v, "text-muted-foreground flex min-h-40 flex-col items-center justify-center py-10 text-center") { v =>
+                                leaf(mut v, "p", "text-sm font-medium", "No billing records found")
+                                leaf(mut v, "p", "mt-1 text-xs", if w.word.is_empty() { "Your transaction history will appear here" } else { "Try adjusting your search" })
+                            }
+                        } else {
+                            box(mut v, "space-y-3") { v =>
+                                for o in w.orders {
+                                    order_card(s, o, mut v)
+                                }
+                            }
+                        }
+                    }
+                    if !w.orders.is_empty() {
+                        box(mut v, "flex flex-col items-center gap-3 border-t pt-4 sm:flex-row sm:items-center sm:justify-between") { v =>
+                            leaf(mut v, "div", "text-muted-foreground text-xs sm:text-sm", "Showing ${(w.page - 1) * w.size + 1}-${std.num.min(w.page * w.size, w.total)} of ${w.total}")
+                            box(mut v, "flex items-center gap-2") { v =>
+                                v.button { v =>
+                                    v.class(ORDERS_STEP)
+                                    v.attr("type", "button")
+                                    v.attr("data-slot", "button")
+                                    v.attr("aria-label", "Go to previous page")
+                                    v.disabled(w.page <= 1)
+                                    v.on_click(.OrdersPage(w.page - 1))
+                                    icon(mut v, "chevron-left", "24", "h-4 w-4")
+                                }
+                                box(mut v, "text-muted-foreground flex items-center gap-1 text-sm") { v =>
+                                    leaf(mut v, "span", "font-medium", "${w.page}")
+                                    leaf(mut v, "span", "", "/")
+                                    leaf(mut v, "span", "", "$pages")
+                                }
+                                v.button { v =>
+                                    v.class(ORDERS_STEP)
+                                    v.attr("type", "button")
+                                    v.attr("data-slot", "button")
+                                    v.attr("aria-label", "Go to next page")
+                                    v.disabled(w.page >= pages)
+                                    v.on_click(.OrdersPage(w.page + 1))
+                                    icon(mut v, "chevron-right", "24", "h-4 w-4")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        v.button { v =>
+            v.class(DIALOG_X)
+            v.attr("type", "button")
+            v.attr("data-slot", "dialog-close")
+            v.on_click(.CloseDialog)
+            icon(mut v, "close", "24", "")
+            leaf(mut v, "span", "sr-only", "Close")
+        }
+    }
+    if w.finishing != 0 {
+        v.div { v =>
+            v.class(OVERLAY_DIALOG)
+            if true { v.attr("data-open", "") }
+            v.attr("role", "presentation")
+            v.attr("data-slot", "alert-dialog-overlay")
+            v.on_click(.CloseDialog)
+        }
+        v.div { v =>
+            v.class(DIALOG)
+            if true { v.attr("data-open", "") }
+            v.attr("role", "alertdialog")
+            v.attr("aria-modal", "true")
+            v.attr("aria-label", "Complete Order")
+            v.attr("tabindex", "-1")
+            v.attr("data-slot", "alert-dialog-content")
+            v.attr("data-size", "default")
+            v.div { v =>
+                v.class(DIALOG_HEAD)
+                v.attr("data-slot", "alert-dialog-header")
+                v.h2 { v =>
+                    v.class(DIALOG_TITLE)
+                    v.attr("data-slot", "alert-dialog-title")
+                    v.text("Complete Order")
+                }
+                v.div { v =>
+                    v.class(DIALOG_TEXT)
+                    v.attr("data-slot", "alert-dialog-description")
+                    v.text("Are you sure you want to manually complete this order? The user will be credited with the corresponding quota.")
+                }
+            }
+            v.div { v =>
+                v.class(DIALOG_FOOT)
+                v.attr("data-slot", "alert-dialog-footer")
+                v.button { v =>
+                    v.class(BTN_OUTLINE)
+                    v.attr("type", "button")
+                    v.attr("data-slot", "alert-dialog-cancel")
+                    v.disabled(s.busy)
+                    v.on_click(.CloseDialog)
+                    v.text("Cancel")
+                }
+                v.button { v =>
+                    v.class(BTN_PRIMARY)
+                    v.attr("type", "button")
+                    v.attr("id", "confirm-delete")
+                    v.attr("data-slot", "alert-dialog-action")
+                    v.disabled(s.busy)
+                    v.on_click(.ConfirmDelete)
+                    v.text(if s.busy { "Processing..." } else { "Confirm" })
+                }
+            }
+        }
+    }
+}
+
+priv fn order_card(s: State, o: Order, mut v: web.View<Msg>) {
+    box(mut v, "rounded-lg border p-3 sm:p-4") { v =>
+        box(mut v, "flex items-start justify-between gap-2") { v =>
+            box(mut v, "min-w-0 flex-1 space-y-1") { v =>
+                box(mut v, "flex min-w-0 items-center gap-2") { v =>
+                    leaf(mut v, "code", "text-foreground truncate font-mono text-sm", o.trade_no)
+                    v.button { v =>
+                        v.class(ORDERS_COPY)
+                        v.attr("type", "button")
+                        v.attr("data-slot", "button")
+                        v.attr("aria-label", "Copy")
+                        v.on_click(.OrderCopy(o.id))
+                        icon(mut v, if s.copied == o.id { "check" } else { "copy" }, "24", "h-3 w-3")
+                    }
+                    if s.is_admin() {
+                        v.span { v =>
+                            v.class(TAG_BADGE)
+                            v.attr("data-slot", "status-badge")
+                            leaf(mut v, "span", "min-w-0 truncate leading-normal", "User ID: ${o.user_id}")
+                        }
+                    }
+                }
+                leaf(mut v, "div", "text-muted-foreground text-xs", clock_text(s, o.create_time, "%Y-%m-%d %H:%M:%S"))
+            }
+            if o.status == "success" {
+                order_badge(BADGE_OK, "bg-success", "Success", mut v)
+            } else if o.status == "expired" {
+                order_badge(BADGE_DANGER, "bg-destructive", "Expired", mut v)
+            } else {
+                order_badge(BADGE_WARN, "bg-warning", "Pending", mut v)
+            }
+        }
+        box(mut v, "mt-3 grid grid-cols-2 gap-3 sm:mt-4 sm:grid-cols-3 sm:gap-4") { v =>
+            box(mut v, "space-y-1") { v =>
+                v.label { v =>
+                    v.class(SMALL_LABEL)
+                    v.attr("data-slot", "label")
+                    v.text("Payment Method")
+                }
+                leaf(mut v, "div", "text-sm font-medium", match o.payment_method { "alipay" => "Alipay", "wxpay" => "WeChat Pay", _ => o.payment_method.clone() })
+            }
+            box(mut v, "space-y-1") { v =>
+                v.label { v =>
+                    v.class(SMALL_LABEL)
+                    v.attr("data-slot", "label")
+                    v.text("Amount")
+                }
+                leaf(mut v, "div", "text-sm font-semibold", "$$${grouped(o.amount)}")
+            }
+            box(mut v, "space-y-1") { v =>
+                v.label { v =>
+                    v.class(SMALL_LABEL)
+                    v.attr("data-slot", "label")
+                    v.text("Payment")
+                }
+                leaf(mut v, "div", "text-sm font-semibold text-red-600", local_price(o.money))
+            }
+        }
+        if s.is_admin() && o.status == "pending" {
+            box(mut v, "mt-4 flex justify-end") { v =>
+                v.button { v =>
+                    v.class(BTN_SMALL)
+                    v.attr("type", "button")
+                    v.attr("data-slot", "button")
+                    v.disabled(s.busy)
+                    v.on_click(.FinishOrder(o.id))
+                    v.text("Complete Order")
+                }
+            }
+        }
+    }
+}
+
+priv fn order_badge(class: str, dot: str, label: str, mut v: web.View<Msg>) {
+    v.span { v =>
+        v.class(class)
+        v.attr("data-slot", "status-badge")
+        v.span { v =>
+            v.class("inline-block size-1.5 shrink-0 rounded-full $dot")
+            v.attr("aria-hidden", "true")
+        }
+        leaf(mut v, "span", "min-w-0 truncate leading-normal", label)
+    }
+}
+
+pub fn draw_order_sizes(s: State, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("isolate z-50")
+        v.attr("style", s.popup_style(false, false))
+        v.div { v =>
+            v.class(SELECT_POPUP)
+            if true { v.attr("data-open", "") }
+            v.attr("role", "presentation")
+            v.attr("data-slot", "select-content")
+            v.attr("data-side", "bottom")
+            v.div { v =>
+                v.class("scroll-my-1 p-1")
+                v.attr("role", "listbox")
+                v.attr("aria-label", "Rows per page")
+                for n in ORDER_SIZES {
+                    select_row(.OrdersSize(n), "$n / page", n == s.wallet.size, mut v)
+                }
+            }
+        }
+    }
+}
+
+priv const ORDER_SIZES: [i64; 4] = [10, 20, 50, 100]
 
 priv fn wallet_stat(icon_class: str, icon_name: str, label: str, value: str, hint: str, mut v: web.View<Msg>) {
     box(mut v, "min-w-0 px-2.5 py-2.5 sm:px-5 sm:py-4") { v =>

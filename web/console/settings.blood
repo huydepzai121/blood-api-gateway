@@ -903,7 +903,6 @@ priv fn compliance_part(s: State, mut v: web.View<Msg>) {
             }
         }
     }
-    leaf(mut v, "p", "text-muted-foreground text-sm", "Online payment gateways are not part of this version yet. Balances are topped up by an administrator or with redemption codes.")
 }
 
 priv const TERMS: [str; 6] = [

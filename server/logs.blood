@@ -59,7 +59,9 @@ pub fn list_logs(query: str, owner: Option<i64>) -> http.Response needs { sql.Db
     if kind > 0 { parts.push(sql"l.type = $kind") }
     let filter = sql.where_all(parts)
     let total = sql"SELECT count(*) FROM logs l $filter".scalar<i64>()?
-    let rows = sql"SELECT l.id, l.user_id, l.created_at, l.type AS kind, l.content, l.username, l.token_name, l.model_name, l.quota, l.prompt_tokens, l.completion_tokens, l.use_time, l.is_stream, l.channel_id, coalesce(c.name, '') AS channel_name, l.token_id, l.\"group\" AS grp, l.ip, l.request_id, l.other FROM logs l LEFT JOIN channels c ON c.id = l.channel_id $filter ORDER BY l.created_at DESC, l.id DESC LIMIT ${page.size} OFFSET ${page.offset()}".query_as<LogRow>()?
+    // Which channels and administrators took part is not the account holder's business.
+    let own = owner.is_some()
+    let rows = sql"SELECT l.id, l.user_id, l.created_at, l.type AS kind, l.content, l.username, l.token_name, l.model_name, l.quota, l.prompt_tokens, l.completion_tokens, l.use_time, l.is_stream, l.channel_id, coalesce(c.name, '') AS channel_name, l.token_id, l.\"group\" AS grp, l.ip, l.request_id, CASE WHEN $own AND json_valid(l.other) THEN json_remove(l.other, '$$.admin_info') ELSE l.other END AS other FROM logs l LEFT JOIN channels c ON c.id = l.channel_id $filter ORDER BY l.created_at DESC, l.id DESC LIMIT ${page.size} OFFSET ${page.offset()}".query_as<LogRow>()?
     let items: Vec<str> = []
     for l in rows { items.push(l.json(owner.is_none())) }
     ok_data(page.json(total, items, ""))
