@@ -89,12 +89,13 @@ priv fn do_job(move job: Job) -> News needs { http.Client, std.sys.Clock } {
 }
 
 /// Once a second: files the news and gives out the jobs that are due.
-pub layer Ticker.Keeper(desk: std.sync.Shared<std.sync.Mutex<Desk>>, pulse: std.sync.Shared<std.sync.Mutex<Pulse>>, outbox: std.sync.Shared<std.sync.Mutex<Outbox>>): http.Ticker needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+pub layer Ticker.Keeper(desk: std.sync.Shared<std.sync.Mutex<Desk>>, pulse: std.sync.Shared<std.sync.Mutex<Pulse>>, outbox: std.sync.Shared<std.sync.Mutex<Outbox>>, chase: std.sync.Shared<std.sync.Mutex<Chase>>): http.Ticker needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     fn on_tick(_now_ms: u64) -> http.TickAction {
         post_mails(outbox) catch { e => std.sys.Stdio.eprintln("the mail queue could not be read: $e") }
         report(desk, pulse) catch { e => std.sys.Stdio.eprintln("the state of this server could not be noted: $e") }
         tend_subs() catch { e => std.sys.Stdio.eprintln("subscriptions could not be looked after: $e") }
         do_chores() catch { e => std.sys.Stdio.eprintln("a system task failed: $e") }
+        chase_tasks(chase) catch { e => std.sys.Stdio.eprintln("tasks could not be looked after: $e") }
         look_around(desk) catch { e => std.sys.Stdio.eprintln("background work failed: $e") }
         .Continue
     }

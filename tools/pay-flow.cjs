@@ -65,7 +65,7 @@ const shop = http.createServer((req, res) => {
     expect(await root.getByLabel('Epay secret key', { exact: true }).inputValue() === '', 'secret sent back');
   });
   const page = await open('alice', 'alicepass1');
-  const balance = async () => Number((await page.getByText('Current Balance').locator('xpath=../..').innerText()).match(/\$([\d.]+)/)[1]);
+  const balance = async () => Number((await page.getByText('Current Balance').locator('xpath=../..').innerText()).replace(/,/g, '').match(/\$([\d.]+)/)[1]);
   await page.goto(base + '/wallet');
   await page.locator('#topup-amount').waitFor();
   const before = await balance();

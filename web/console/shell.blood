@@ -39,6 +39,15 @@ priv fn draw_page(s: State, mut v: web.View<Msg>) {
         v.attr("hidden", "")
         v.attr("data-bw-hook", "open")
     }
+    v.span { v =>
+        v.attr("id", PASS_DEVICE)
+        v.attr("hidden", "")
+        v.attr("data-bw-hook", "passkey")
+    }
+    if s.menu == Menu.PassDomain && s.auth != Auth.In {
+        menu_backdrop(mut v)
+        draw_pass_domains(s, mut v)
+    }
 }
 
 priv fn draw_shell(s: State, mut v: web.View<Msg>) {
@@ -70,10 +79,12 @@ priv fn draw_shell(s: State, mut v: web.View<Msg>) {
                             .Models => draw_models(s, mut v),
                             .Vendors => draw_vendors(s, mut v),
                             .Deployments => draw_deployments(s, mut v),
+                            .Plugins => draw_plugins(s, mut v),
                             .Settings(n) => draw_settings(s, n, mut v),
                             .Keys => draw_keys(s, mut v),
                             .Logs => draw_logs(s, mut v),
                             .Audit => draw_audit(s, mut v),
+                            .Drawings | .Tasks => draw_work_logs(s, mut v),
                             .System => draw_system(s, mut v),
                             .Channels => draw_channels(s, mut v),
                             .Users => draw_users(s, mut v),
@@ -111,6 +122,8 @@ pub fn draw_layers(s: State, mut v: web.View<Msg>) {
         .Subs(id) => draw_subs_sheet(s, id, mut v),
         .Model => draw_model_sheet(s, mut v),
         .Vendor(id) => draw_vendor_sheet(s, id, mut v),
+        .Rig => draw_new_rig(s, mut v),
+        .Gear => draw_gear_sheet(s, mut v),
         .GroupDetail => draw_group_detail(s, mut v),
         .GroupGuide => draw_group_guide(s, mut v),
         .SquareFilters => draw_square_filters(s, mut v),
@@ -151,12 +164,25 @@ pub fn draw_layers(s: State, mut v: web.View<Msg>) {
         .DropNode(i) => confirm_dialog(s, "Delete stale instance", s.say("Delete stale instance \"{{name}}\"? If it has reported again, it will not be deleted.", [("name", if i < s.sys.nodes.len() { s.sys.nodes[i].node_name.clone() } else { "" })]), "Delete", mut v),
         .DeleteModel(id) => draw_delete_model(s, id, mut v),
         .DeleteVendor(id) => draw_delete_vendor(s, id, mut v),
+        .Rig(form) => draw_rig_form(s, form, mut v),
+        .DeleteRig(i) => draw_delete_rig(s, i, mut v),
+        .GearsOff | .GearSwitch | .GearDrop | .GearUsed => draw_gear_question(s, mut v),
+        .GearUpload => draw_gear_upload(s, mut v),
+        .GearSources => draw_gear_sources(s, mut v),
         .LogDetails(i) => draw_log_details(s, i, mut v),
         .News(i) => draw_news(s, i, mut v),
         .ExportLogs => draw_export(s, mut v),
         .AuditEntry(i) => draw_audit_entry(s, i, mut v),
         .AuditFilters => draw_audit_drawer(s, mut v),
+        .DrawingImage(i) => draw_drawing_image(s, i, mut v),
+        .DrawingPrompt(i) => draw_drawing_prompt(s, i, mut v),
+        .DrawingFailure(i) => draw_drawing_failure(s, i, mut v),
+        .TaskDetails(i) => draw_task_details(s, i, mut v),
+        .TaskResults(i) => draw_task_results(s, i, mut v),
+        .WorkFilters => draw_work_drawer(s, mut v),
+        .Person => draw_person(s, mut v),
         .PayConfirm => draw_pay_confirm(s, mut v),
+        .CreemConfirm(i) => draw_creem_confirm(s, i, mut v),
         .BindEmail => draw_bind_email(s, mut v),
         .BindGo => draw_bind_go(s, mut v),
         .HumanCheck => draw_human_check(s, mut v),
@@ -164,6 +190,13 @@ pub fn draw_layers(s: State, mut v: web.View<Msg>) {
         .StepCodes => draw_step_codes(s, mut v),
         .StepOff => draw_step_off(s, mut v),
         .ResetStep(id) => draw_reset_step(s, id, mut v),
+        .PassHelp => draw_pass_help(s, mut v),
+        .DomainChange => draw_domain_change(s, mut v),
+        .CreemForm => draw_creem_form(s, mut v),
+        .WaffoForm => draw_waffo_form(s, mut v),
+        .PancakeBare => draw_pancake_bare(s, mut v),
+        .KeyOff => plain_confirm("Remove Passkey?", "Removing Passkey will require you to sign in with your password next time. You can re-register anytime.", "Remove", s.busy, mut v),
+        .ResetKey(id) => draw_reset_key(s, id, mut v),
         .Orders => draw_orders(s, mut v),
         .Transfer => draw_transfer(s, mut v),
         .CcSwitch => draw_cc_switch(s, mut v),
@@ -179,6 +212,7 @@ pub fn draw_layers(s: State, mut v: web.View<Msg>) {
             .SquareSort => draw_square_sorts(s, mut v),
             .SquareHead => draw_square_head(s, mut v),
             .OrdersSize => draw_order_sizes(s, mut v),
+            .PassDomain => draw_pass_domains(s, mut v),
             .PageSize => draw_page_sizes(s, mut v),
             .SideChat => draw_side_chats(s, mut v),
             .CcModel(i) => draw_cc_models(s, i, mut v),
@@ -209,7 +243,7 @@ pub fn draw_layers(s: State, mut v: web.View<Msg>) {
             .CodeStatus => draw_code_statuses(s, mut v),
             .PlanSort(n) => draw_plan_sorts(s, n, mut v),
             .SubRow(id) => draw_sub_menu(s, id, mut v),
-            .PlanUp | .PlanDown | .PlanUnit | .PlanCycle | .SubPlan | .PayFirst | .BuyWay => draw_plan_menu(s, mut v),
+            .PlanUp | .PlanDown | .PlanUnit | .PlanCycle | .PlanItem | .SubPlan | .PayFirst | .BuyWay => draw_plan_menu(s, mut v),
             .KeyGroup | .KeyAuto => draw_key_groups(s, mut v),
             .Group(m) => draw_group_menu(s, m, mut v),
             .ModelMore => draw_model_more(s, mut v),
@@ -220,6 +254,10 @@ pub fn draw_layers(s: State, mut v: web.View<Msg>) {
             .ModelSync => draw_model_syncs(s, mut v),
             .FormVendor => draw_form_vendors(s, mut v),
             .VendorRow(id) => draw_vendor_menu(s, id, mut v),
+            .RigRow(i) => draw_rig_menu(s, i, mut v),
+            .RigState => draw_rig_states(s, mut v),
+            .GearRow(_) | .GearHelp | .GearOrder(_) | .GearAgainst | .GearHook | .GearSite => draw_gear_menu(s, mut v),
+            .RigKind | .RigSpots | .RigMoney | .RigBox | .RigStream => draw_rig_choices(s, mut v),
             .Bell => draw_bell(s, mut v),
             .Lang => draw_lang_menu(s, mut v),
             .ChatAttach => draw_attach(s, mut v),
@@ -228,6 +266,8 @@ pub fn draw_layers(s: State, mut v: web.View<Msg>) {
             .ChatMore(id) => draw_say_menu(s, id, mut v),
             .LangPick => draw_lang_pick(s, mut v),
             .Option(i) => draw_option_menu(s, i, mut v),
+            .GateRow(n) => draw_gate_menu(s, n, mut v),
+            .CreemMoney | .Shop | .ShopItem => draw_gate_choices(s, mut v),
             .DashStep | .PrefRange | .PrefStep | .PrefChart | .PrefCalls => draw_dash_menu(s, mut v),
         }
     }
@@ -239,6 +279,26 @@ pub fn page_title(title: str, mut v: web.View<Msg>, actions: (mut web.View<Msg>)
         box(mut v, TITLE_ROW) { v =>
             box(mut v, "min-w-0 flex-1") { v =>
                 leaf(mut v, "h2", "truncate text-base font-bold tracking-tight sm:text-lg", title)
+            }
+            box(mut v, TITLE_ACTIONS) { v =>
+                box(mut v, "flex flex-wrap gap-2", actions)
+            }
+        }
+    }
+}
+
+/// The same for a settings page, whose title sits in a line of its own and is a little higher.
+pub fn settings_title(title: str, mut v: web.View<Msg>, actions: (mut web.View<Msg>) -> ()) {
+    box(mut v, "shrink-0 px-3 pt-3 pb-2.5 sm:px-4 sm:pt-5 sm:pb-3") { v =>
+        box(mut v, TITLE_ROW) { v =>
+            box(mut v, "min-w-0 flex-1") { v =>
+                v.h2 { v =>
+                    v.class("truncate text-base font-bold tracking-tight sm:text-lg")
+                    v.span { v =>
+                        v.class("inline-flex max-w-full min-w-0 items-center gap-2 align-middle")
+                        leaf(mut v, "span", "truncate", title)
+                    }
+                }
             }
             box(mut v, TITLE_ACTIONS) { v =>
                 box(mut v, "flex flex-wrap gap-2", actions)
@@ -506,7 +566,7 @@ priv fn draw_nav_group(s: State, group: str, mut v: web.View<Msg>) {
 
 priv fn draw_nav_item(s: State, item: NavItem, mut v: web.View<Msg>) {
     let to = route_of(item.path)
-    let on = to == s.route
+    let on = to == s.route || (to == Route.Tasks && s.route == Route.Drawings)
     if item.path == "/chat" {
         if s.has_side_chat() {
             draw_side_chat(s, item, mut v)

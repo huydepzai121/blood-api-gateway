@@ -1,0 +1,241 @@
+/// RSA signatures (SHA-256 with PKCS #1 v1.5 padding), as Waffo and some Epay gateways use them.
+/// Blood's `tls` package checks such signatures but doesn't make them, so the signing half is here.
+namespace server
+
+/// A key as the payment services hand it out: PEM, or its Base64 alone. `d` is empty in a public key.
+pub struct RsaKey { n: Vec<u8> = [], e: Vec<u8> = [], d: Vec<u8> = [] }
+
+/// One value of a DER document: its kind, and where its contents are.
+@derive(Copy)
+priv struct DerPart { tag: u8, from: u64, to: u64 }
+
+priv fn der_part(src: [u8], at: u64, end: u64) -> Option<DerPart> {
+    if end > src.len() || at + 2 > end { return .None }
+    let len = src[at + 1].to_u64()
+    let from = at + 2
+    if len >= 128 {
+        let digits = len - 128
+        if digits == 0 || digits > 3 || from + digits > end { return .None }
+        len = 0
+        for i in 0..digits { len = len * 256 + src[from + i].to_u64() }
+        from += digits
+    }
+    if from + len > end { return .None }
+    .Some(DerPart { tag: src[at], from, to: from + len })
+}
+
+/// The values side by side in `src[at..end]`, at most `most` of them.
+priv fn der_parts(src: [u8], at: u64, end: u64, most: u64) -> Vec<DerPart> {
+    let out: Vec<DerPart> = []
+    let next = at
+    while next < end && out.len() < most {
+        let .Some(p) = der_part(src, next, end) else { break }
+        next = p.to
+        out.push(p)
+    }
+    out
+}
+
+/// A whole number without the zeros in front.
+priv fn der_number(src: [u8], p: DerPart) -> Vec<u8> {
+    let from = p.from
+    while from < p.to && src[from] == 0 { from += 1 }
+    if p.tag != 2 { return [] }
+    src[from..p.to].to_vec()
+}
+
+priv fn key_bytes(text: str) -> Option<Vec<u8>> {
+    let bare = ""
+    for line in text.replace("\\n", "\n").replace("\r", "\n").split("\n") {
+        if !line.trim().starts_with("-----") { bare.push(line.replace(" ", "").replace("\t", "")) }
+    }
+    if bare.is_empty() { return .None }
+    (try std.enc.base64_decode_vec(std.bytes.of_str(bare), .Standard)).ok()
+}
+
+/// The numbers in `src[at..end]`, one sequence of them.
+priv fn der_numbers(src: [u8], at: u64, end: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let .Some(all) = der_part(src, at, end) else { return out }
+    if all.tag != 48 { return out }
+    for p in der_parts(src, all.from, all.to, 9) { out.push(der_number(src, p)) }
+    out
+}
+
+/// rsaEncryption, the only kind of key taken here.
+priv const RSA_KIND: [u8; 9] = [42, 134, 72, 134, 247, 13, 1, 1, 1]
+
+priv fn is_rsa_kind(src: [u8], p: DerPart) -> bool {
+    let .Some(kind) = der_part(src, p.from, p.to) else { return false }
+    p.tag == 48 && kind.tag == 6 && src[kind.from..kind.to] == RSA_KIND
+}
+
+/// Reads a private key, PKCS #8 or PKCS #1.
+pub fn RsaKey.for_signing(text: str) -> Option<RsaKey> {
+    let .Some(src) = key_bytes(text) else { return .None }
+    let .Some(all) = der_part(src, 0, src.len()) else { return .None }
+    if all.tag != 48 { return .None }
+    let parts = der_parts(src, all.from, all.to, 3)
+    if parts.len() < 3 { return .None }
+    // PKCS #8 wraps the numbers: version, kind of key, and the key as bytes.
+    let numbers = if parts[1].tag == 48 {
+        if !is_rsa_kind(src, parts[1]) || parts[2].tag != 4 { return .None }
+        der_numbers(src, parts[2].from, parts[2].to)
+    } else { der_numbers(src, 0, src.len()) }
+    if numbers.len() < 9 { return .None }
+    let key = RsaKey { n: numbers[1].clone(), e: numbers[2].clone(), d: numbers[3].clone() }
+    if !tls.rsa_key_ok(key.n, key.e) || key.n.len() > 512 || key.d.is_empty() || key.d.len() > key.n.len() { return .None }
+    .Some(key)
+}
+
+/// Reads a public key, X.509 or PKCS #1.
+pub fn RsaKey.for_checking(text: str) -> Option<RsaKey> {
+    let .Some(src) = key_bytes(text) else { return .None }
+    let .Some(all) = der_part(src, 0, src.len()) else { return .None }
+    if all.tag != 48 { return .None }
+    let parts = der_parts(src, all.from, all.to, 2)
+    if parts.len() < 2 { return .None }
+    let numbers = if parts[0].tag == 48 {
+        // The bits of the key come after a byte that counts unused ones.
+        if !is_rsa_kind(src, parts[0]) || parts[1].tag != 3 || parts[1].to == parts[1].from { return .None }
+        der_numbers(src, parts[1].from + 1, parts[1].to)
+    } else { der_numbers(src, 0, src.len()) }
+    if numbers.len() != 2 { return .None }
+    let key = RsaKey { n: numbers[0].clone(), e: numbers[1].clone() }
+    if !tls.rsa_key_ok(key.n, key.e) || key.n.len() > 512 { return .None }
+    .Some(key)
+}
+
+/// Whether `mark` (Base64) signs `message`.
+pub fn RsaKey.signed(k: RsaKey, message: str, mark: str) -> bool {
+    let sig = std.enc.base64_decode_vec(std.bytes.of_str(mark.trim()), .Standard) ?? return false
+    (try tls.rsa_pkcs1_verify(k.n, k.e, .Sha256, std.crypto.sha256(std.bytes.of_str(message)), sig)).is_ok()
+}
+
+/// What announces a SHA-256 digest inside the padding (RFC 8017 §9.2).
+priv const SHA256_MARK: [u8; 19] = [48, 49, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 1, 5, 0, 4, 32]
+
+/// Signs `message`, as Base64. The result is checked with the public half before it leaves, so a slip
+/// in the arithmetic gives no signature instead of one that would betray the key.
+pub fn RsaKey.sign(k: RsaKey, message: str) -> Option<str> {
+    let size = k.n.len()
+    let block: Vec<u8> = [0, 1]
+    while block.len() < size - 52 { block.push(255) }
+    block.push(0)
+    for b in SHA256_MARK { block.push(b) }
+    for b in std.crypto.sha256(std.bytes.of_str(message)) { block.push(b) }
+    let mark = std.enc.base64_str(power_mod(block, k.d, k.n), .Standard)
+    if k.signed(message, mark) { .Some(mark) } else { .None }
+}
+
+// ── Arithmetic ───────────────────────────────────────────────────────────────
+
+/// Big-endian bytes as `len` words, the lowest first.
+priv fn limbs_of(bytes: [u8], len: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for _ in 0..len { out.push(0) }
+    for i in 0..bytes.len() { out[i / 8] = out[i / 8] | (bytes[bytes.len() - 1 - i].to_u64() << ((i % 8) * 8)) }
+    out
+}
+
+/// Takes `n` off `a` (with `over` above it) if it fits, touching the same memory either way.
+@overflow(wrap)
+priv fn trim_once(mut a: Vec<u64>, over: u64, n: [u64]) {
+    let less: Vec<u64> = []
+    let borrow: u64 = 0
+    for i in 0..n.len() {
+        let x = a[i] - n[i]
+        let b1: u64 = if a[i] < n[i] { 1 } else { 0 }
+        let y = x - borrow
+        let b2: u64 = if x < borrow { 1 } else { 0 }
+        borrow = b1 | b2
+        less.push(y)
+    }
+    // All ones where the smaller value is the right one.
+    let fits: u64 = if over >= borrow { 1 } else { 0 }
+    let mask = 0u64 - fits
+    for i in 0..n.len() { a[i] = (less[i] & mask) | (a[i] & ~mask) }
+}
+
+/// a × b ÷ 2^(64·len) modulo `n` (Montgomery's product).
+@overflow(wrap)
+priv fn mont_product(a: [u64], b: [u64], n: [u64], inv: u64) -> Vec<u64> {
+    let len = n.len()
+    let t: Vec<u64> = []
+    for _ in 0..len + 2 { t.push(0) }
+    for i in 0..len {
+        let carry: u64 = 0
+        for j in 0..len {
+            let p = a[j].mul_wide(b[i])
+            let s = t[j] + p.lo
+            let c1: u64 = if s < p.lo { 1 } else { 0 }
+            let r = s + carry
+            let c2: u64 = if r < carry { 1 } else { 0 }
+            t[j] = r
+            carry = p.hi + c1 + c2
+        }
+        let s = t[len] + carry
+        t[len + 1] = if s < carry { 1 } else { 0 }
+        t[len] = s
+        let q = t[0] * inv
+        let first = q.mul_wide(n[0])
+        let low = t[0] + first.lo
+        carry = first.hi + (if low < first.lo { 1 } else { 0 })
+        for j in 1..len {
+            let p = q.mul_wide(n[j])
+            let s = t[j] + p.lo
+            let c1: u64 = if s < p.lo { 1 } else { 0 }
+            let r = s + carry
+            let c2: u64 = if r < carry { 1 } else { 0 }
+            t[j - 1] = r
+            carry = p.hi + c1 + c2
+        }
+        let s = t[len] + carry
+        t[len - 1] = s
+        t[len] = t[len + 1] + (if s < carry { 1 } else { 0 })
+    }
+    let over = t[len]
+    let out = t[0..len].to_vec()
+    trim_once(mut out, over, n)
+    out
+}
+
+/// base^exp modulo the odd `n`. Every bit of the exponent costs a square and a product whether it is set or not,
+/// so the time taken says nothing about the key.
+@overflow(wrap)
+priv fn power_mod(base: [u8], exp: [u8], modulus: [u8]) -> Vec<u8> {
+    let len = (modulus.len() + 7) / 8
+    let n = limbs_of(modulus, len)
+    // The inverse of -n modulo 2^64: each step doubles the right bits.
+    let inv: u64 = 1
+    for _ in 0..6 { inv = inv * (2u64 - n[0] * inv) }
+    inv = 0u64 - inv
+    // 2^(128·len) modulo n, by doubling.
+    let r: Vec<u64> = limbs_of([1u8], len)
+    for _ in 0..128 * len {
+        let over = r[len - 1] >> 63
+        for i in 0..len {
+            let j = len - 1 - i
+            r[j] = (r[j] << 1) | (if j > 0 { r[j - 1] >> 63 } else { 0 })
+        }
+        trim_once(mut r, over, n)
+    }
+    let one = limbs_of([1u8], len)
+    let x = mont_product(limbs_of(base, len), r, n, inv)
+    let acc = mont_product(one, r, n, inv)
+    for byte in exp {
+        for i in 0..8 {
+            acc = mont_product(acc, acc, n, inv)
+            let more = mont_product(acc, x, n, inv)
+            let mask = 0u64 - ((byte.to_u64() >> (7 - i)) & 1)
+            for j in 0..len { acc[j] = (more[j] & mask) | (acc[j] & ~mask) }
+        }
+    }
+    let plain = mont_product(acc, one, n, inv)
+    let out: Vec<u8> = []
+    for i in 0..modulus.len() {
+        let at = modulus.len() - 1 - i
+        out.push(((plain[at / 8] >> ((at % 8) * 8)) & 255).to_u8())
+    }
+    out
+}

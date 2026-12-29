@@ -89,9 +89,6 @@ pub fn draw_keys(s: State, mut v: web.View<Msg>) {
                     box(mut v, "flex flex-col h-full min-h-0") { v =>
                         box(mut v, TABLE_SCROLL) { v =>
                             key_table(s, mut v)
-                            if s.keys.is_empty() {
-                                list_note(s, "No API Keys Found", "No API keys available. Create your first API key to get started.", mut v)
-                            }
                         }
                     }
                 }
@@ -171,6 +168,9 @@ priv fn key_table(s: State, mut v: web.View<Msg>) {
         v.tbody { v =>
             v.class("[&>tr]:h-15 [&_tr:last-child]:border-0")
             v.attr("data-slot", "table-body")
+            if s.keys.is_empty() {
+                table_note(s, "No API Keys Found", "No API keys available. Create your first API key to get started.", mut v)
+            }
             for k in s.keys {
                 key_row(s, k, mut v)
             }

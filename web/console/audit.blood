@@ -101,9 +101,6 @@ pub fn draw_audit(s: State, mut v: web.View<Msg>) {
                                 box(mut v, "flex flex-col h-full min-h-0") { v =>
                                     box(mut v, TABLE_SCROLL) { v =>
                                         audit_table(s, mut v)
-                                        if s.audit.rows.is_empty() {
-                                            list_note(s, "No records", "No data available", mut v)
-                                        }
                                     }
                                 }
                             }
@@ -351,6 +348,9 @@ priv fn audit_table(s: State, mut v: web.View<Msg>) {
         v.tbody { v =>
             v.class("[&>tr]:h-15 [&_tr:last-child]:border-0")
             v.attr("data-slot", "table-body")
+            if s.audit.rows.is_empty() {
+                table_note(s, "No records", "No data available", mut v)
+            }
             for i in 0..s.audit.rows.len() {
                 audit_row(s, i, mut v)
             }

@@ -27,11 +27,16 @@ pub const FILE_SAVER: str = "file-saver"
 /// Element that opens links to other programs.
 pub const LINK_OPENER: str = "link-opener"
 pub const PAY_FORM: str = "pay-form"
+pub const PASS_DEVICE: str = "pass-device"
+priv const PASS_HINT: str = "passkey:last-successful-rp-id"
 priv const TIMER_SECOND: u32 = 9
 priv const FETCH_WELL_KNOWN: u32 = 19
 priv const TIMER_THOUGHT: u32 = 800_000_000
 priv const TIMER_ORDERS: u32 = 800000001
 priv const TIMER_DEMO: u32 = 800000002
+priv const TIMER_SHOPS: u32 = 800040000
+const TIMER_RIG: u32 = 800050000
+const TIMER_RIG_TYPING: u32 = 800060000
 priv const TIMER_CLEAN: u32 = 800000003
 priv const TIMER_NODES: u32 = 800010000
 priv const TIMER_TASKS: u32 = 800020000
@@ -42,6 +47,7 @@ priv const STORE_FOLD: u32 = 32
 /// One for each of `DRESS_KEYS` from here on.
 priv const STORE_DRESS: u32 = 40
 priv const STORE_COLUMNS: u32 = 33
+priv const STORE_GEARS: u32 = 34
 priv const COLUMNS_KEY: str = "blood:columns-off"
 priv const FOLD_KEY: str = "sidebar_state"
 priv const MEDIA_DARK: u32 = 16
@@ -79,6 +85,14 @@ pub enum Ask {
     StepCodes
     StepOff
     ResetStep
+    PassStatus
+    PassBegun(PassErrand)
+    PassEntered
+    PassKept
+    DomainsSeen
+    DomainsSaved
+    PassGone
+    ResetKey
     Catalog
     HealthAll
     Ranks
@@ -97,6 +111,11 @@ pub enum Ask {
     Logs
     Stat
     Audit
+    Drawings
+    Works
+    /// The results of a task.
+    Found
+    Person
     Nodes
     ActiveTasks
     TaskHistory
@@ -165,6 +184,15 @@ pub enum Ask {
     PayFirst
     /// 0 with balance, 1 by card, 2 on the shop page.
     BuyPlan(u32)
+    /// The products in Waffo Pancake, and a new one for a plan.
+    PlanItems
+    NewPlanItem
+    /// About deployments.
+    Rig(RigAsk)
+    Gear(GearAsk)
+    /// The shops in Waffo Pancake, and a new shop with a product.
+    Shops
+    NewShop
     Redeem
     /// The price of an amount; `true` opens the confirmation with it.
     Quote(bool)
@@ -222,7 +250,9 @@ pub struct Call {
 
 priv fn is_list(ask: Ask) -> bool {
     match ask {
-        .CleanTask | .Nodes | .ActiveTasks | .TaskHistory | .LinkModels | .Catalog | .HealthAll | .Ranks | .HealthOne | .Keys | .Channels | .Logs | .Audit | .Stat | .Users | .Groups | .Codes | .Plans | .Subs | .Offers | .OwnSubs | .Me | .Sessions | .Orders | .Quote(_) | .Usage | .Models | .Vendors | .Options | .Uptime | .PageText => true,
+        .CleanTask | .Nodes | .ActiveTasks | .TaskHistory | .LinkModels | .Catalog | .HealthAll | .Ranks | .HealthOne | .Keys | .Channels | .Logs | .Audit | .Drawings | .Works | .Found | .Person | .Stat | .Users | .Groups | .Codes | .Plans | .Subs | .Offers | .OwnSubs | .Me | .Sessions | .Orders | .Quote(_) | .Usage | .Models | .Vendors | .Options | .Uptime | .PageText => true,
+        .Rig(a) => a != RigAsk.Save && a != RigAsk.Drop,
+        .Gear(a) => match a { .Option | .List | .Detail | .Versions | .Other | .Markets | .Offers | .Code | .Offer => true, _ => false },
         _ => false,
     }
 }
@@ -245,7 +275,8 @@ priv fn start_call(mut s: State, move c: Call, mut cmds: web.Cmds<Msg>) {
     c.id = CALL_BASE + s.last_call
     let req = web.FetchReq.new(c.method, c.url)
     if !c.body.is_empty() { req.header("Content-Type", "application/json") }
-    if !s.token.is_empty() && c.ask != Ask.Refresh {
+    // The key of this session stays with this gateway.
+    if !s.token.is_empty() && c.ask != Ask.Refresh && c.url.starts_with("/") {
         req.header("Authorization", "Bearer ${s.token}")
         req.header("New-Api-User", "${s.user.id}")
     }
@@ -295,6 +326,7 @@ pub fn init(mut s: State, mut cmds: web.Cmds<Msg>) {
     for i in 0..DRESS_KEYS.len() { cmds.storage_get(STORE_DRESS + i.to_u32(), DRESS_KEYS[i]) }
     cmds.storage_get(STORE_FOLD, FOLD_KEY)
     cmds.storage_get(STORE_COLUMNS, COLUMNS_KEY)
+    cmds.storage_get(STORE_GEARS, "task-plugins-view-mode")
     cmds.clock(CLOCK_ID)
     cmds.storage_get(STORE_PREFS, PREFS_KEY)
     cmds.storage_get(STORE_LANG, LANG_KEY)
@@ -328,6 +360,13 @@ priv fn visit(mut s: State, to: Route, mut cmds: web.Cmds<Msg>) {
     if next != s.route {
         s.paging = first_page(next, s.narrow)
         s.usage = []
+        // The logs of pictures and tasks start without filters, and so do the usage logs after them.
+        let from_works = s.route == Route.Drawings || s.route == Route.Tasks
+        let to_works = next == Route.Drawings || next == Route.Tasks
+        if to_works || (from_works && next == Route.Logs) { s.log = LogFilter { mine: s.log.mine && (from_works || s.route == Route.Logs) } }
+        if to_works { s.works = WorkBook {} }
+        s.rigs = RigDesk { trusted: s.rigs.trusted }
+        s.gears = GearDesk { table: s.gears.table }
     }
     s.route = next
     s.menu = .None
@@ -652,6 +691,20 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
             let base = if s.is_admin() && !s.audit.mine { "/api/audit/" } else { "/api/audit/self" }
             send(mut s, .Audit, "GET", "$base?$page${s.audit.query()}", "", mut cmds)
         }
+        .Drawings | .Tasks => {
+            s.loading = true
+            if s.log.from == 0 { s.reset_range() }
+            let pictures = s.route == Route.Drawings
+            // Orders for pictures count in milliseconds.
+            let unit = if pictures { 1000 } else { 1 }
+            let query = "$page&start_timestamp=${s.log.from * unit}&end_timestamp=${s.log.until * unit}"
+            let word = web.percent_encode(s.log.request.trim())
+            if !word.is_empty() { query.push("&${if pictures { "mj_id" } else { "task_id" }}=$word") }
+            let own = !s.is_admin() || s.log.mine
+            let channel = web.percent_encode(s.log.channel.trim())
+            if !own && !channel.is_empty() { query.push("&channel_id=$channel") }
+            send(mut s, if pictures { .Drawings } else { .Works }, "GET", "/api/${if pictures { "mj" } else { "task" }}${if own { "/self" } else { "/" }}?$query", "", mut cmds)
+        }
         .Users => {
             s.loading = true
             let out = "/api/user/?$page"
@@ -693,12 +746,14 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
             s.option_items = items
             s.option_tab = 0
             s.gp = GroupDesk {}
+            s.gates = GateDesk {}
             s.option_values = []
             s.option_saved = []
             s.option_rows = []
             s.agree = false
             if !keys.is_empty() {
                 s.loading = true
+                if keys.contains("payment_setting.compliance_confirmed") { keys = "$keys,payment_setting.compliance_confirmed_at,payment_setting.compliance_confirmed_by" }
                 send(mut s, .Options, "GET", "/api/option/?keys=$keys", "", mut cmds)
             }
         }
@@ -715,6 +770,8 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
             s.loading = true
             send(mut s, .Vendors, "GET", "/api/vendors/search?$page&keyword=${web.percent_encode(s.vendor_word.trim())}", "", mut cmds)
         }
+        .Deployments => load_rigs(mut s, mut cmds),
+        .Plugins => load_gears(mut s, mut cmds),
         .DashUsers => load_usage(mut s, "/api/data/users", s.now - s.dash.rank_days * DAY, s.now, "", mut cmds),
         .Profile => {
             send(mut s, .Me, "GET", "/api/user/self", "", mut cmds)
@@ -735,6 +792,7 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
             send(mut s, .Me, "GET", "/api/user/self", "", mut cmds)
             send(mut s, .Sessions, "GET", "/api/user/sessions", "", mut cmds)
             send(mut s, .StepStatus, "GET", "/api/user/2fa/status", "", mut cmds)
+            send(mut s, .PassStatus, "GET", "/api/user/passkey", "", mut cmds)
         }
         .Codes => {
             s.loading = true
@@ -815,7 +873,7 @@ priv fn hunt_key(mut s: State, key: str, mut cmds: web.Cmds<Msg>) -> bool {
     true
 }
 
-priv fn keeps_columns(name: str) -> bool { name.starts_with("key.") || name.starts_with("log.") || name.starts_with("audit.") || name.starts_with("channel.") }
+priv fn keeps_columns(name: str) -> bool { name.starts_with("key.") || name.starts_with("log.") || name.starts_with("audit.") || name.starts_with("draw.") || name.starts_with("task.") || name.starts_with("channel.") }
 
 priv fn use_theme(s: State, mut cmds: web.Cmds<Msg>) {
     let dark = s.theme == "dark" || (s.theme == "system" && s.device_dark)
@@ -953,10 +1011,25 @@ priv fn chat_news(mut s: State, name: str, data: str, mut cmds: web.Cmds<Msg>) -
             keep_chat(s, mut cmds)
         }
         "data" => if s.play.busy { s.play.hear(ms, rest) } else { return false },
+        "pass-able" => {
+            if data == "no" { s.pass.able = false } else { s.pass.hint = data.clone() }
+        }
+        "pass" => if s.pass.errand == PassErrand.None { return false } else { answer_pass(mut s, data, mut cmds) },
+        "pass-none" => pass_failed(mut s, data, mut cmds),
         "person" => {
             s.guard.token = data.clone()
             if s.dialog == Dialog.HumanCheck { if data.is_empty() { s.guard.round += 1 } else { check_in(mut s, mut cmds) } }
         }
+        "media" => {
+            // Whether something in a preview could be loaded: "1\n<name>" or "0\n<name>".
+            if ms == 1 { s.works.good.push(rest) } else { s.works.bad.push(rest) }
+        }
+        "gear-file" => gear_file(mut s, data),
+        "gear-icon" => gear_icon_file(mut s, data),
+        "gear-more" => gear_act(mut s, .MoreLines, mut cmds),
+        // An icon chosen from the computer, as `data:`; "" when the file is too big.
+        "picture" => if data.is_empty() { toast(mut s, false, "Icon file must be 100 KB or smaller", mut cmds) } else if data.starts_with("data:image/") { s.gates.parts[1] = data.clone() },
+        "copied" => toast(mut s, true, if data.is_empty() { "Copied to clipboard" } else { data.clone() }, mut cmds),
         "linked" => {
             // The query a service sent back to the window that was opened.
             let got = std.json.decode<LinkAnswer>(data) ?? LinkAnswer {}
@@ -1226,6 +1299,11 @@ pub fn State.field_text(s: State, field: Field) -> str {
         .VendorText => s.vendor_form.description.clone(),
         .VendorIcon => s.vendor_form.icon.clone(),
         .Option(i) => s.option_text(i),
+        .GateFind => s.gates.find.clone(),
+        .RigWord => s.rigs.word.clone(),
+        .Gear(f) => s.gears.typed(f),
+        .RigPart(n) => s.rigs.part(n.to_u64()),
+        .GatePart(n) => s.gates.part(n.to_u64()),
         .OptionCell(row, col) => s.option_rows[row][col].clone(),
         .Group(f) => match f {
             .Find => s.gp.find.clone(),
@@ -1364,9 +1442,19 @@ priv fn typed(mut s: State, field: Field, move text: str, mut cmds: web.Cmds<Msg
         .Option(i) => if i < s.option_values.len() {
             s.option_values[i] = text
             groups_from_text(mut s, i)
+            // Waffo is asked once the typing stops.
+            if s.option_items[i].key == "WaffoPancakeMerchantID" || s.option_items[i].key == "WaffoPancakePrivateKey" { cmds.timeout(TIMER_SHOPS, 800) }
         },
         .OptionCell(row, col) => if row < s.option_rows.len() { s.option_rows[row][col] = text },
         .Group(f) => type_group(mut s, f, text),
+        .GateFind => s.gates.find = text,
+        .RigWord => {
+            s.rigs.word = text
+            cmds.timeout(TIMER_SEARCH, 500)
+        }
+        .Gear(f) => gear_typed(mut s, f, text),
+        .RigPart(n) => rig_typed(mut s, n.to_u64(), text, mut cmds),
+        .GatePart(n) => if n.to_u64() < s.gates.parts.len() { s.gates.parts[n.to_u64()] = text },
         .KeyName => {
             s.key_form.name = text
             s.key_form.name_error = ""
@@ -2111,24 +2199,113 @@ priv fn ask_proof(mut s: State, p: Proof, mut cmds: web.Cmds<Msg>) {
     s.proof_problem = ""
     s.way = .Asking
     s.dialog = .Verify
+    fresh_pass(mut s)
     let (scope, _) = proof_scope(s)
     send(mut s, .ProofWays, "GET", "/api/verify/methods?scope=$scope", "", mut cmds)
 }
 
 /// After the password of an account with two-step sign-in.
-priv fn ask_code(mut s: State, flow: str, mut cmds: web.Cmds<Msg>) {
+priv fn ask_code(mut s: State, session: Session, mut cmds: web.Cmds<Msg>) {
     s.route = .Otp
     cmds.replace_state(s.path())
     s.menu = .None
     s.busy = false
     s.password = ""
-    s.door.flow = flow.clone()
+    s.door.flow = session.flow_token.clone()
     s.proof = .Enter
     s.proof_password = ""
     s.proof_problem = ""
-    s.way = .Code
     s.dialog = .Verify
+    fresh_pass(mut s)
+    offer_ways(mut s, session.methods)
     cmds.focus_sel("#proof")
+}
+
+/// Takes over the ways the server accepts and starts on the first that can be used.
+priv fn offer_ways(mut s: State, methods: Vec<ProofWay>) {
+    s.way = .Shut
+    s.ways = []
+    for m in methods {
+        let way = match m.method { "2fa" => Way.Code, "passkey" => Way.Passkey, "password" => Way.Password, _ => continue }
+        s.ways.push((way, m.available))
+        if m.available && s.way == Way.Shut { s.way = way }
+        if m.reason is .Some(why) { s.proof_problem = why.clone() }
+    }
+    if s.way != Way.Shut { s.proof_problem = "" }
+}
+
+/// Forgets the question a device was answering.
+priv fn fresh_pass(mut s: State) {
+    s.pass.errand = .None
+    s.pass.flow = ""
+    s.pass.picked = ""
+    s.pass.using = ""
+    s.pass.domains = []
+    s.pass.open = false
+}
+
+/// Asks the server what the device has to sign.
+priv fn start_pass(mut s: State, errand: PassErrand, wish: str, mut cmds: web.Cmds<Msg>) {
+    s.pass.errand = errand
+    s.pass.flow = ""
+    let domain: Vec<(str, str)> = if wish.is_empty() { [] } else { [("rp_id", json_text(wish))] }
+    let path = match errand {
+        .None => return,
+        .Enroll => "/api/user/passkey/register/begin",
+        .Enter => "/api/user/passkey/login/begin",
+        .Step => {
+            domain.push(("flow_token", json_text(s.door.flow)))
+            "/api/user/login/passkey/begin"
+        }
+        .Prove => {
+            let (scope, context) = proof_scope(s)
+            domain.push(("scope", json_text(scope)))
+            domain.push(("context", context))
+            "/api/user/passkey/verify/begin"
+        }
+    }
+    send(mut s, .PassBegun(errand), "POST", path, json_object(domain), mut cmds)
+}
+
+/// The domain to try first.
+priv fn State.pass_wish(s: State) -> str { if s.pass.picked.is_empty() { s.pass.hint.clone() } else { s.pass.picked.clone() } }
+
+/// Sends what the device answered back to the server.
+priv fn answer_pass(mut s: State, credential: str, mut cmds: web.Cmds<Msg>) {
+    let flow = json_text(s.pass.flow)
+    let body = json_object([("flow_token", flow), ("credential", credential.clone())])
+    match s.pass.errand {
+        .None => {},
+        .Enroll => send(mut s, .PassKept, "POST", "/api/user/passkey/register/finish", body, mut cmds),
+        .Enter => send(mut s, .PassEntered, "POST", "/api/user/passkey/login/finish", body, mut cmds),
+        .Prove => send(mut s, .Proved, "POST", "/api/user/passkey/verify/finish", body, mut cmds),
+        .Step => {
+            let both = json_object([("flow_token", json_text(s.door.flow)), ("passkey_flow_token", json_text(s.pass.flow)), ("credential", credential.clone())])
+            send(mut s, .Coded, "POST", "/api/user/login/passkey/finish", both, mut cmds)
+        }
+    }
+}
+
+/// Says why a device did not sign, where the person is looking.
+priv fn pass_failed(mut s: State, why: str, mut cmds: web.Cmds<Msg>) {
+    let errand = s.pass.errand
+    s.pass.errand = .None
+    s.busy = false
+    let left = why == "cancelled"
+    match errand {
+        .None => {},
+        // Someone who closes the prompt knows that they did.
+        .Enroll => if !left { toast(mut s, false, if why.is_empty() { "Failed to register Passkey" } else { why }, mut cmds) },
+        .Enter => toast(mut s, false, if left || why.is_empty() { "Passkey verification was cancelled or timed out" } else { why }, mut cmds),
+        .Prove | .Step => s.proof_problem = if left || why.is_empty() { "Passkey verification was cancelled or timed out" } else { why.clone() },
+    }
+}
+
+/// Remembers which domain worked, for the next time.
+priv fn keep_pass_domain(mut s: State, mut cmds: web.Cmds<Msg>) {
+    if s.pass.using.is_empty() || (s.pass.errand != PassErrand.Enter && s.way != Way.Passkey) { return }
+    s.pass.hint = s.pass.using.clone()
+    cmds.storage_set(PASS_HINT, s.pass.hint)
 }
 
 /// The name of the change being proved and what it is about, as the server wants them.
@@ -2145,6 +2322,9 @@ priv fn proof_scope(s: State) -> (str, str) {
         .StepOn => ("2fa.setup", "{}"),
         .StepCodes => ("2fa.backup_codes.regenerate", "{}"),
         .StepOff => ("2fa.disable", "{}"),
+        .KeyOn => ("passkey.register", "{}"),
+        .KeyOff => ("passkey.delete", "{}"),
+        .ResetKey(id) => ("admin.user.passkey.reset", "{\"user_id\":$id}"),
     }
 }
 
@@ -2152,6 +2332,16 @@ priv fn submit_proof(mut s: State, mut cmds: web.Cmds<Msg>) {
     if s.busy || !s.can_prove() { return }
     s.busy = true
     s.proof_problem = ""
+    if s.way == Way.Passkey {
+        if !s.pass.able {
+            s.busy = false
+            s.proof_problem = "Passkey is not supported on this device"
+            return
+        }
+        let wish = s.pass_wish()
+        start_pass(mut s, if s.proof == Proof.Enter { .Step } else { .Prove }, wish, mut cmds)
+        return
+    }
     let typed = json_text(s.proof_password.trim())
     if s.proof == Proof.Enter {
         send(mut s, .Coded, "POST", "/api/user/login/2fa", json_object([("flow_token", json_text(s.door.flow)), ("method", "\"2fa\""), ("code", typed)]), mut cmds)
@@ -2187,6 +2377,12 @@ priv fn proved(mut s: State, mut cmds: web.Cmds<Msg>) {
             send(mut s, .StepOff, "POST", "/api/user/2fa/disable", "", mut cmds)
         }
         .ResetStep(id) => send(mut s, .ResetStep, "POST", "/api/user/$id/2fa/disable", "", mut cmds),
+        .KeyOn => {
+            s.busy = true
+            start_pass(mut s, .Enroll, "", mut cmds)
+        }
+        .KeyOff => send(mut s, .PassGone, "POST", "/api/user/passkey/remove", "", mut cmds),
+        .ResetKey(id) => send(mut s, .ResetKey, "POST", "/api/user/$id/reset_passkey", "", mut cmds),
         .Manage(id, act) => send(mut s, .Acted(act), "POST", "/api/user/manage", "{\"id\":$id,\"action\":\"${act.word()}\"}", mut cmds),
         .DeleteUser(id) => send(mut s, .DropUser, "POST", "/api/user/$id/delete", "", mut cmds),
         .SaveUser(id) => send_user(mut s, id, mut cmds),
@@ -2302,6 +2498,7 @@ priv fn pick_for_plan(mut s: State, i: u64, mut cmds: web.Cmds<Msg>) {
         .PlanDown => s.plans.form.down = group,
         .PlanUnit => if i < PLAN_UNITS.len() { s.plans.form.unit = PLAN_UNITS[i].0.clone() },
         .PlanCycle => if i < PLAN_CYCLES.len() { s.plans.form.cycle = PLAN_CYCLES[i].0.clone() },
+        .PlanItem => if i < s.plans.items.len() { s.plans.form.waffo = s.plans.items[i].id.clone() },
         .SubPlan => if i < s.plans.rows.len() { s.plans.picked = s.plans.rows[i].id },
         .BuyWay => s.plans.way = i,
         .PayFirst => if i < PAY_FIRST.len() {
@@ -2317,7 +2514,7 @@ priv fn buy_plan(mut s: State, how: u32, mut cmds: web.Cmds<Msg>) {
     let .BuyPlan(id) = s.dialog else { return }
     if s.busy { return }
     s.busy = true
-    let door = match how { 0 => "balance", 1 => "stripe", _ => "epay" }
+    let door = match how { 0 => "balance", 1 => "stripe", 3 => "creem", 4 => "waffo-pancake", _ => "epay" }
     let way = if how == 2 { s.wallet.way_part(s.plans.way, "type") } else { "" }
     send(mut s, .BuyPlan(how), "POST", "/api/subscription/$door/pay", json_object([("plan_id", "$id"), ("payment_method", json_text(way))]), mut cmds)
 }
@@ -2415,6 +2612,28 @@ priv fn save_settings(mut s: State, mut cmds: web.Cmds<Msg>) {
         return
     }
     s.busy = true
+    // New passkey domains are looked at first: some passkeys may stop working.
+    if s.option_place("passkey.rp_id") < s.option_items.len() && s.option_items[s.option_place("passkey.rp_id")].key == "passkey.rp_id" {
+        let (moves, rest) = (false, "")
+        for i in 0..s.option_values.len() {
+            let value = s.option_now(i)
+            let key = s.option_items[i].option()
+            if key.is_empty() || value == s.option_saved[i] { continue }
+            if key == "passkey.rp_id" || key == "passkey.legacy_rp_ids" || key == "passkey.origins" {
+                moves = true
+            } else {
+                if !rest.is_empty() { rest.push(",") }
+                rest.push("{\"key\":${json_text(key)},\"value\":${json_text(value)}}")
+            }
+        }
+        if moves {
+            s.pass.rest = rest
+            s.pass.notice = ""
+            s.pass.change = DomainChange {}
+            send_domains(mut s, true, mut cmds)
+            return
+        }
+    }
     // A new discovery address first tells the other addresses.
     for i in 0..s.option_values.len() {
         let at = s.option_now(i).trim().clone()
@@ -2429,6 +2648,66 @@ priv fn save_settings(mut s: State, mut cmds: web.Cmds<Msg>) {
         }
     }
     send_options(mut s, list, mut cmds)
+}
+
+/// Asks what the domains on the page would change, or makes the change that was looked at.
+priv fn send_domains(mut s: State, look: bool, mut cmds: web.Cmds<Msg>) {
+    let fields: Vec<(str, str)> = []
+    for name in ["rp_id", "legacy_rp_ids", "origins"] { fields.push((name.clone(), json_text(s.option_now(s.option_place("passkey.$name"))))) }
+    fields.push(("preview", "$look"))
+    if !look { fields.push(("removal_confirmation", json_text(s.pass.change.removal_confirmation))) }
+    send(mut s, if look { .DomainsSeen } else { .DomainsSaved }, "PUT", "/api/option/passkey/domains", json_object(fields), mut cmds)
+}
+
+/// Reads the page again after a save, which stays as it was opened.
+priv fn settings_kept(mut s: State, mut cmds: web.Cmds<Msg>) {
+    let tab = s.option_tab
+    let desk = std.mem.replace(mut s.gp, GroupDesk {})
+    let gates = std.mem.replace(mut s.gates, GateDesk {})
+    load(mut s, mut cmds)
+    s.gates = gates
+    s.option_tab = tab
+    s.gp = desk
+    send(mut s, .Site, "GET", "/api/status", "", mut cmds)
+    send(mut s, .Notice, "GET", "/api/notice", "", mut cmds)
+}
+
+@derive(std.Json)
+priv struct NewShop { error: str = "", orphan_store: bool = false, store_id: str = "", product_id: str = "" }
+
+@derive(std.Json)
+priv struct NewShopReply { data: NewShop = NewShop {} }
+
+/// Reads the shops in Waffo Pancake, with what is typed or with what is saved. `want` is chosen afterwards.
+priv fn read_shops(mut s: State, move want: Option<(str, str)>, mut cmds: web.Cmds<Msg>) {
+    let (merchant, key) = s.pancake_keys()
+    s.gates.asked = "$merchant|$key"
+    s.gates.want = want
+    s.gates.looking = true
+    send(mut s, .Shops, "POST", "/api/option/waffo-pancake/catalog", json_object([("merchant_id", json_text(merchant)), ("private_key", json_text(key))]), mut cmds)
+}
+
+/// Puts the form of a product or a way to pay into its list; "Save all settings" sends it.
+priv fn keep_gate(mut s: State, mut cmds: web.Cmds<Msg>) {
+    let g = s.gates.clone()
+    if s.dialog == Dialog.CreemForm {
+        s.gates.tried = true
+        for i in 0..5u64 { if !s.gates.creem_problem(i).is_empty() { return } }
+        let all = creem_of(s.gate("CreemProducts"))
+        let one = CreemProduct { name: g.part(0), id: g.part(1), currency: g.part(2), price: std.num.parse_f64(g.part(3).trim()) ?? 0.0, quota: (std.num.parse_f64(g.part(4).trim()) ?? 0.0).to_i64() }
+        if g.at >= 0 && g.at.to_u64() < all.len() { all[g.at.to_u64()] = one } else { all.push(one) }
+        s.set_gate("CreemProducts", creem_text(all))
+    } else {
+        if g.part(0).trim().is_empty() {
+            toast(mut s, false, "Payment method name is required", mut cmds)
+            return
+        }
+        let all = waffo_of(s.gate("WaffoPayMethods"))
+        let one = WaffoWay { name: g.part(0), icon: g.part(1), kind: g.part(2), method: g.part(3) }
+        if g.at >= 0 && g.at.to_u64() < all.len() { all[g.at.to_u64()] = one } else { all.push(one) }
+        s.set_gate("WaffoPayMethods", waffo_text(all))
+    }
+    s.dialog = .None
 }
 
 @derive(std.Json)
@@ -2740,6 +3019,7 @@ priv fn menu_selector(m: Menu, s_mobile: bool) -> str {
         .Account => "#menu-account",
         .AccountPhone => "#menu-account-phone",
         .OrdersSize => "#menu-orders-size",
+        .PassDomain => "#menu-pass-domain",
         .Theme => "#menu-theme",
         .ThemePhone => "#menu-theme-phone",
         .SquareSort => "#menu-square-sort",
@@ -2790,6 +3070,7 @@ priv fn menu_selector(m: Menu, s_mobile: bool) -> str {
         .PlanDown => "#menu-plan-down",
         .PlanUnit => "#menu-plan-unit",
         .PlanCycle => "#menu-plan-cycle",
+        .PlanItem => "#menu-plan-item",
         .SubPlan => "#menu-sub-plan",
         .SubRow(id) => "#menu-sub-$id",
         .PayFirst => "#menu-pay-first",
@@ -2809,6 +3090,23 @@ priv fn menu_selector(m: Menu, s_mobile: bool) -> str {
         .VendorRow(id) => "#menu-vendor-$id",
         .Bell => "#menu-bell",
         .Option(i) => "#menu-opt-$i",
+        .GateRow(n) => "#menu-gate-$n",
+        .CreemMoney => "#menu-creem-money",
+        .Shop => "#menu-shop",
+        .ShopItem => "#menu-shop-item",
+        .RigRow(i) => "#menu-rig-$i",
+        .RigState => "#menu-rig-state",
+        .RigKind => "#rig-100",
+        .RigSpots => "#rig-101",
+        .RigMoney => "#menu-rig-money",
+        .RigBox => "#menu-rig-box",
+        .RigStream => "#menu-rig-stream",
+        .GearRow(i) => "#menu-gear-$i",
+        .GearHelp => "#menu-gear-help",
+        .GearOrder(n) => "#menu-gear-order-$n",
+        .GearAgainst => "#menu-gear-against",
+        .GearHook => "#menu-gear-hook",
+        .GearSite => "#menu-gear-site",
     }
 }
 
@@ -2821,14 +3119,31 @@ priv fn ask_price(mut s: State, open: bool, mut cmds: web.Cmds<Msg>) {
     let n = s.wallet.count()
     // The price before a way is picked is that of the first one the amount is enough for.
     let way: Option<u64> = if open { .Some(s.wallet.way) } else { .None }
-    for w in 0..s.wallet.info.pay_methods.len() { if way is .None && n >= s.wallet.least(w) { way = .Some(w) } }
+    for w in s.wallet.ways() { if way is .None && n >= s.wallet.least(w) { way = .Some(w) } }
     if way is .None || !s.wallet.sells() {
         s.wallet.cost = 0.0
         s.wallet.asking = false
         return
     }
     s.wallet.asking = true
-    send(mut s, .Quote(open), "POST", if s.wallet.by_card(way ?? 0) { "/api/user/stripe/amount" } else { "/api/user/amount" }, "{\"amount\":$n}", mut cmds)
+    send(mut s, .Quote(open), "POST", s.wallet.door(way ?? 0, "amount"), "{\"amount\":$n}", mut cmds)
+}
+
+priv fn open_orders(mut s: State, mut cmds: web.Cmds<Msg>) {
+    s.wallet.word = ""
+    s.wallet.page = 1
+    s.wallet.finishing = 0
+    s.wallet.orders = []
+    s.dialog = .Orders
+    cmds.focus_sel("#order-search")
+    load_orders(mut s, mut cmds)
+}
+
+/// Opens the page in the answer: in this tab for Waffo Pancake, as the original does, or in a new one.
+priv fn open_checkout(body: str, here: bool, mut cmds: web.Cmds<Msg>) {
+    let page = (std.json.decode<GatePageReply>(body) ?? GatePageReply {}).data
+    let to = if page.checkout_url.is_empty() { page.payment_url } else { page.checkout_url }
+    cmds.port(LINK_OPENER, "{\"${if here { "go" } else { "url" }}\":${json_text(to)}}")
 }
 
 priv fn load_orders(mut s: State, mut cmds: web.Cmds<Msg>) {
@@ -2869,6 +3184,12 @@ priv fn reload_first(mut s: State, mut cmds: web.Cmds<Msg>) {
     s.menu = .None
     s.paging.page = 1
     load(mut s, mut cmds)
+}
+
+priv fn ask_results(mut s: State, i: u64, mut cmds: web.Cmds<Msg>) {
+    if i >= s.works.tasks.len() { return }
+    s.works.asking = true
+    send(mut s, .Found, "GET", "/api/task/${web.percent_encode(s.works.tasks[i].task_id)}/artifacts", "", mut cmds)
 }
 
 pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -> bool {
@@ -3216,7 +3537,84 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             let i = s.binding.service
             cmds.port(LINK_OPENER, "{\"link\":{\"url\":${json_text(s.service_url(i, s.binding.state))},\"state\":${json_text(s.binding.state)}}}")
         }
-        .OptionTab(n) => s.option_tab = n,
+        .OptionTab(n) => {
+            s.option_tab = n
+            if n == 4 && s.gates.asked.is_empty() && !s.saved_merchant().is_empty() { read_shops(mut s, .None, mut cmds) }
+        }
+        .GateEdit(at) => {
+            s.menu = .None
+            s.gates.at = at
+            s.gates.tried = false
+            s.gates.parts = ["", "", "", "", ""]
+            if s.option_tab == 3 {
+                let all = creem_of(s.gate("CreemProducts"))
+                s.gates.parts = ["", "", "USD", "0", "0"]
+                if at >= 0 && at.to_u64() < all.len() {
+                    let p = all[at.to_u64()]
+                    s.gates.parts = [p.name.clone(), p.id.clone(), p.currency.clone(), trim_decimal(p.price, 6), "${p.quota}"]
+                }
+                s.dialog = .CreemForm
+            } else {
+                let all = waffo_of(s.gate("WaffoPayMethods"))
+                if at >= 0 && at.to_u64() < all.len() {
+                    let w = all[at.to_u64()]
+                    s.gates.parts = [w.name.clone(), w.icon.clone(), w.kind.clone(), w.method.clone(), ""]
+                }
+                s.dialog = .WaffoForm
+            }
+            cmds.focus_sel("#gate-0")
+        }
+        .GateKeep => {
+            cmds.prevent_default()
+            keep_gate(mut s, mut cmds)
+        }
+        .GateDrop(n) => {
+            s.menu = .None
+            if s.option_tab == 3 {
+                let all = creem_of(s.gate("CreemProducts"))
+                let _ = try all.remove(n)
+                s.set_gate("CreemProducts", creem_text(all))
+            } else {
+                let all = waffo_of(s.gate("WaffoPayMethods"))
+                let _ = try all.remove(n)
+                s.set_gate("WaffoPayMethods", waffo_text(all))
+            }
+        }
+        .GatePick(n) => {
+            let menu = s.menu
+            s.menu = .None
+            match menu {
+                .CreemMoney => if n < 2 { s.gates.parts[2] = CREEM_MONEY[n].0.clone() },
+                .Shop => if n < s.gates.shops.len() {
+                    let id = s.gates.shops[n].id.clone()
+                    s.set_gate("WaffoPancakeStoreID", id)
+                    s.set_gate("WaffoPancakeProductID", "")
+                },
+                .ShopItem => {
+                    let items = s.gates.items(s.gate("WaffoPancakeStoreID"))
+                    if n < items.len() { s.set_gate("WaffoPancakeProductID", items[n].id) }
+                }
+                _ => {},
+            }
+        }
+        .GateBare => s.gates.parts[1] = "",
+        .GateJson => s.gates.json = !s.gates.json,
+        .Rig(act) => rig_act(mut s, act, mut cmds),
+        .Gear(act) => gear_act(mut s, act, mut cmds),
+        .PancakeMake(sure) => {
+            if s.gates.making || s.gates.looking || !s.pancake_ready() { return false }
+            let back = s.gate("WaffoPancakeReturnURL").trim().clone()
+            while back.ends_with("/") { back = back[0..back.len() - 1].clone() }
+            if back.is_empty() && !sure {
+                s.dialog = .PancakeBare
+                cmds.focus_sel("#confirm-delete")
+                return false
+            }
+            s.dialog = .None
+            s.gates.making = true
+            let (merchant, key) = s.pancake_keys()
+            send(mut s, .NewShop, "POST", "/api/option/waffo-pancake/pair", json_object([("merchant_id", json_text(merchant)), ("private_key", json_text(key)), ("return_url", json_text(back))]), mut cmds)
+        }
         .Groups(step) => step_group(mut s, step, mut cmds),
         .Order(own, step) => order(mut s, own, step),
         .KeyGroup(i) => pick_key_group(mut s, i),
@@ -3394,6 +3792,10 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             s.drop_price = false
             s.menu = .None
             s.dialog = d
+            if d is .DrawingImage(_) {
+                s.works.good = []
+                s.works.bad = []
+            }
             s.plans.advance = true
             if d is .BuyPlan(_) {
                 let ways = s.wallet.shop_ways()
@@ -3416,6 +3818,10 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             }
             forget_passwords(mut s)
             s.cc = CcSwitch {}
+            if s.pass.errand != PassErrand.None {
+                cmds.port(PASS_DEVICE, "{\"stop\":true}")
+                s.pass.errand = .None
+            }
             // Giving up the identity check leads back to the address.
             let from = if s.dialog == Dialog.Verify { s.proof } else { Proof.None }
             s.dialog = match from {
@@ -3423,6 +3829,8 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                 .StepCodes => .StepCodes,
                 .StepOff => .StepOff,
                 .ResetStep(id) => .ResetStep(id),
+                .KeyOff => .KeyOff,
+                .ResetKey(id) => .ResetKey(id),
                 _ => .None,
             }
             s.busy = false
@@ -3437,7 +3845,7 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             if s.busy { return false }
             s.busy = true
             match s.dialog {
-                .Hunt | .CcSwitch | .HumanCheck | .AuditEntry(_) | .AuditFilters | .LogDetails(_) | .News(_) | .ExportLogs | .RateSet | .Rate => {},
+                .Hunt | .CcSwitch | .HumanCheck | .AuditEntry(_) | .AuditFilters | .LogDetails(_) | .DrawingImage(_) | .DrawingPrompt(_) | .DrawingFailure(_) | .TaskDetails(_) | .TaskResults(_) | .WorkFilters | .Person | .News(_) | .ExportLogs | .RateSet | .Rate => {},
                 .ClearChat => {
                     s.play.log.clear()
                     s.play.editing = 0
@@ -3465,6 +3873,11 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                 .StepCodes => ask_proof(mut s, .StepCodes, mut cmds),
                 .StepOff => if s.two.sure { ask_proof(mut s, .StepOff, mut cmds) } else { s.busy = false },
                 .ResetStep(id) => ask_proof(mut s, .ResetStep(id), mut cmds),
+                .KeyOff => ask_proof(mut s, .KeyOff, mut cmds),
+                .PassHelp => s.busy = false,
+                .DomainChange => send_domains(mut s, false, mut cmds),
+                .CreemForm | .WaffoForm | .PancakeBare => s.busy = false,
+                .ResetKey(id) => ask_proof(mut s, .ResetKey(id), mut cmds),
                 .StepSetup => s.busy = false,
                 .DeleteCode(id) => send(mut s, .DropCode, "POST", "/api/redemption/$id/delete", "", mut cmds),
                 .SwitchPlan(id) => {
@@ -3491,7 +3904,7 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                     for o in s.wallet.orders { if o.id == s.wallet.finishing { no = o.trade_no.clone() } }
                     send(mut s, .FinishOrder, "POST", "/api/user/topup/complete", json_object([("trade_no", json_text(no))]), mut cmds)
                 }
-                .PayConfirm | .Transfer | .BindEmail | .BindGo => s.busy = false,
+                .PayConfirm | .CreemConfirm(_) | .Transfer | .BindEmail | .BindGo => s.busy = false,
                 .CleanTasks => send(mut s, .CleanTasks, "DELETE", "/api/system-task/history?type=${s.sys.kind}&status=${s.sys.status}", "", mut cmds),
                 .DropNodes => send(mut s, .DropNodes, "DELETE", "/api/system-info/stale-instances", "", mut cmds),
                 .DropNode(i) => if i < s.sys.nodes.len() {
@@ -3503,6 +3916,11 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                     let how = "remove_from_channels=${s.drop_from_channels}&remove_pricing=${s.drop_price}"
                     send(mut s, .DropModel, "DELETE", "/api/models/$id?$how", "", mut cmds)
                 }
+                .Rig(_) | .GearUsed | .GearUpload | .GearSources => s.busy = false,
+                .GearsOff => turn_gears(mut s, false, mut cmds),
+                .GearSwitch => switch_gear(mut s, "", mut cmds),
+                .GearDrop => drop_gear(mut s, "", mut cmds),
+                .DeleteRig(i) => if i < s.rigs.rows.len() { send(mut s, .Rig(.Drop), "DELETE", "/api/deployments/${web.percent_encode(s.rigs.rows[i].id)}", "", mut cmds) } else { s.busy = false },
                 .DeleteVendor(id) => send(mut s, .DropVendor, "DELETE", "/api/vendors/$id", "", mut cmds),
             }
         }
@@ -3510,6 +3928,30 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             s.log.mine = on
             reload_first(mut s, mut cmds)
         }
+        .WorkTab(pictures) => go(mut s, if pictures { .Drawings } else { .Tasks }, mut cmds),
+        .OpenResults(i) => if i < s.works.tasks.len() {
+            s.menu = .None
+            s.dialog = .TaskResults(i)
+            s.works.found = TaskFound {}
+            s.works.failed = false
+            s.works.good = []
+            s.works.bad = []
+            ask_results(mut s, i, mut cmds)
+        },
+        .ResultsAgain => if s.dialog is .TaskResults(i) && !s.works.asking { ask_results(mut s, i, mut cmds) },
+        .MediaAgain(n) => {
+            let name = if n < s.works.found.artifacts.len() { s.works.found.artifacts[n].key.clone() } else { "old" }
+            let left: Vec<str> = []
+            for one in s.works.bad { if !one.starts_with("$name ") { left.push(one.clone()) } }
+            s.works.bad = left
+        }
+        .OpenPerson(id) => if id > 0 {
+            s.menu = .None
+            s.dialog = .Person
+            s.works.person = .None
+            s.works.asking = true
+            send(mut s, .Person, "GET", "/api/user/$id", "", mut cmds)
+        },
         .NodesReload => if !s.sys.nodes_busy { load_nodes(mut s, mut cmds) },
         .TasksReload => if !s.sys.active_busy { load_active(mut s, mut cmds) },
         .TasksReset => {
@@ -3608,10 +4050,12 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
         .LogSearch => {
             cmds.prevent_default()
             if !s.log.chosen { s.log.until = s.now + 3600 }
+            if s.dialog == Dialog.WorkFilters { s.dialog = .None }
             reload_first(mut s, mut cmds)
         }
         .LogReset => {
             s.log = LogFilter { mine: s.log.mine, expanded: s.log.expanded }
+            if s.dialog == Dialog.WorkFilters { s.dialog = .None }
             reload_first(mut s, mut cmds)
         }
         .ToggleFilters => s.filters_open = !s.filters_open,
@@ -3649,6 +4093,33 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
         .AskProof(p) => ask_proof(mut s, p, mut cmds),
         .StepPage(n) => s.two.page = n,
         .StepSure => s.two.sure = !s.two.sure,
+        .UsePasskey => {
+            if s.busy || s.pass.errand != PassErrand.None { return false }
+            if !s.agree && (s.site.user_agreement_enabled || s.site.privacy_policy_enabled) { return false }
+            let wish = s.pass_wish()
+            start_pass(mut s, .Enter, wish, mut cmds)
+        }
+        .PickProof(way) => {
+            if s.busy { return false }
+            s.way = way
+            s.proof_password = ""
+            s.proof_problem = ""
+            if way != Way.Passkey { cmds.focus_sel("#proof") }
+        }
+        .PassHelp => s.dialog = .PassHelp,
+        .FillPassDomain => {
+            let (domain, _) = s.offered_domain()
+            s.option_values[s.option_place("passkey.rp_id")] = domain
+            let sites = s.option_place("passkey.origins")
+            if s.option_values[sites].trim().is_empty() { s.option_values[sites] = s.origin.clone() }
+            s.dialog = .None
+        }
+        .PassDomains => s.pass.open = !s.pass.open,
+        .PickPassDomain(i) => {
+            let all = s.pass_domains()
+            if i < all.len() { s.pass.picked = all[i].clone() }
+            s.menu = .None
+        }
         .SubmitStep => {
             if s.busy || s.two.code.trim().is_empty() { return false }
             s.busy = true
@@ -3726,6 +4197,12 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             send(mut s, .OwnSubs, "GET", "/api/subscription/self", "", mut cmds)
         }
         .BuyPlan(how) => buy_plan(mut s, how, mut cmds),
+        .MakePlanItem => {
+            let price = std.num.parse_f64(s.plans.form.price.trim()) ?? 0.0
+            if s.plans.making || s.plans.form.title.trim().is_empty() || price <= 0.0 { return false }
+            s.plans.making = true
+            send(mut s, .NewPlanItem, "POST", "/api/option/waffo-pancake/subscription-product", json_object([("name", json_text(s.plans.form.title.trim())), ("amount", "\"${two_decimals(price)}\"")]), mut cmds)
+        }
         .Redeem => {
             cmds.prevent_default()
             if s.busy { return false }
@@ -3751,19 +4228,17 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
         .Pay => {
             if s.busy { return false }
             s.busy = true
+            if s.dialog is .CreemConfirm(i) {
+                if i >= s.wallet.products.len() { return false }
+                send(mut s, .Pay, "POST", "/api/user/creem/pay", json_object([("product_id", json_text(s.wallet.products[i].id)), ("payment_method", "\"creem\"")]), mut cmds)
+                return false
+            }
             let way = s.wallet.way_part(s.wallet.way, "type")
-            let body = json_object([("amount", "${s.wallet.count()}"), ("payment_method", json_text(way))])
-            send(mut s, .Pay, "POST", if s.wallet.by_card(s.wallet.way) { "/api/user/stripe/pay" } else { "/api/user/pay" }, body, mut cmds)
+            let fields: Vec<(str, str)> = [("amount", "${s.wallet.count()}"), ("payment_method", json_text(way))]
+            if s.wallet.way >= WAFFO_WAYS { fields.push(("pay_method_index", "${s.wallet.way - WAFFO_WAYS}")) }
+            send(mut s, .Pay, "POST", s.wallet.door(s.wallet.way, "pay"), json_object(fields), mut cmds)
         }
-        .OpenOrders => {
-            s.wallet.word = ""
-            s.wallet.page = 1
-            s.wallet.finishing = 0
-            s.wallet.orders = []
-            s.dialog = .Orders
-            cmds.focus_sel("#order-search")
-            load_orders(mut s, mut cmds)
-        }
+        .OpenOrders => open_orders(mut s, mut cmds),
         .OrdersPage(n) => {
             s.wallet.page = n
             load_orders(mut s, mut cmds)
@@ -4089,6 +4564,8 @@ priv fn open_sheet(mut s: State, sheet: Sheet, mut cmds: web.Cmds<Msg>) {
         }
         .Plan(id) => {
             s.plans.form = if id == 0 { PlanForm {} } else { PlanForm.of(s.plans.find(id), s.site.purse()) }
+            s.plans.making = false
+            send(mut s, .PlanItems, "GET", "/api/option/waffo-pancake/subscription-product-options", "", mut cmds)
             cmds.focus_sel("#title")
         }
         .Subs(id) => {
@@ -4105,7 +4582,8 @@ priv fn open_sheet(mut s: State, sheet: Sheet, mut cmds: web.Cmds<Msg>) {
             }
             cmds.focus_sel("#name")
         }
-        .Look | .Model | .SquareFilters | .SquareModel | .GroupDetail | .GroupGuide | .None => {},
+        .Rig => open_new_rig(mut s, mut cmds),
+        .Look | .Gear | .Model | .SquareFilters | .SquareModel | .GroupDetail | .GroupGuide | .None => {},
     }
     s.sheet = sheet
 }
@@ -4130,6 +4608,7 @@ pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool 
             use_theme(s, mut cmds)
             return false
         }
+        .Storage(STORE_GEARS, text) => s.gears.table = text == "table",
         .Storage(STORE_COLUMNS, text) => {
             if text.is_empty() { return false }
             let off: Vec<str> = []
@@ -4241,6 +4720,14 @@ pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool 
                     s.demo_fading = false
                     if s.demo_round { play_demo(mut s, mut cmds) }
                 }
+            } else if id > TIMER_RIG && id < TIMER_RIG + 10_000 {
+                if id == TIMER_RIG + s.rigs.turn && s.rigs.again && s.dialog == Dialog.Rig(.Logs) { read_rig_text(mut s, mut cmds) }
+                return false
+            } else if id == TIMER_RIG_TYPING {
+                rig_typing_done(mut s, mut cmds)
+            } else if id == TIMER_SHOPS {
+                let (merchant, key) = s.pancake_keys()
+                if !merchant.is_empty() && !key.is_empty() && s.gates.asked != "$merchant|$key" { read_shops(mut s, .None, mut cmds) }
             } else if id == TIMER_ORDERS {
                 load_orders(mut s, mut cmds)
             } else if id == TIMER_THOUGHT {
@@ -4263,7 +4750,7 @@ priv fn answered(mut s: State, id: u32, status: u32, body: str, mut cmds: web.Cm
     for i in 0..s.calls.len() { if s.calls[i].id == id { at = i } }
     if at == s.calls.len() { return false }
     let call = s.calls.remove(at) catch { _ => return false }
-    if status == 401 && s.auth == Auth.In && !call.again && call.ask != Ask.Refresh {
+    if status == 401 && s.auth == Auth.In && !call.again && call.url.starts_with("/") && call.ask != Ask.Refresh {
         // The token ran out: get a new one, then send this again.
         call.again = true
         s.waiting.push(move call)
@@ -4271,7 +4758,7 @@ priv fn answered(mut s: State, id: u32, status: u32, body: str, mut cmds: web.Cm
         return false
     }
     let r = std.json.decode<Reply>(body) ?? Reply { message: if status == 0 { "Could not reach the server" } else { "The server answered $status" } }
-    finish(mut s, call.ask, r, body, mut cmds)
+    if call.ask is .Gear(what) { gear_answer(mut s, what, status.to_i64(), r, body, mut cmds) } else { finish(mut s, call.ask, r, body, mut cmds) }
     true
 }
 
@@ -4349,7 +4836,7 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
             s.busy = false
             let got = (std.json.decode<SessionReply>(body) ?? SessionReply {}).data
             if got is .Some(session) && session.require_verification {
-                ask_code(mut s, session.flow_token, mut cmds)
+                ask_code(mut s, session.clone(), mut cmds)
             } else if got is .Some(session) {
                 s.password = ""
                 signed_in(mut s, session.clone(), mut cmds)
@@ -4391,7 +4878,7 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
         .Entered => {
             let got = (std.json.decode<SessionReply>(body) ?? SessionReply {}).data
             if got is .Some(session) && session.require_verification {
-                ask_code(mut s, session.flow_token, mut cmds)
+                ask_code(mut s, session.clone(), mut cmds)
                 return
             }
             if got is .Some(session) && !session.access_token.is_empty() {
@@ -4556,6 +5043,41 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
                 toast(mut s, false, got.message, mut cmds)
             }
         }
+        .Drawings => {
+            s.loading = false
+            let got = std.json.decode<DrawingsReply>(body) ?? DrawingsReply { message: r.message.clone() }
+            if got.data is .Some(page) {
+                s.paging.total = page.total
+                s.works.drawings = page.items.clone()
+            } else {
+                s.works.drawings = []
+                toast(mut s, false, if got.message.is_empty() { "Failed to load logs" } else { got.message.clone() }, mut cmds)
+            }
+        }
+        .Works => {
+            s.loading = false
+            let got = std.json.decode<WorksReply>(body) ?? WorksReply { message: r.message.clone() }
+            if got.data is .Some(page) {
+                s.paging.total = page.total
+                s.works.tasks = page.items.clone()
+            } else {
+                s.works.tasks = []
+                toast(mut s, false, if got.message.is_empty() { "Failed to load logs" } else { got.message.clone() }, mut cmds)
+            }
+        }
+        .Found => {
+            s.works.asking = false
+            s.works.round += 1
+            let got = std.json.decode<FoundReply>(body) ?? FoundReply {}
+            s.works.failed = !got.success || got.data is .None
+            if got.data is .Some(found) { s.works.found = found.clone() }
+        }
+        .Person => {
+            s.works.asking = false
+            let got = std.json.decode<PersonReply>(body) ?? PersonReply { message: r.message.clone() }
+            s.works.person = got.data.clone()
+            if !got.success { toast(mut s, false, if got.message.is_empty() { "Failed to fetch user information" } else { got.message.clone() }, mut cmds) }
+        }
         .Export => {
             s.busy = false
             let (table, count) = s.logs_csv(body, s.is_admin() && !s.log.mine)
@@ -4679,7 +5201,12 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
                 for o in got.data { if o.key == key { text = o.value.clone() } }
                 values.push(text)
             }
+            for i in 0..s.option_items.len() { if s.option_items[i].part is .Area && s.option_items[i].options == "lines" { values[i] = values[i].replace(",", "\n") } }
             s.option_values = values
+            for o in got.data {
+                if o.key == "payment_setting.compliance_confirmed_at" { s.agreed_at = std.num.parse_i64(o.value) ?? 0 }
+                if o.key == "payment_setting.compliance_confirmed_by" { s.agreed_by = if o.value == "" || o.value == "0" { "-" } else { o.value.clone() } }
+            }
             // Tokens are offered only where they were chosen before, as in the original.
             let coin = s.option_place("general_setting.quota_display_type")
             if coin < s.option_items.len() && s.option_items[coin].key == "general_setting.quota_display_type" && s.option_values[coin] == "TOKENS" && !s.option_items[coin].options.contains("TOKENS") { s.option_items[coin].options.push("|TOKENS=Tokens Only") }
@@ -4695,14 +5222,46 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
             let idle = idle_changes(s)
             let done = if idle.is_empty() { "Settings saved" } else { "Saved, but this version does not use these yet: $idle" }
             if worked(mut s, r, done, mut cmds) {
-                // The page stays as it was opened.
-                let tab = s.option_tab
-                let desk = std.mem.replace(mut s.gp, GroupDesk {})
-                load(mut s, mut cmds)
-                s.option_tab = tab
-                s.gp = desk
-                send(mut s, .Site, "GET", "/api/status", "", mut cmds)
-                send(mut s, .Notice, "GET", "/api/notice", "", mut cmds)
+                settings_kept(mut s, mut cmds)
+            }
+        }
+        .DomainsSeen => {
+            let got = std.json.decode<DomainChangeReply>(body) ?? DomainChangeReply {}
+            let .Some(c) = got.data else {
+                s.busy = false
+                toast(mut s, false, r.message, mut cmds)
+                return
+            }
+            s.pass.change = c.clone()
+            let at = s.option_place("passkey.rp_id")
+            let emptied = !s.option_saved[at].is_empty() && s.option_now(at).trim().is_empty()
+            if c.previous_rp_id != c.effective_rp_id || emptied || !c.removed_rp_ids.is_empty() || c.confirmation_required {
+                s.busy = false
+                s.dialog = .DomainChange
+            } else {
+                send_domains(mut s, false, mut cmds)
+            }
+        }
+        .DomainsSaved => {
+            let got = std.json.decode<DomainChangeReply>(body) ?? DomainChangeReply {}
+            if !r.success && got.data is .Some(c) {
+                // Someone added a passkey in between: look again.
+                s.busy = false
+                s.pass.change = c.clone()
+                s.pass.notice = r.message.clone()
+                s.dialog = .DomainChange
+                return
+            }
+            s.dialog = .None
+            if !r.success {
+                s.busy = false
+                toast(mut s, false, r.message, mut cmds)
+            } else if s.pass.rest.is_empty() {
+                let _ = worked(mut s, r, "Settings saved", mut cmds)
+                settings_kept(mut s, mut cmds)
+            } else {
+                let rest = s.pass.rest.clone()
+                send_options(mut s, rest, mut cmds)
             }
         }
         .CleanLogs => {
@@ -4802,10 +5361,21 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
         }
         .TopupInfo => {
             s.wallet.info = (std.json.decode<TopupReply>(body) ?? TopupReply {}).data.clone()
+            // Waffo's own list stands for it.
+            let ways: Vec<std.Map<str, str>> = []
+            for way in s.wallet.info.pay_methods { if (way.get("type") ?? "") != "waffo" { ways.push(way.clone()) } }
+            s.wallet.info.pay_methods = ways
+            s.wallet.products = if s.wallet.info.enable_creem_topup { std.json.decode<Vec<CreemProduct>>(s.wallet.info.creem_products) ?? [] } else { [] }
             s.wallet.ready = true
             s.wallet.way_busy = false
+            if s.wallet.history && s.route == Route.Wallet {
+                s.wallet.history = false
+                cmds.replace_state(s.path())
+                open_orders(mut s, mut cmds)
+            }
             if s.wallet.amount.is_empty() {
-                s.wallet.amount = "${s.wallet.least(0)}"
+                let first = s.wallet.ways()
+                s.wallet.amount = "${if first.is_empty() { s.wallet.info.min_topup } else { s.wallet.least(first[0]) }}"
                 s.wallet.preset = 0
                 ask_price(mut s, false, mut cmds)
             }
@@ -4827,13 +5397,16 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
         .Pay => {
             s.busy = false
             if (std.json.decode<PayState>(body) ?? PayState {}).message == "success" {
+                let kind = if s.dialog is .CreemConfirm(_) { "creem" } else { s.wallet.way_part(s.wallet.way, "type") }
                 s.dialog = .None
-                if s.wallet.by_card(s.wallet.way) {
+                if kind == "creem" || kind.starts_with("waffo") {
+                    open_checkout(body, kind == "waffo_pancake", mut cmds)
+                } else if kind == "stripe" {
                     cmds.port(LINK_OPENER, "{\"url\":${json_text((std.json.decode<PayLinkReply>(body) ?? PayLinkReply {}).data.pay_link)}}")
                 } else {
                     cmds.port(PAY_FORM, body)
                 }
-                toast(mut s, true, "Redirecting to payment page...", mut cmds)
+                toast(mut s, true, if kind == "creem" { "Redirecting to Creem checkout..." } else { "Redirecting to payment page..." }, mut cmds)
             } else {
                 let why = (std.json.decode<PayReply>(body) ?? PayReply {}).data
                 toast(mut s, false, if why.is_empty() { "Payment request failed" } else { why }, mut cmds)
@@ -4916,6 +5489,8 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
             let got = (std.json.decode<ProofReply>(body) ?? ProofReply {}).data
             if s.dialog != Dialog.Verify { return }
             if got is .Some(proof) {
+                keep_pass_domain(mut s, mut cmds)
+                s.pass.errand = .None
                 s.proof_token = proof.proof_token.clone()
                 s.proof_password = ""
                 s.dialog = .None
@@ -4930,9 +5505,7 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
             let got = (std.json.decode<ProofWaysReply>(body) ?? ProofWaysReply {}).data
             s.way = .Shut
             if got is .Some(ways) && ways.methods.len() > 0 {
-                let one = ways.methods[0].clone()
-                if one.available { s.way = if one.method == "2fa" { .Code } else { .Password } }
-                s.proof_problem = (one.reason ?? "").clone()
+                offer_ways(mut s, ways.methods)
                 cmds.focus_sel("#proof")
             } else {
                 s.proof_problem = r.message.clone()
@@ -4943,6 +5516,8 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
             if s.proof != Proof.Enter || s.dialog != Dialog.Verify { return }
             let got = (std.json.decode<SessionReply>(body) ?? SessionReply {}).data
             if got is .Some(session) {
+                keep_pass_domain(mut s, mut cmds)
+                s.pass.errand = .None
                 s.dialog = .None
                 s.proof = .None
                 s.proof_password = ""
@@ -4995,6 +5570,50 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
             }
             toast(mut s, false, if r.message.is_empty() { "Check-in failed" } else { r.message }, mut cmds)
         }
+        .PassStatus => {
+            if (std.json.decode<PassStatusReply>(body) ?? PassStatusReply {}).data is .Some(now) {
+                s.pass.now = now.clone()
+                s.pass.ready = true
+            }
+        }
+        .PassBegun(errand) => {
+            if errand != s.pass.errand { return }
+            let got = std.json.decode<PassAskReply>(body) ?? PassAskReply {}
+            if got.data is .Some(ask) {
+                s.pass.flow = ask.flow_token.clone()
+                s.pass.using = ask.options.publicKey.rpId.clone()
+                if !ask.rp_ids.is_empty() { s.pass.domains = ask.rp_ids.clone() }
+                cmds.port(PASS_DEVICE, "{\"make\":${errand == PassErrand.Enroll},\"reply\":$body}")
+            } else if got.code == "PASSKEY_RP_ID_UNAVAILABLE" && s.pass.picked.is_empty() && !s.pass.hint.is_empty() && errand != PassErrand.Enroll {
+                // The domain that worked last time is no longer offered.
+                s.pass.hint = ""
+                cmds.storage_set(PASS_HINT, "")
+                start_pass(mut s, errand, "", mut cmds)
+            } else {
+                pass_failed(mut s, r.message, mut cmds)
+            }
+        }
+        .PassEntered => {
+            s.busy = false
+            let got = (std.json.decode<SessionReply>(body) ?? SessionReply {}).data
+            if got is .Some(session) {
+                keep_pass_domain(mut s, mut cmds)
+                s.pass.errand = .None
+                signed_in(mut s, session.clone(), mut cmds)
+                let to = s.after
+                visit(mut s, to, mut cmds)
+                cmds.replace_state(s.path())
+                toast(mut s, true, "Signed in with Passkey", mut cmds)
+            } else {
+                pass_failed(mut s, r.message, mut cmds)
+            }
+        }
+        .PassKept => {
+            s.pass.errand = .None
+            if worked(mut s, r, "Passkey registered successfully", mut cmds) { load(mut s, mut cmds) }
+        }
+        .PassGone => if worked(mut s, r, "Passkey removed successfully", mut cmds) { load(mut s, mut cmds) },
+        .ResetKey => if worked(mut s, r, "Passkey reset successfully", mut cmds) { load(mut s, mut cmds) },
         .StepStatus => {
             if (std.json.decode<StepStatusReply>(body) ?? StepStatusReply {}).data is .Some(now) {
                 s.two.now = now.clone()
@@ -5158,6 +5777,48 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
                 send(mut s, .OwnSubs, "GET", "/api/subscription/self", "", mut cmds)
             }
         }
+        .Rig(what) => rig_answer(mut s, what, r, body, mut cmds),
+        .Gear(_) => {},
+        .Shops => {
+            s.gates.looking = false
+            if (std.json.decode<PayState>(body) ?? PayState {}).message != "success" {
+                s.gates.want = .None
+                let why = (std.json.decode<PayReply>(body) ?? PayReply {}).data
+                toast(mut s, false, if why.is_empty() { "Credentials verification failed — double-check Merchant ID and API private key." } else { "${s.tr("Credentials verification failed")}: ${s.tr(why)}" }, mut cmds)
+                return
+            }
+            s.gates.shops = (std.json.decode<ShopReply>(body) ?? ShopReply {}).data.stores.clone()
+            let (shop, item) = s.gates.choose(s.saved_gate("WaffoPancakeProductID"))
+            s.gates.want = .None
+            s.set_gate("WaffoPancakeStoreID", shop)
+            s.set_gate("WaffoPancakeProductID", item)
+        }
+        .NewShop => {
+            s.gates.making = false
+            let got = (std.json.decode<NewShopReply>(body) ?? NewShopReply {}).data
+            if (std.json.decode<PayState>(body) ?? PayState {}).message == "success" {
+                toast(mut s, true, "${s.tr("Store + product created")}: ${got.store_id} / ${got.product_id}", mut cmds)
+                read_shops(mut s, .Some((got.store_id.clone(), got.product_id.clone())), mut cmds)
+                return
+            }
+            let why = if got.error.is_empty() { s.tr((std.json.decode<PayReply>(body) ?? PayReply {}).data) } else { got.error.clone() }
+            toast(mut s, false, "${s.tr("Creation failed")}${if why.is_empty() { "" } else { ": $why" }}", mut cmds)
+            // The shop is there without its product: show it, so that it is used next time.
+            if got.orphan_store { read_shops(mut s, .Some((got.store_id.clone(), "")), mut cmds) }
+        }
+        .PlanItems => s.plans.items = (std.json.decode<ShopReply>(body) ?? ShopReply {}).data.products.clone(),
+        .NewPlanItem => {
+            s.plans.making = false
+            if (std.json.decode<PayState>(body) ?? PayState {}).message == "success" {
+                let id = (std.json.decode<GatePageReply>(body) ?? GatePageReply {}).data.product_id
+                s.plans.form.waffo = id.clone()
+                send(mut s, .PlanItems, "GET", "/api/option/waffo-pancake/subscription-product-options", "", mut cmds)
+                toast(mut s, true, "${s.tr("Waffo Pancake product created")}: $id", mut cmds)
+            } else {
+                let why = (std.json.decode<PayReply>(body) ?? PayReply {}).data
+                toast(mut s, false, "${s.tr("Waffo Pancake product creation failed")}${if why.is_empty() { "" } else { ": ${s.tr(why)}" }}", mut cmds)
+            }
+        }
         .BuyPlan(how) => {
             s.busy = false
             let good = if how == 0 { r.success } else { (std.json.decode<PayState>(body) ?? PayState {}).message == "success" }
@@ -5167,10 +5828,12 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
                     cmds.port(LINK_OPENER, "{\"url\":${json_text((std.json.decode<PayLinkReply>(body) ?? PayLinkReply {}).data.pay_link)}}")
                 } else if how == 2 {
                     cmds.port(PAY_FORM, body)
+                } else if how > 2 {
+                    open_checkout(body, how == 4, mut cmds)
                 } else {
                     send(mut s, .Me, "GET", "/api/user/self", "", mut cmds)
                 }
-                toast(mut s, true, match how { 0 => "Subscription purchased successfully", 1 => "Payment page opened", _ => "Payment initiated" }, mut cmds)
+                toast(mut s, true, match how { 0 => "Subscription purchased successfully", 1 | 3 => "Payment page opened", 4 => "Redirecting to payment page...", _ => "Payment initiated" }, mut cmds)
                 send(mut s, .OwnSubs, "GET", "/api/subscription/self", "", mut cmds)
             } else {
                 let why = if how == 0 { r.message.clone() } else { (std.json.decode<PayReply>(body) ?? PayReply {}).data }

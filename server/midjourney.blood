@@ -1,0 +1,451 @@
+/// The Midjourney relay under `/mj`, for channels that run midjourney-proxy: it passes orders on, keeps a task for each,
+/// and answers questions about them from the database. `chase.blood` asks the channels how the pictures are coming along.
+namespace server
+
+@derive(sql.Row)
+pub struct Drawing {
+    pub id: i64, pub code: i64, pub user_id: i64, pub action: str, pub mj_id: str, pub prompt: str, pub prompt_en: str, pub description: str,
+    pub state: str, pub submit_time: i64, pub start_time: i64, pub finish_time: i64, pub image_url: str, pub video_url: str, pub video_urls: str,
+    pub status: str, pub progress: str, pub fail_reason: str, pub channel_id: i64, pub quota: i64, pub buttons: str, pub properties: str,
+    pub token_id: i64,
+}
+
+priv const DRAWING_COLUMNS: str = "id, code, user_id, action, mj_id, prompt, prompt_en, description, state, submit_time, start_time, finish_time, image_url, video_url, video_urls, status, progress, fail_reason, channel_id, quota, buttons, properties, token_id"
+
+pub fn open_drawings() -> Vec<Drawing> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${sql.unsafe_raw(DRAWING_COLUMNS)} FROM midjourneys WHERE progress <> '100%' ORDER BY id".query_as<Drawing>()?
+}
+
+priv fn Drawing.owned(mj_id: str, user_id: i64) -> Option<Drawing> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${sql.unsafe_raw(DRAWING_COLUMNS)} FROM midjourneys WHERE mj_id = $mj_id AND user_id = $user_id ORDER BY id LIMIT 1".query_opt<Drawing>()?
+}
+
+/// The channel that an action asks for, by the name of its model.
+priv fn drawing_model(action: str) -> str { if action == "SWAP_FACE" { "swap_face" } else { "mj_${action.lower()}" } }
+
+/// `GET /api/mj` for administrators and `GET /api/mj/self` for a person's own pictures.
+pub fn list_drawings(user: User, query: str, all: bool) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let parts: Vec<sql.Query> = []
+    if !all { parts.push(sql"user_id = ${user.id}") }
+    let id = query_value(query, "mj_id")
+    if !id.is_empty() { parts.push(sql"mj_id = $id") }
+    let channel = query_int(query, "channel_id", 0)
+    if all && channel != 0 { parts.push(sql"channel_id = $channel") }
+    // Milliseconds, as in the rows.
+    let from = query_int(query, "start_timestamp", 0)
+    let to = query_int(query, "end_timestamp", 0)
+    if from != 0 { parts.push(sql"submit_time >= $from") }
+    if to != 0 { parts.push(sql"submit_time <= $to") }
+    let page = Page.of(query)
+    let total = sql"SELECT count(*) FROM midjourneys ${sql.where_all(parts)}".scalar<i64>()?
+    let rows = sql"SELECT ${sql.unsafe_raw(DRAWING_COLUMNS)} FROM midjourneys ${sql.where_all(parts)} ORDER BY id DESC LIMIT ${page.size} OFFSET ${page.offset()}".query_as<Drawing>()?
+    let items: Vec<str> = []
+    let own = setting_on("MjForwardUrlEnabled")
+    let home = trimmed_base(setting("ServerAddress"))
+    for d in rows {
+        // Without a picture there is no address; the original gives one that leads nowhere.
+        let image = if own && !d.image_url.is_empty() { "$home/mj/image/${d.mj_id}" } else { d.image_url.clone() }
+        let out = "{\"id\":${d.id},\"code\":${d.code},\"user_id\":${d.user_id},\"action\":${jstr(d.action)},\"mj_id\":${jstr(d.mj_id)},\"prompt\":${jstr(d.prompt)},"
+        out.push("\"prompt_en\":${jstr(d.prompt_en)},\"description\":${jstr(d.description)},\"state\":${jstr(d.state)},\"submit_time\":${d.submit_time},")
+        out.push("\"start_time\":${d.start_time},\"finish_time\":${d.finish_time},\"image_url\":${jstr(image)},\"video_url\":${jstr(d.video_url)},")
+        out.push("\"video_urls\":${jstr(d.video_urls)},\"status\":${jstr(d.status)},\"progress\":${jstr(d.progress)},\"fail_reason\":${jstr(d.fail_reason)},")
+        out.push("\"channel_id\":${d.channel_id},\"quota\":${d.quota},\"buttons\":${jstr(d.buttons)},\"properties\":${jstr(d.properties)}}")
+        items.push(out)
+    }
+    ok_data(page.json(total, items, ""))
+}
+
+/// A task in the words of midjourney-proxy.
+priv fn Drawing.json(d: Drawing) -> str needs { sql.Db, std.sys.Clock } {
+    let image = d.image_url.clone()
+    if !image.is_empty() && setting_on("MjForwardUrlEnabled") {
+        image = "${trimmed_base(setting("ServerAddress"))}/mj/image/${d.mj_id}"
+        // A picture that is still being drawn changes, so each address is new.
+        if d.status != "SUCCESS" { image.push("?rand=${std.time.wall_ns()}") }
+    }
+    let out = "{\"id\":${jstr(d.mj_id)},\"action\":${jstr(d.action)},\"customId\":\"\",\"botType\":\"\",\"prompt\":${jstr(d.prompt)},\"promptEn\":${jstr(d.prompt_en)},"
+    out.push("\"description\":${jstr(d.description)},\"state\":${jstr(d.state)},\"submitTime\":${d.submit_time},\"startTime\":${d.start_time},\"finishTime\":${d.finish_time},")
+    out.push("\"imageUrl\":${jstr(image)},\"videoUrl\":${jstr(d.video_url)},\"videoUrls\":${or_null(d.video_urls)},\"status\":${jstr(d.status)},")
+    out.push("\"progress\":${jstr(d.progress)},\"failReason\":${jstr(d.fail_reason)},\"buttons\":${or_null(d.buttons)},\"maskBase64\":\"\",\"properties\":${or_null(d.properties)}}")
+    out
+}
+
+// ── Orders ───────────────────────────────────────────────────────────────────
+
+/// An order on its way to a channel.
+pub struct DrawOrder {
+    user_id: i64, token_id: i64, grp: str, model: str, action: str, prompt: str, channel: i64, path: str, rid: str,
+    /// Whether an accepted order costs something, and what.
+    paid: bool, price: f64, factor: f64, special: Option<f64>, hold: Hold,
+    /// A question about a picture that is done: nothing is kept or paid.
+    only_asks: bool = false,
+}
+
+@derive(std.Json)
+priv struct DrawForm {
+    prompt: str = "", customId: str = "", action: str = "", index: i64 = 0, taskId: str = "", content: str = "",
+    sourceBase64: str = "", targetBase64: str = "",
+}
+
+/// An error in midjourney-proxy's form. The original ends the text with a space.
+priv fn mj_error(code: i64, why: str) -> http.Response { json_reply(400, "{\"description\":${jstr("$why ")},\"type\":\"upstream_error\",\"code\":$code}") }
+
+/// Where a path under `/mj` or `/{mode}/mj` leads after `/mj/`, or `None` for any other path. A mode such as `mj-fast` stays ours.
+pub fn drawing_path(path: str) -> Option<(str, str)> {
+    if path.starts_with("/mj/") { return .Some((path[4..path.len()].clone(), path.clone())) }
+    let parts = path.split("/")
+    if parts.len() < 4 || parts[2] != "mj" || parts[1].is_empty() || parts[1] == "api" || parts[1] == "v1" { return .None }
+    let rest = path[parts[1].len() + 5..path.len()].clone()
+    let sent = if parts[1].starts_with("mj-") { "/mj/$rest" } else { path.clone() }
+    .Some((rest, sent))
+}
+
+/// What a button of a picture stands for, read from its `MJ::JOB::upsample::2::…`. The error says what is wrong with it.
+priv fn button_action(custom: str) -> Result<(str, i64), str> {
+    if custom.is_empty() { return .Err("custom_id_is_required") }
+    let parts = custom.split("::")
+    if parts.len() < 3 { return .Err("unknown_action") }
+    let name = if parts[1] == "JOB" { parts[2].clone() } else { parts[1].clone() }
+    if name.is_empty() { return .Err("unknown_action") }
+    let number = if parts.len() > 3 { std.num.parse_i64(parts[3]) ?? -1 } else { -1 }
+    if name.contains("upsample") { return if number < 0 { .Err("index_parse_failed") } else { .Ok(("UPSCALE", number)) } }
+    match name {
+        "variation" => return if number < 0 { .Err("index_parse_failed") } else { .Ok(("VARIATION", number)) },
+        "low_variation" => return .Ok(("LOW_VARIATION", 1)),
+        "high_variation" => return .Ok(("HIGH_VARIATION", 1)),
+        "Outpaint" => return .Ok(("ZOOM", 1)),
+        "CustomZoom" => return .Ok(("CUSTOM_ZOOM", 1)),
+        "Inpaint" => return .Ok(("INPAINT", 1)),
+        _ => {},
+    }
+    if name.contains("pan") { .Ok(("PAN", 1)) } else if name.contains("reroll") { .Ok(("REROLL", 1)) } else { .Err("unknown_action:$custom") }
+}
+
+/// The task, action and number in `1320098173412546 U2`.
+priv fn short_change(text: str) -> Option<(str, str, i64)> {
+    let parts = text.split(" ")
+    if parts.len() != 2 || parts[1].is_empty() { return .None }
+    let what = parts[1].lower()
+    if what == "r" { return .Some((parts[0].clone(), "REROLL", 1)) }
+    let action = if what.starts_with("u") { "UPSCALE" } else if what.starts_with("v") { "VARIATION" } else { return .None }
+    let n = std.num.parse_i64(what[1..what.len()]) ?? 0
+    if n < 1 || n > 4 { .None } else { .Some((parts[0].clone(), action, n)) }
+}
+
+/// The key of a caller: these clients may send it as `mj-api-secret`.
+priv fn drawing_caller(req: http.Request, rid: str) -> Result<(Token, User), http.Response> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let sent = req.bearer() ?? ""
+    let own = req.header("mj-api-secret") ?? ""
+    if (sent.is_empty() || sent == "midjourney-proxy") && !own.is_empty() { return token_by_text(own, .OpenAi, rid)? }
+    relay_token(req, rid)?
+}
+
+/// Answers a question about tasks from the database.
+priv fn drawing_question(user: User, rest: str, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let out: Vec<str> = []
+    if rest == "task/list-by-condition" {
+        let ids = (std.json.decode<IdList>(std.text.from_utf8_lossy(req.body_bytes())) ?? return mj_error(4, "do_request_failed")).ids
+        for id in ids { if Drawing.owned(id, user.id)? is .Some(d) { out.push(d.json()) } }
+        return json_reply(200, jlist(out))
+    }
+    let parts = rest.split("/")
+    match Drawing.owned(percent_plain(parts[1]), user.id)? { .Some(d) => json_reply(200, d.json()), .None => mj_error(4, "task_no_found") }
+}
+
+@derive(std.Json)
+priv struct IdList { ids: Vec<str> = [] }
+
+/// Everything under `/mj` but the pictures themselves.
+pub fn plan_drawing(req: http.Request, rest: str, sent_path: str, rid: str) -> Planned needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let (token, user) = match drawing_caller(req, rid)? { .Ok(pair) => pair, .Err(r) => return .Refuse(r) }
+    let get = req.method() is .Get
+    let post = req.method() is .Post
+    let parts = rest.split("/")
+    let about = get && parts.len() == 3 && parts[0] == "task"
+    if (post && rest == "task/list-by-condition") || (about && parts[2] == "fetch") { return .Refuse(drawing_question(user, rest, req)?) }
+    let seed = about && parts[2] == "image-seed"
+    let known = match rest {
+        "submit/action" | "submit/shorten" | "submit/modal" | "submit/imagine" | "submit/change" | "submit/simple-change" | "submit/describe" | "submit/blend" | "submit/edits" | "submit/video" | "submit/upload-discord-images" | "insight-face/swap" => post,
+        _ => false,
+    }
+    if !seed && !known { return .Refuse(json_reply(404, "{\"error\":{\"message\":${jstr("Invalid URL (${req.method().name()} $sent_path)")},\"type\":\"invalid_request_error\",\"param\":\"\",\"code\":\"\"}}")) }
+    let text = std.text.from_utf8_lossy(req.body_bytes())
+    let form = DrawForm {}
+    if !seed { form = std.json.decode<DrawForm>(text) ?? return .Refuse(relay_error(400, "invalid_request", "The request body is not valid JSON")) }
+    let action = match rest {
+        "submit/imagine" => "IMAGINE",
+        "submit/describe" => "DESCRIBE",
+        "submit/edits" => "EDITS",
+        "submit/shorten" => "SHORTEN",
+        "submit/blend" => "BLEND",
+        "submit/upload-discord-images" => "UPLOAD",
+        "submit/modal" => "MODAL",
+        "submit/video" => "VIDEO",
+        "insight-face/swap" => "SWAP_FACE",
+        _ => form.action.clone(),
+    }
+    // The task that this one goes on from.
+    let base = if seed { percent_plain(parts[1]) } else { form.taskId.clone() }
+    if rest == "submit/action" {
+        match button_action(form.customId) { .Ok(got) => { action = got.0; form.index = got.1 }, .Err(why) => return .Refuse(mj_error(4, why)) }
+    }
+    if rest == "submit/simple-change" {
+        if form.content.is_empty() { return .Refuse(mj_error(4, "content_is_required")) }
+        let .Some((task, what, number)) = short_change(form.content) else { return .Refuse(mj_error(4, "content_parse_failed")) }
+        base = task
+        action = what
+        form.index = number
+    }
+    if rest == "submit/change" {
+        if base.is_empty() { return .Refuse(mj_error(4, "task_id_is_required")) }
+        if action.is_empty() { return .Refuse(mj_error(4, "action_is_required")) }
+        if form.index == 0 && action != "REROLL" { return .Refuse(mj_error(4, "index_is_required")) }
+    }
+    if rest == "submit/imagine" && form.prompt.is_empty() { return .Refuse(mj_error(4, "prompt_is_required")) }
+    if action == "SWAP_FACE" && (form.sourceBase64.is_empty() || form.targetBase64.is_empty()) { return .Refuse(mj_error(4, "sour_base64_and_target_base64_is_required")) }
+    let model = drawing_model(action)
+    if !seed && !allows_model(token, model) { return .Refuse(relay_error(403, "", "This token has no access to model $model")) }
+    let groups = groups_of(token, user)
+    if groups.is_empty() { return .Refuse(relay_error(503, "", "None of the auto groups is open to this user")) }
+    let group = groups[0].clone()
+    let channel: Option<Channel> = .None
+    let goes_on = seed || (!base.is_empty() && match rest { "submit/action" | "submit/change" | "submit/simple-change" | "submit/modal" | "submit/video" => true, _ => false })
+    let prompt = if action == "SWAP_FACE" { "InsightFace" } else { form.prompt.clone() }
+    if goes_on {
+        let .Some(old) = Drawing.owned(base, user.id)? else { return .Refuse(mj_error(4, if seed { "task_no_found" } else { "task_not_found" })) }
+        if !seed && setting_on("MjActionCheckSuccessEnabled") && old.status != "SUCCESS" && action != "MODAL" { return .Refuse(mj_error(4, "task_status_not_success")) }
+        let .Some(c) = Channel.find(old.channel_id) else { return .Refuse(mj_error(4, "get_channel_info_failed")) }
+        if c.status != CHANNEL_ENABLED { return .Refuse(mj_error(4, "The channel of this task is disabled")) }
+        // The provider knows the picture only where it was drawn.
+        channel = .Some(c)
+        prompt = old.prompt
+    } else {
+        for g in groups {
+            let found = channels_for(model, g)?
+            if found.is_empty() { continue }
+            group = g.clone()
+            let at = choose(found, std.rand.below(1_000_000_007) ?? 0)
+            channel = .Some(found[at].clone_row())
+            break
+        }
+    }
+    if !seed { if over_limit(user.id, group)? is .Some(why) { return .Refuse(relay_error(429, "rate_limit_exceeded", why)) } }
+    let .Some(c) = channel else { return .Refuse(relay_error(503, "model_not_found", "Model $model is not configured for any group available to this request")) }
+    let origin = c.origin()
+    if origin.is_empty() { return .Refuse(mj_error(5, "create_request_failed")) }
+    let price = if seed { 0.0 } else { task_price(model) ?? return .Refuse(mj_error(4, "Model $model has no price")) }
+    let special = special_factor(user.grp, group)
+    let factor = special ?? group_factor(group)
+    let cost = (price * factor * QUOTA_PER_UNIT.to_f64() + 0.5).to_i64()
+    let paid = !seed && action != "INPAINT" && action != "CUSTOM_ZOOM"
+    let bare = c.key.trim().clone()
+    let limit = http.ClientTimeout { connect_ms: 10_000, headers_ms: 60_000, total_ms: 60_000, idle_ms: 60_000 }
+    let call = if seed { http.ClientRequest.get("$origin$sent_path") } else {
+        http.ClientRequest.post("$origin$sent_path").with_json_body(order_body(req.body_bytes(), form.prompt) ?? return .Refuse(relay_error(400, "invalid_request", "The request body is not valid JSON")))
+    }
+    let keyed = (try call.with_timeout(limit).with_header("mj-api-secret", bare)).ok() ?? return .Refuse(mj_error(5, "create_request_failed"))
+    let hold = Hold {}
+    if paid && cost > 0 {
+        // Always from the balance, never from a subscription.
+        hold = match set_aside_balance(user, token, cost, rid)? { .Ready(h) => h, .Short(_) => return .Refuse(mj_error(4, "quota_not_enough")) }
+    }
+    let order = DrawOrder { user_id: user.id, token_id: token.id, grp: group, model, action, prompt, channel: c.id, path: sent_path.clone(), rid: rid.clone(), paid, price, factor, special, hold, only_asks: seed }
+    .Send { flight: Flight.for_errand(Errand { step: .Drawing, drawing: .Some(move order), rid: rid.clone() }, rid), upstream: keyed }
+}
+
+/// The order without what the settings keep from the provider.
+priv fn order_body(body: [u8], prompt: str) -> str needs { sql.Db } fails { std.json.Bad } {
+    let drop: Vec<str> = []
+    let more: Vec<str> = []
+    if !setting_on("MjAccountFilterEnabled") { drop.push("accountFilter") }
+    if !setting_on("MjNotifyEnabled") { drop.push("notifyHook") }
+    if setting_on("MjModeClearEnabled") && !prompt.is_empty() {
+        drop.push("prompt")
+        more.push("\"prompt\":${jstr(prompt.replace("--fast", "").replace("--relax", "").replace("--turbo", ""))}")
+    }
+    refit(std.json.Cursor.new(body), drop, more)?
+}
+
+/// Gives back what was set aside for an order that brought no task.
+pub fn DrawOrder.drop_hold(o: DrawOrder) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if o.hold.taken == 0 { return }
+    let at = now_s()
+    let _ = sql.tx_write<i64>({ mut tx: sql.Tx => o.hold.settle(mut tx, o.user_id, o.token_id, 0, o.rid, at)? })?
+}
+
+/// Files the provider's answer to an order: keeps the task, takes the price and tells the caller.
+pub fn DrawOrder.end(o: DrawOrder, status: u16, reply: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if status == 502 || status == 504 || reply.trim().is_empty() {
+        o.drop_hold()?
+        return mj_error(5, if reply.trim().is_empty() { "empty_response_body" } else { "do_request_failed" })
+    }
+    let heard = Heard.of(reply) ?? {
+        o.drop_hold()?
+        return mj_error(5, "unmarshal_response_body_failed")
+    }
+    if o.only_asks { return json_reply(status, reply) }
+    let now_ms = std.time.wall_ns() / 1_000_000
+    let accepted = heard.code == 1 || heard.code == 21 || heard.code == 22
+    let paid = o.paid && status == 200 && accepted
+    let cost = if paid { (o.price * o.factor * QUOTA_PER_UNIT.to_f64() + 0.5).to_i64() } else { 0 }
+    let (state, progress): (str, str) = ("", "0%")
+    let (start, finish): (i64, i64) = (0, 0)
+    let told = reply.clone()
+    if heard.code == 21 {
+        // The provider had this one already.
+        state = heard.status.clone()
+        if state == "SUCCESS" { progress = "100%"; start = now_ms; finish = now_ms }
+        if o.action != "INPAINT" && o.action != "CUSTOM_ZOOM" { told = accepted_text(told, 21) }
+    }
+    if heard.code == 22 { told = accepted_text(told, 22) }
+    if heard.code == 1 && o.action == "UPLOAD" { progress = "100%"; state = "SUCCESS" }
+    if o.action == "SWAP_FACE" { start = now_ms }
+    let why = if accepted { "" } else { heard.description.clone() }
+    let kept_code = if heard.code == 21 && state == "SUCCESS" { 1 } else { heard.code }
+    // An order that was refused ends here; it would be asked about for ever.
+    if !accepted { progress = "100%"; state = "FAILURE" }
+    let at = now_s()
+    let other = "{\"model_price\":${jnum(o.price)},\"group_ratio\":${jnum(o.factor)},${match o.special { .Some(r) => "\"user_group_ratio\":${jnum(r)},", .None => "" }}\"request_path\":${jstr(o.path)},\"admin_info\":{\"use_channel\":[\"${o.channel}\"]}}"
+    let content = "Model fixed price ${fixed_two(o.price)}, group ratio ${fixed_two(o.factor)}, action ${o.action}${if o.action == "SWAP_FACE" { "" } else { ", ID ${heard.result}" }}"
+    let logged = setting_on("LogConsumeEnabled")
+    let _ = sql.tx_write<i64>({ mut tx: sql.Tx =>
+        let _ = o.hold.settle(mut tx, o.user_id, o.token_id, cost, o.rid, at)?
+        let _ = tx.exec(sql"INSERT INTO midjourneys(code, user_id, action, mj_id, prompt, description, submit_time, start_time, finish_time, image_url, status, progress, fail_reason, channel_id, quota, token_id) VALUES($kept_code, ${o.user_id}, ${o.action}, ${heard.result}, ${o.prompt}, ${heard.description}, $now_ms, $start, $finish, ${heard.image}, $state, $progress, $why, ${o.channel}, $cost, ${o.token_id})")?
+        if paid {
+            if logged { TaskLine { kind: LOG_CONSUME, user_id: o.user_id, token_id: o.token_id, channel_id: o.channel, model: o.model.clone(), quota: cost, grp: o.grp.clone(), rid: o.rid.clone(), content, other }.write(mut tx, at)? }
+            count_use(mut tx, o.user_id, o.channel, cost, 1)?
+            let _ = tx.exec(sql"UPDATE relay_hits SET ok = 1 WHERE id = (SELECT max(id) FROM relay_hits WHERE user_id = ${o.user_id} AND NOT ok)")?
+        }
+        0
+    })?
+    if cost > 0 { remind_low(o.user_id, o.hold, 0)? }
+    // Code 3 says that the provider has no account left to draw with.
+    if heard.code == 3 && setting_on("AutomaticDisableChannelEnabled") {
+        let n = sql"UPDATE channels SET status = $CHANNEL_AUTO_OFF WHERE id = ${o.channel} AND auto_ban = 1 AND status = $CHANNEL_ENABLED".exec()?
+        if n > 0 { tell_admins(.Off { id: o.channel, why: "No available account instance" })? }
+    }
+    json_reply(status, told)
+}
+
+/// The answer with its code replaced by that of an accepted order.
+priv fn accepted_text(reply: str, code: i64) -> str { reply.replace("\"code\":$code", "\"code\":1").replace("\"code\": $code", "\"code\": 1") }
+
+/// With two digits after the point, as in the original's log.
+pub fn fixed_two(x: f64) -> str { std.text.fmt_f64_fixed(x, 2) }
+
+/// The provider's answer to an order.
+priv struct Heard { code: i64, description: str, result: str, image: str = "", status: str = "" }
+
+priv fn Heard.of(reply: str) -> Heard fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(reply))
+    let h = Heard { code: c.i64_or("code", 0)?, description: c.str_or("description", "")?, result: "" }
+    // Uploads answer with a list, and there is nothing to ask about later.
+    if c.opt_field("result")? is .Some(r) { if r.kind()? is .Str { h.result = r.as_str()? } }
+    if c.opt_field("properties")? is .Some(p) {
+        if p.kind()? is .Object {
+            h.image = p.str_or("imageUrl", "") ?? ""
+            h.status = p.str_or("status", "") ?? ""
+        }
+    }
+    h
+}
+
+// ── Pictures ─────────────────────────────────────────────────────────────────
+
+/// `GET /mj/image/:id`: the picture, without its real address. Anyone who knows the id may see it.
+pub fn plan_picture(id: str, rid: str) -> Planned needs { sql.Db, std.sys.Clock, http.HostLookup } fails { sql.Error } {
+    let row = sql"SELECT ${sql.unsafe_raw(DRAWING_COLUMNS)} FROM midjourneys WHERE mj_id = $id AND mj_id <> '' ORDER BY id LIMIT 1".query_opt<Drawing>()?
+    let .Some(d) = row else { return .Refuse(json_reply(400, "{\"error\":\"midjourney_task_not_found\"}")) }
+    match outside_call(d.image_url) {
+        .Ok(call) => .Send { flight: Flight.for_file(.Picture, rid), upstream: call },
+        .Err(_) => .Refuse(json_reply(403, "{\"error\":\"request blocked\"}")),
+    }
+}
+
+// ── News of tasks ────────────────────────────────────────────────────────────
+
+/// What a channel says about one task.
+@derive(std.Json)
+pub struct DrawNews {
+    id: str = "", promptEn: Option<str> = .None, state: Option<str> = .None, submitTime: Option<i64> = .None, startTime: Option<i64> = .None,
+    finishTime: Option<i64> = .None, imageUrl: Option<str> = .None, videoUrl: Option<str> = .None, status: Option<str> = .None,
+    progress: Option<str> = .None, failReason: Option<str> = .None,
+}
+
+/// The JSON of a field that is kept as it came, or "" when it is missing, null or an empty list.
+priv fn kept_part(c: std.json.Cursor, name: str) -> str fails { std.json.Bad } {
+    let .Some(v) = c.opt_field(name)? else { return "" }
+    let raw = std.text.from_utf8_lossy(v.raw()?)
+    if raw == "[]" { "" } else { raw }
+}
+
+/// Files a channel's list of tasks.
+pub fn file_drawings(reply: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let list = std.json.Cursor.new(std.bytes.of_str(reply))
+    while (list.next_elem() ?? return) is .Some(c) {
+        let news = c.decode<DrawNews>() ?? continue
+        if news.id.is_empty() { continue }
+        let old = sql"SELECT ${sql.unsafe_raw(DRAWING_COLUMNS)} FROM midjourneys WHERE mj_id = ${news.id} AND progress <> '100%'".query_as<Drawing>()?
+        let buttons = kept_part(c, "buttons") ?? ""
+        let videos = kept_part(c, "videoUrls") ?? ""
+        let properties = kept_part(c, "properties") ?? ""
+        for d in old { d.hear(news, buttons, videos, properties)? }
+    }
+}
+
+priv fn Drawing.hear(d: Drawing, news: DrawNews, buttons: str, videos: str, properties: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let why = news.failReason ?? ""
+    let status = news.status ?? ""
+    let progress = news.progress ?? ""
+    if std.time.wall_ns() / 1_000_000 - d.submit_time > 3_600_000 && progress != "100%" {
+        why = "Upstream task timed out (over 1 hour)"
+        status = "FAILURE"
+    }
+    if (progress != "100%" && !why.is_empty()) || (progress == "100%" && status == "FAILURE") { return d.fail_with(why, news.promptEn ?? "")? }
+    let _ = sql"UPDATE midjourneys SET code = 1, progress = $progress, prompt_en = ${news.promptEn ?? ""}, state = ${news.state ?? ""}, submit_time = ${news.submitTime ?? d.submit_time}, start_time = ${news.startTime ?? 0}, finish_time = ${news.finishTime ?? 0}, image_url = ${news.imageUrl ?? ""}, status = $status, video_url = ${news.videoUrl ?? ""}, video_urls = $videos, buttons = CASE WHEN $buttons = '' THEN buttons ELSE $buttons END, properties = CASE WHEN $properties = '' THEN properties ELSE $properties END WHERE id = ${d.id} AND progress <> '100%'".exec()?
+}
+
+/// Ends a task that failed and gives its price back, once.
+pub fn Drawing.fail_with(d: Drawing, reason: str, english: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let at = now_s()
+    let ms = at * 1000
+    let _ = sql.tx_write<i64>({ mut tx: sql.Tx =>
+        let n = tx.exec(sql"UPDATE midjourneys SET code = 1, status = 'FAILURE', progress = '100%', fail_reason = $reason, prompt_en = CASE WHEN $english = '' THEN prompt_en ELSE $english END, quota = 0, finish_time = CASE WHEN finish_time = 0 THEN $ms ELSE finish_time END WHERE id = ${d.id} AND progress <> '100%'")?
+        if n == 1 && d.quota > 0 {
+            let _ = Hold { taken: d.quota }.settle(mut tx, d.user_id, d.token_id, 0, "", at)?
+            count_use(mut tx, d.user_id, d.channel_id, -d.quota, 0)?
+            let other = "{\"task_id\":${jstr(d.mj_id)},\"reason\":\"Composition failed\"}"
+            TaskLine { kind: LOG_REFUND, user_id: d.user_id, token_id: d.token_id, channel_id: d.channel_id, model: drawing_model(d.action), quota: d.quota, grp: "", rid: "", content: "", other }.write(mut tx, at)?
+        }
+        0
+    })?
+}
+
+test "paths with a mode" {
+    assert (drawing_path("/mj/submit/imagine") ?? ("", "")) == ("submit/imagine", "/mj/submit/imagine")
+    assert (drawing_path("/mj-fast/mj/submit/imagine") ?? ("", "")) == ("submit/imagine", "/mj/submit/imagine")
+    assert (drawing_path("/relax/mj/task/1/fetch") ?? ("", "")) == ("task/1/fetch", "/relax/mj/task/1/fetch")
+    assert drawing_path("/api/mj/self") is .None
+}
+
+priv fn told_button(text: str) -> str { match button_action(text) { .Ok(got) => "${got.0} ${got.1}", .Err(why) => why.clone() } }
+
+test "buttons of a picture" {
+    assert told_button("MJ::JOB::upsample::2::3dbbd469") == "UPSCALE 2"
+    assert told_button("MJ::JOB::variation::3::3dbbd469") == "VARIATION 3"
+    assert told_button("MJ::JOB::low_variation::1::3dbbd469::SOLO") == "LOW_VARIATION 1"
+    assert told_button("MJ::JOB::reroll::0::3dbbd469::SOLO") == "REROLL 1"
+    assert told_button("MJ::Outpaint::50::1::3dbbd469::SOLO") == "ZOOM 1"
+    assert told_button("MJ::CustomZoom::3dbbd469") == "CUSTOM_ZOOM 1"
+    assert told_button("MJ::BOOKMARK::3dbbd469") == "unknown_action:MJ::BOOKMARK::3dbbd469"
+    assert told_button("nothing") == "unknown_action"
+}
+
+priv fn told_change(text: str) -> str { match short_change(text) { .Some((task, what, n)) => "$task $what $n", .None => "" } }
+
+test "short changes" {
+    assert told_change("132 U2") == "132 UPSCALE 2"
+    assert told_change("132 v4") == "132 VARIATION 4"
+    assert told_change("132 R") == "132 REROLL 1"
+    assert told_change("132 U9") == "" && told_change("132") == ""
+}

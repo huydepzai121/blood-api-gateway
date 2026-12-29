@@ -132,8 +132,44 @@ CREATE TABLE IF NOT EXISTS two_step_setups(
   expires_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS login_flows(
   hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL, method TEXT NOT NULL, expires_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS passkeys(
+  user_id INTEGER PRIMARY KEY, credential_id TEXT NOT NULL UNIQUE, public_key TEXT NOT NULL, rp_id TEXT NOT NULL,
+  sign_count INTEGER NOT NULL, clone_warning INTEGER NOT NULL DEFAULT 0, backup_eligible INTEGER NOT NULL, backup_state INTEGER NOT NULL,
+  transports TEXT NOT NULL, last_used_at INTEGER NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS passkey_flows(
+  hash TEXT PRIMARY KEY, purpose TEXT NOT NULL, user_id INTEGER NOT NULL, sid TEXT NOT NULL, challenge TEXT NOT NULL,
+  rp_id TEXT NOT NULL, scope TEXT NOT NULL, context TEXT NOT NULL, expires_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS security_proofs(
   hash TEXT PRIMARY KEY, session_hash TEXT NOT NULL, scope TEXT NOT NULL, context TEXT NOT NULL, expires_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS midjourneys(
+  id INTEGER PRIMARY KEY, code INTEGER NOT NULL, user_id INTEGER NOT NULL, action TEXT NOT NULL, mj_id TEXT NOT NULL,
+  prompt TEXT NOT NULL DEFAULT '', prompt_en TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT '',
+  submit_time INTEGER NOT NULL, start_time INTEGER NOT NULL DEFAULT 0, finish_time INTEGER NOT NULL DEFAULT 0,
+  image_url TEXT NOT NULL DEFAULT '', video_url TEXT NOT NULL DEFAULT '', video_urls TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT '',
+  progress TEXT NOT NULL DEFAULT '0%', fail_reason TEXT NOT NULL DEFAULT '', channel_id INTEGER NOT NULL, quota INTEGER NOT NULL DEFAULT 0,
+  buttons TEXT NOT NULL DEFAULT '', properties TEXT NOT NULL DEFAULT '', token_id INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS idx_midjourneys_user ON midjourneys(user_id, id);
+CREATE INDEX IF NOT EXISTS idx_midjourneys_mj ON midjourneys(mj_id);
+CREATE INDEX IF NOT EXISTS idx_midjourneys_open ON midjourneys(id) WHERE progress <> '100%';
+CREATE TABLE IF NOT EXISTS tasks(
+  id INTEGER PRIMARY KEY, task_id TEXT NOT NULL UNIQUE, upstream_id TEXT NOT NULL DEFAULT '', platform TEXT NOT NULL,
+  user_id INTEGER NOT NULL, "group" TEXT NOT NULL DEFAULT '', channel_id INTEGER NOT NULL, quota INTEGER NOT NULL DEFAULT 0,
+  action TEXT NOT NULL, status TEXT NOT NULL, fail_reason TEXT NOT NULL DEFAULT '', result_url TEXT NOT NULL DEFAULT '',
+  submit_time INTEGER NOT NULL, start_time INTEGER NOT NULL DEFAULT 0, finish_time INTEGER NOT NULL DEFAULT 0,
+  progress TEXT NOT NULL DEFAULT '0%', input TEXT NOT NULL DEFAULT '', origin_model TEXT NOT NULL DEFAULT '', upstream_model TEXT NOT NULL DEFAULT '',
+  data TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, token_id INTEGER NOT NULL DEFAULT 0,
+  sub_id INTEGER NOT NULL DEFAULT 0, request_id TEXT NOT NULL DEFAULT '', request_path TEXT NOT NULL DEFAULT '', plugin TEXT NOT NULL DEFAULT '',
+  node TEXT NOT NULL DEFAULT '', failures INTEGER NOT NULL DEFAULT 0, price REAL NOT NULL DEFAULT 0, factor REAL NOT NULL DEFAULT 1,
+  seconds REAL NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS builtin_plugins(
+  key TEXT PRIMARY KEY, version TEXT NOT NULL, source TEXT NOT NULL, source_hash TEXT NOT NULL, icon TEXT NOT NULL DEFAULT '',
+  meta TEXT NOT NULL, hooks TEXT NOT NULL DEFAULT '[]');
+CREATE TABLE IF NOT EXISTS task_plugins(
+  id INTEGER PRIMARY KEY, key TEXT NOT NULL, version TEXT NOT NULL, source TEXT NOT NULL, source_hash TEXT NOT NULL, icon TEXT NOT NULL DEFAULT '',
+  enabled INTEGER NOT NULL DEFAULT 1, active INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL DEFAULT 0, remark TEXT NOT NULL DEFAULT '',
+  meta TEXT NOT NULL, hooks TEXT NOT NULL DEFAULT '[]', UNIQUE(key, version));
+CREATE INDEX IF NOT EXISTS idx_tasks_user ON tasks(user_id, id);
+CREATE INDEX IF NOT EXISTS idx_tasks_open ON tasks(id) WHERE status NOT IN ('SUCCESS', 'FAILURE');
 "#
 
 pub fn create_schema() needs { sql.Db } fails { sql.Error } {
@@ -162,6 +198,12 @@ pub fn create_schema() needs { sql.Db } fails { sql.Error } {
     if priced.is_err() { sql.exec_script("ALTER TABLE model_prices ADD COLUMN cache_write REAL NOT NULL DEFAULT 1.25")? }
     let grouped = try sql"SELECT auto_groups FROM tokens LIMIT 1".scalar_opt<str>()
     if grouped.is_err() { sql.exec_script("ALTER TABLE tokens ADD COLUMN auto_groups TEXT NOT NULL DEFAULT ''; ALTER TABLE tokens ADD COLUMN cross_group_retry INTEGER NOT NULL DEFAULT 0")? }
+    let plugged = try sql"SELECT plugin FROM channels LIMIT 1".scalar_opt<str>()
+    if plugged.is_err() { sql.exec_script("ALTER TABLE channels ADD COLUMN plugin TEXT NOT NULL DEFAULT ''")? }
+    let kept = try sql"SELECT state FROM tasks LIMIT 1".scalar_opt<str>()
+    if kept.is_err() {
+        for name in ["state", "ratios", "producer", "native"] { sql.exec_script("ALTER TABLE tasks ADD COLUMN $name TEXT NOT NULL DEFAULT ''")? }
+    }
     let told = try sql"SELECT reminded FROM users LIMIT 1".scalar_opt<i64>()
     if told.is_err() { sql.exec_script("ALTER TABLE users ADD COLUMN reminded INTEGER NOT NULL DEFAULT 0; CREATE INDEX IF NOT EXISTS idx_users_reminded ON users(reminded) WHERE reminded = 1")? }
 }

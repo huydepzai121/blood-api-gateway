@@ -32,6 +32,12 @@ pub fn default_of(key: str) -> str {
         "StripeMinTopUp" => "1",
         "StripePromotionCodesEnabled" => "false",
         "StripeUnitPrice" => "8",
+        "CreemProducts" => "[]",
+        "WaffoCurrency" => "USD",
+        "payment_setting.epay_sign_type" => "MD5",
+        "CreemTestMode" | "WaffoEnabled" | "WaffoSandbox" => "false",
+        "WaffoMinTopUp" | "WaffoPancakeMinTopUp" | "WaffoUnitPrice" | "WaffoPancakeUnitPrice" => "1",
+        "WaffoPayMethods" => "[{\"name\":\"Card\",\"icon\":\"/pay-card.png\",\"payMethodType\":\"CREDITCARD,DEBITCARD\",\"payMethodName\":\"\"},{\"name\":\"Apple Pay\",\"icon\":\"/pay-apple.png\",\"payMethodType\":\"APPLEPAY\",\"payMethodName\":\"APPLEPAY\"},{\"name\":\"Google Pay\",\"icon\":\"/pay-google.png\",\"payMethodType\":\"GOOGLEPAY\",\"payMethodName\":\"GOOGLEPAY\"}]",
         "MjAccountFilterEnabled" => "false",
         "MjActionCheckSuccessEnabled" => "true",
         "MjForwardUrlEnabled" => "true",
@@ -53,6 +59,7 @@ pub fn default_of(key: str) -> str {
         "QuotaRemindThreshold" => "1000",
         "RegisterEnabled" => "true",
         "RetryTimes" => "0",
+        "TaskPluginEnabled" => "true",
         "SMTPForceAuthLogin" => "false",
         "SMTPInsecureSkipVerify" => "false",
         "SMTPPort" => "587",
@@ -121,13 +128,13 @@ pub fn default_of(key: str) -> str {
         "monitor_setting.channel_test_concurrency" => "1",
         "monitor_setting.channel_test_mode" => "scheduled_all",
         "oidc.enabled" => "false",
+        "passkey.attachment_preference" | "passkey.legacy_rp_ids" | "passkey.origins" | "passkey.rp_id" => "",
         "passkey.allow_insecure_origin" => "false",
         "passkey.enabled" => "false",
         "passkey.rp_display_name" => "New API",
         "passkey.user_verification" => "preferred",
         "payment_setting.amount_discount" => "{}",
         "payment_setting.amount_options" => "[\n  10,\n  20,\n  50,\n  100,\n  200,\n  500\n]",
-        "payment_setting.epay_sign_type" => "MD5",
         "perf_metrics_setting.bucket_time" => "hour",
         "perf_metrics_setting.enabled" => "true",
         "perf_metrics_setting.flush_interval" => "5",
@@ -164,7 +171,9 @@ pub fn setting_int(key: str) -> i64 needs { sql.Db } { std.num.parse_i64(setting
 priv fn is_secret(key: str) -> bool {
     match key {
         "EpayKey" | "StripeApiSecret" | "StripeWebhookSecret" | "SMTPToken" | "ResendApiKey" | "WorkerValidKey" | "TurnstileSecretKey" | "GitHubClientSecret" | "discord.client_secret"
-        | "oidc.client_secret" | "TelegramBotToken" | "telegram.client_secret" | "LinuxDOClientSecret" | "WeChatServerToken" => true,
+        | "oidc.client_secret" | "TelegramBotToken" | "telegram.client_secret" | "LinuxDOClientSecret" | "WeChatServerToken"
+        | "CreemApiKey" | "CreemWebhookSecret" | "WaffoApiKey" | "WaffoPrivateKey" | "WaffoSandboxApiKey" | "WaffoSandboxPrivateKey" | "WaffoPancakePrivateKey"
+        | "payment_setting.epay_merchant_private_key" | "model_deployment.ionet.api_key" => true,
         _ => false,
     }
 }
@@ -206,7 +215,9 @@ priv fn setting_problem(o: Setting) -> Option<str> {
         return .Some("${o.key} is not valid JSON")
     }
     if o.key == "payment_setting.amount_options" && (try std.json.decode<Vec<i64>>(v)).is_err() { return .Some("${o.key} is not valid JSON") }
-    if o.key == "payment_setting.epay_sign_type" && v != "MD5" { return .Some("Only MD5 signatures work in this version") }
+    if o.key == "payment_setting.epay_sign_type" && v != "MD5" && v != "RSA" { return .Some("Epay signature type must be MD5 or RSA") }
+    if o.key == "CreemProducts" && (try std.json.decode<Vec<CreemProduct>>(v)).is_err() { return .Some("${o.key} is not valid JSON") }
+    if o.key == "WaffoPayMethods" && (try std.json.decode<Vec<WaffoWay>>(v)).is_err() { return .Some("${o.key} is not valid JSON") }
     if o.key == "PayAddress" && !v.is_empty() && !v.starts_with("https://") && !v.starts_with("http://") { return .Some("Invalid parameters") }
     if o.key == "monitor_setting.channel_test_mode" && v != "scheduled_all" && v != "auto_ban_only" && v != "passive_recovery" { return .Some("Invalid parameters") }
     if o.key == "general_setting.ping_interval_seconds" && (std.num.parse_i64(v) ?? 0) < 1 { return .Some("Invalid parameters") }
@@ -214,6 +225,8 @@ priv fn setting_problem(o: Setting) -> Option<str> {
     if (o.key == "general_setting.custom_currency_exchange_rate" || o.key == "USDExchangeRate") && (std.num.parse_f64(v) ?? 0.0) < 0.0001 { return .Some("Exchange rate must be greater than 0") }
     if o.key == "general_setting.custom_currency_symbol" && (v.is_empty() || v.char_count() > 8) { return .Some("Custom currency symbol is required") }
     if o.key == "channel_affinity_setting.session_mode" && v != "off" && v != "prefer" && v != "strict" { return .Some("Invalid parameters") }
+    if o.key == "passkey.user_verification" && v != "required" && v != "preferred" && v != "discouraged" { return .Some("Invalid parameters") }
+    if o.key == "passkey.attachment_preference" && !v.is_empty() && v != "platform" && v != "cross-platform" { return .Some("Invalid parameters") }
     if o.key.starts_with("kept.") { return .Some("Invalid parameters") }
     if o.key == "fetch_setting.allowed_ports" && !ports_problem(v).is_empty() { return .Some(ports_problem(v)) }
     if o.key == "fetch_setting.ip_list" && !ips_problem(v).is_empty() { return .Some(ips_problem(v)) }
@@ -271,6 +284,8 @@ pub fn save_settings(req: http.Request, many: bool) -> http.Response needs { sql
         if o.key == "TurnstileCheckEnabled" { guards = o.value.trim() == "true" }
     }
     if guards && site_key.trim().is_empty() { return refuse("Cannot enable Turnstile verification. Enter the Turnstile settings first.") }
+    if epay_key_problem(list) is .Some(why) { return refuse(why) }
+    if keep_domains(mut list)? is .Some(why) { return refuse(why) }
     let _ = sql.tx_write<i64>({ mut tx: sql.Tx =>
         for o in list {
             let _ = tx.exec(sql"INSERT INTO options(key, value) VALUES(${o.key}, ${o.value}) ON CONFLICT(key) DO UPDATE SET value = excluded.value")?
@@ -447,4 +462,36 @@ pub fn ban_channel(id: i64, status: u16, reply: str) needs { sql.Db, std.sys.Clo
         if why.is_empty() { why = "The upstream answered with an error" }
         tell_admins(.Off { id, why: "status_code=$status, $why" })?
     }
+}
+
+/// Passkeys belong to a domain. When a saved setting moves it, the domain so far stays on the list of older ones,
+/// and a change that would shut passkeys out is refused here: the page of the passkey settings asks first.
+priv fn keep_domains(mut list: Vec<Setting>) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let moves = false
+    let d = Domains.now()
+    let sites_before = d.websites()
+    let sites_set = false
+    for o in list {
+        match o.key {
+            "ServerAddress" => { moves = moves || o.value != d.address; d.address = o.value.clone() },
+            "passkey.rp_id" => { moves = true; d.primary = o.value.clone() },
+            "passkey.legacy_rp_ids" => { moves = true; d.older = o.value.clone() },
+            "passkey.origins" => { moves = true; sites_set = true; d.origins = o.value.clone() },
+            _ => {},
+        }
+    }
+    // Without passkeys there is nothing to keep.
+    let some = sql"SELECT count(*) FROM passkeys".scalar<i64>()?
+    if !moves || (some == 0 && !setting_on("passkey.enabled")) { return .None }
+    // The website people used so far stays allowed next to the new one.
+    if !sites_set && d.origins.trim().is_empty() {
+        for o in d.websites() { if !sites_before.contains(o) { sites_before.push(o.clone()) } }
+        d.origins = std.text.join(sites_before, ",")
+    }
+    let c = match plan_domains(d)? { .Ok(c) => c, .Err(why) => return .Some(why) }
+    if c.needs_yes() { return .Some("Review the affected Passkeys and confirm the domain removal.") }
+    list.push(Setting { key: "passkey.rp_id", value: c.primary.clone() })
+    list.push(Setting { key: "passkey.legacy_rp_ids", value: c.older.clone() })
+    list.push(Setting { key: "passkey.origins", value: c.origins.clone() })
+    .None
 }

@@ -123,8 +123,6 @@
     },
   };
 
-  // Port message: the server's answer {url, data}. Posts the signed order to the payment gateway, in a new
-  // tab where the browser allows that after a request (Safari does not).
   // Shows someone's own HTML (`data-page`) in a frame that may not run scripts.
   const show = (el) => { if (el.sandbox?.length && !el.sandbox.contains("allow-scripts") && el.srcdoc !== el.dataset.page) el.srcdoc = el.dataset.page || ""; };
   hooks.page = { mounted: show, updated: show };
@@ -227,6 +225,153 @@
   };
   hooks.bar = { mounted(el) { el.previousElementSibling?.addEventListener("scroll", () => bar(el), { passive: true }); bar(el); }, updated: bar };
 
+  // Passkeys. Port message: {make, reply} with the server's answer, whose bytes are base64url, or {stop}.
+  // Answers: pass "<credential as JSON>", or pass-none "<why>", "cancelled" when the person closed the prompt.
+  // Once at the start: pass-able "no", or the domain that worked last time.
+  const bytes = (text) => Uint8Array.from(atob((text || "").replaceAll("-", "+").replaceAll("_", "/")), (c) => c.charCodeAt(0));
+  const text = (buffer) => buffer ? btoa(Array.from(new Uint8Array(buffer), (b) => String.fromCharCode(b)).join("")).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "") : null;
+  const listed = (all) => all?.map((one) => ({ ...one, id: bytes(one.id) }));
+  let asking = null;
+  hooks.passkey = {
+    mounted(_el, ctx) {
+      if (!window.PublicKeyCredential) return ctx.push("pass-able", "no");
+      let hint = "";
+      try { hint = localStorage.getItem("passkey:last-successful-rp-id") || ""; } catch { /* blocked storage */ }
+      if (hint && hint.length <= 253) ctx.push("pass-able", hint);
+    },
+    async onPort(_el, message, ctx) {
+      const { stop, make, reply } = JSON.parse(message);
+      asking?.abort();
+      if (stop) return;
+      const mine = asking = new AbortController();
+      const answer = (name, data) => { if (asking === mine && !mine.signal.aborted) ctx.push(name, data); };
+      try {
+        if (!navigator.credentials) throw new Error("Passkey is not available in this browser");
+        const o = reply.data.options.publicKey;
+        const publicKey = { ...o, challenge: bytes(o.challenge) };
+        if (o.user) publicKey.user = { ...o.user, id: bytes(o.user.id) };
+        if (o.excludeCredentials) publicKey.excludeCredentials = listed(o.excludeCredentials);
+        if (o.allowCredentials) publicKey.allowCredentials = listed(o.allowCredentials);
+        const got = await navigator.credentials[make ? "create" : "get"]({ publicKey, signal: mine.signal });
+        if (!got) return answer("pass-none", "cancelled");
+        const r = got.response, response = { clientDataJSON: text(r.clientDataJSON) };
+        if (make) Object.assign(response, { attestationObject: text(r.attestationObject), transports: r.getTransports?.() ?? [] });
+        else Object.assign(response, { authenticatorData: text(r.authenticatorData), signature: text(r.signature), userHandle: text(r.userHandle) });
+        answer("pass", JSON.stringify({ id: got.id, rawId: text(got.rawId), type: got.type, response, clientExtensionResults: {} }));
+      } catch (error) {
+        answer("pass-none", error?.name === "NotAllowedError" ? "cancelled" : error?.message || "");
+      }
+    },
+  };
+
+  // A click copies `data-copy`; answers copied "<what to say>".
+  hooks.copy = {
+    mounted(el, ctx) {
+      el.addEventListener("click", (event) => {
+        event.stopPropagation();
+        navigator.clipboard?.writeText(el.dataset.copy || "").then(() => ctx.push("copied", el.dataset.said || ""), () => {});
+      });
+    },
+  };
+
+  // Tells whether a picture, video or sound could be loaded: media "1\n<data-name>" or "0\n<data-name>".
+  hooks.media = {
+    mounted(el, ctx) {
+      const tell = (ok) => ctx.push("media", `${ok ? 1 : 0}\n${el.dataset.name}`);
+      el.addEventListener("error", () => tell(false));
+      if (el.tagName !== "IMG") { if (el.error) tell(false); return; }
+      if (el.complete && el.src) return tell(el.naturalWidth > 0);
+      el.addEventListener("load", () => tell(true));
+    },
+  };
+
+  // A picture stored in a setting as `data:image/…`, which the framework does not pass on. An image cannot run scripts.
+  const stored = (el) => { const pic = el.dataset.icon || ""; if (/^data:image\//i.test(pic) && el.src !== pic) el.src = pic; };
+  hooks.icon = { mounted: stored, updated: stored };
+
+  // A small picture from the computer, handed over as text.
+  hooks.picture = {
+    mounted(el, ctx) {
+      el.addEventListener("change", () => {
+        const file = el.files?.[0];
+        el.value = "";
+        if (!file) return;
+        if (file.size > 100 * 1024) return ctx.push("picture", "");
+        const reader = new FileReader();
+        reader.addEventListener("load", () => ctx.push("picture", String(reader.result)));
+        reader.readAsDataURL(file);
+      });
+    },
+  };
+
+  // Pictures the page may not link to: those behind the session's key, and those of other sites, whose servers call an
+  // SVG plain text. Port message to `pictures`: {token, user, urls}. An image with `data-picture` shows its address once
+  // it is here; one of another site is fetched without the key, and only shown when it matches `data-sha`.
+  const pictures = new Map();
+  const place = (el) => {
+    const url = el.dataset.picture;
+    const kept = pictures.get(url);
+    if (typeof kept === "string") { if (el.src !== kept) el.src = kept; return; }
+    if (!kept && /^https?:\/\//i.test(url)) bring(url, {}, el.dataset.sha);
+  };
+  const bring = async (url, headers, sha) => {
+    pictures.set(url, true);
+    try {
+      const got = await fetch(url, { headers });
+      if (!got.ok) throw 0;
+      const bytes = await got.arrayBuffer();
+      if (bytes.byteLength > 512 * 1024) throw 0;
+      if (sha && crypto.subtle) {
+        const sum = [...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))].map((b) => b.toString(16).padStart(2, "0")).join("");
+        if (sum !== sha) throw 0;
+      }
+      const kind = got.headers.get("content-type") || "";
+      const type = /^image\//.test(kind) ? kind : /\.png($|\?)/i.test(url) ? "image/png" : "image/svg+xml";
+      pictures.set(url, URL.createObjectURL(new Blob([bytes], { type })));
+      for (const el of document.querySelectorAll("img[data-picture]")) if (el.dataset.picture === url) place(el);
+    } catch { pictures.set(url, false); }
+  };
+  hooks.pictured = { mounted: place, updated: place };
+  hooks.pictures = {
+    onPort(_el, message) {
+      const { token, user, urls } = JSON.parse(message);
+      for (const url of urls) if (url.startsWith("/")) bring(url, { Authorization: `Bearer ${token}`, "New-Api-User": user });
+    },
+  };
+
+  // A plugin's code or picture from the computer, chosen or dropped: `data-news` "<name>\n<text or data URL>".
+  const hand = (file, news, ctx) => {
+    if (!file) return;
+    const code = news === "gear-file";
+    if (file.size > (code ? 8 : 0.5) * 1024 * 1024) return ctx.push(news, `${file.name}\n${code ? "" : "big"}`);
+    const reader = new FileReader();
+    reader.addEventListener("load", () => ctx.push(news, `${file.name}\n${reader.result}`));
+    if (code) reader.readAsText(file); else reader.readAsDataURL(file);
+  };
+  hooks.jsfile = {
+    mounted(el, ctx) {
+      el.addEventListener("change", () => { const file = el.files?.[0]; hand(file, el.dataset.news, ctx); el.value = ""; });
+    },
+  };
+  hooks.jsdrop = {
+    mounted(el, ctx) {
+      const mark = (on) => { el.classList.toggle("border-primary", on); el.classList.toggle("bg-primary/5", on); };
+      el.addEventListener("dragover", (e) => { e.preventDefault(); mark(true); });
+      el.addEventListener("dragleave", () => mark(false));
+      el.addEventListener("drop", (e) => { e.preventDefault(); mark(false); hand(e.dataTransfer.files?.[0], "gear-file", ctx); });
+    },
+  };
+
+  // Asks for more lines of a long text when its end comes into view.
+  hooks.more = {
+    mounted(el, ctx) {
+      const eye = new IntersectionObserver(([entry]) => { if (entry.isIntersecting) { eye.disconnect(); ctx.push("gear-more", ""); } }, { rootMargin: "600px" });
+      eye.observe(el);
+    },
+  };
+
+  // Port message: the server's answer {url, data}. Posts the signed order to the payment gateway, in a new
+  // tab where the browser allows that after a request (Safari does not).
   hooks.pay = {
     onPort(_el, message) {
       const { url, data } = JSON.parse(message);

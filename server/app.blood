@@ -1,7 +1,7 @@
 /// Request routing: the console API under `/api`, the relay under `/v1`, and the console's files.
 namespace server
 
-pub layer Exchange.Gateway(web_dir: str, started: i64, flights: std.sync.Shared<std.sync.Mutex<Map<u64, Flight>>>): http.Exchange needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
+pub layer Exchange.Gateway(web_dir: str, started: i64, flights: std.sync.Shared<std.sync.Mutex<Map<u64, Flight>>>): http.Exchange needs { sql.Db, http.HostLookup, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let id: u32 = 1
         for m in [http.Method.Get, http.Method.Post, http.Method.Put, http.Method.Patch, http.Method.Delete] {
@@ -49,6 +49,33 @@ pub layer Exchange.Gateway(web_dir: str, started: i64, flights: std.sync.Shared<
                     },
                 }
             }
+            if is_gate(req.method(), path) {
+                return match plan_gate(req, path, rid)? {
+                    .Refuse(r) => .Reply(r),
+                    .Send { flight, upstream } => {
+                        std.sync.Shared.with_mutex(flights, { mut all => all.insert(meta.request_id, move flight) })
+                        .Pipe { upstream, flight: http.FlightId.new(meta.request_id) }
+                    },
+                }
+            }
+            if is_rig(path) {
+                return match plan_rig(req, path, rid)? {
+                    .Refuse(r) => .Reply(r),
+                    .Send { flight, upstream } => {
+                        std.sync.Shared.with_mutex(flights, { mut all => all.insert(meta.request_id, move flight) })
+                        .Pipe { upstream, flight: http.FlightId.new(meta.request_id) }
+                    },
+                }
+            }
+            if plan_order(req, path, rid)? is .Some(plan) {
+                return match move plan {
+                    .Refuse(r) => .Reply(r.with_header("X-Oneapi-Request-Id", rid)),
+                    .Send { flight, upstream } => {
+                        std.sync.Shared.with_mutex(flights, { mut all => all.insert(meta.request_id, move flight) })
+                        .Pipe { upstream, flight: http.FlightId.new(meta.request_id) }
+                    },
+                }
+            }
             if is_guarded(req.method(), path) {
                 return match plan_guarded(req.clone(), path, rid) {
                     .Refuse(r) => .Reply(r),
@@ -76,6 +103,7 @@ pub layer Exchange.Gateway(web_dir: str, started: i64, flights: std.sync.Shared<
                 let _ = all.modify(meta.request_id, { mut f =>
                     f.status = status
                     if f.heard != f.way { head.headers.remove("content-length") }
+                    if f.through is .Some(t) { if t.is_fine(status) { t.clean(mut head) } }
                     if status == 200 && !f.session.is_empty() { done = (f.session.clone(), f.tried[0], f.channel_id) }
                 })
             }
@@ -94,10 +122,30 @@ pub layer Exchange.Gateway(web_dir: str, started: i64, flights: std.sync.Shared<
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
         let ended = std.sync.Shared.with_mutex(flights, { mut all => all.remove(meta.request_id) })
         if ended is .Some(f) {
-            if f.is_test || f.errand.is_some() { return }
+            if f.errand is .Some(e) { e.give_up() catch { e => std.sys.Stdio.eprintln("what request ${f.request_id} had set aside was not given back: $e") } }
+            if f.is_test || f.errand.is_some() || f.through.is_some() { return }
             settle(f) catch { e => std.sys.Stdio.eprintln("usage of request ${f.request_id} was not recorded: $e") }
         }
     }
+}
+
+/// Pictures, videos and their files, or `None` for any other path.
+priv fn plan_order(req: http.Request, path: str, rid: str) -> Option<Planned> needs { sql.Db, http.HostLookup, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let get = req.method() is .Get
+    if drawing_path(path) is .Some((rest, sent)) {
+        if get && rest.starts_with("image/") { return .Some(plan_picture(percent_plain(rest[6..rest.len()]), rid)?) }
+        return .Some(plan_drawing(req, rest, sent, rid)?)
+    }
+    if plan_native(req, path, rid)? is .Some(plan) { return .Some(plan) }
+    if !path.starts_with("/v1/") { return .None }
+    let parts = path.split("/")
+    if get && parts.len() == 5 && parts[2] == "videos" && parts[4] == "content" { return .Some(plan_result(req, percent_plain(parts[3]), "", rid)?) }
+    if get && parts.len() == 7 && parts[2] == "tasks" && parts[4] == "artifacts" && parts[6] == "content" { return .Some(plan_result(req, percent_plain(parts[3]), parts[5], rid)?) }
+    if !(req.method() is .Post) { return .None }
+    if path == "/v1/videos" || path == "/v1/video/generations" { if plan_gear_video(req, path, rid)? is .Some(plan) { return .Some(plan) } }
+    if path == "/v1/videos" || path == "/v1/video/generations" { return .Some(plan_clip(req, path, "", rid)?) }
+    if parts.len() == 5 && parts[2] == "videos" && parts[4] == "remix" { return .Some(plan_clip(req, path, percent_plain(parts[3]), rid)?) }
+    .None
 }
 
 /// The name in `/api/oauth/:provider`, or "" for any other path.

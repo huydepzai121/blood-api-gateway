@@ -44,7 +44,7 @@ const mock = async (path) => (await fetch('http://127.0.0.1:9150' + path)).json(
     await page.goto(base + '/wallet');
     await page.locator('#topup-amount').waitFor();
     await page.waitForTimeout(500);
-    return Number((await page.getByText('Current Balance').locator('xpath=../..').innerText()).match(/\$([\d.]+)/)[1]);
+    return Number((await page.getByText('Current Balance').locator('xpath=../..').innerText()).replace(/,/g, '').match(/\$([\d.]+)/)[1]);
   };
   const buy = async (amount) => {
     await page.fill('#topup-amount', String(amount));

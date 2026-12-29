@@ -24,7 +24,7 @@ pub fn columns(item: Item) -> Vec<(str, str)> {
 pub fn Item.option(item: Item) -> str {
     match item.part {
         .Open | .End | .Rule | .Words => "",
-        .Special => if item.key == "compliance" { "payment_setting.compliance_confirmed" } else if item.key == "groups" { "list.groups" } else { "" },
+        .Special => if item.key == "compliance" { "payment_setting.compliance_confirmed" } else if item.key == "groups" { "list.groups" } else if item.options == "gate" && !item.key.contains("-") { item.key.clone() } else { "" },
         // A name with `=` is a view of other settings and is never saved itself.
         _ => if item.key.starts_with("=") { "" } else { item.key.clone() },
     }
@@ -103,7 +103,7 @@ priv fn section_at(n: u32) -> Section { SECTIONS[std.num.min(n.to_u64(), SECTION
 
 pub fn draw_settings(s: State, n: u32, mut v: web.View<Msg>) {
     let section = section_at(n)
-    page_title(section.title, mut v) { v =>
+    settings_title(section.title, mut v) { v =>
         if !section.reset.is_empty() {
             v.button { v =>
                 v.class(BTN_SMALL)
@@ -126,8 +126,13 @@ pub fn draw_settings(s: State, n: u32, mut v: web.View<Msg>) {
                 v.on_click(.SaveSettings)
                 if section.path != "billing/group-pricing" {
                     icon(mut v, "save", "24", "")
+                    v.span { v =>
+                        v.attr("data-icon", "inline-start")
+                        v.text(section.save)
+                    }
+                } else {
+                    leaf(mut v, "span", "", section.save)
                 }
-                leaf(mut v, "span", "", section.save)
             }
         }
     }
@@ -164,7 +169,7 @@ priv fn draw_item(s: State, item: Item, i: u64, mut v: web.View<Msg>) {
             toggle_line(item, i, value == "true", "flex min-w-0 flex-row items-center justify-between gap-4 py-2.5", mut v)
         }
         .Thin => {
-            toggle_line(item, i, value == "true", "flex min-w-0 flex-row items-center justify-between gap-4 py-2", mut v)
+            toggle_line(item, i, value == "true", "flex min-w-0 flex-row items-center justify-between gap-4 ${if item.key.starts_with("Waffo") { "py-0" } else { "py-2" }}", mut v)
         }
         .Field => {
             option_input(s, item, i, value, "text", "", mut v)
@@ -180,7 +185,7 @@ priv fn draw_item(s: State, item: Item, i: u64, mut v: web.View<Msg>) {
         }
         .Area => {
             v.div { v =>
-                v.class("grid gap-2")
+                v.class(if item.key.starts_with("Waffo") { "grid gap-1.5" } else { "grid gap-2" })
                 v.attr("data-slot", "form-item")
                 v.label { v =>
                     v.class(LABEL)
@@ -189,16 +194,25 @@ priv fn draw_item(s: State, item: Item, i: u64, mut v: web.View<Msg>) {
                     v.text(item.label)
                 }
                 v.textarea { v =>
-                    v.class(KEY_AREA)
+                    v.class(if item.options == "code" { "$KEY_AREA font-mono text-xs${if item.key.starts_with("Waffo") { "" } else { " break-all" }}" } else { KEY_AREA })
                     v.attr("id", id)
                     v.attr("name", item.key)
                     v.attr("rows", "${if item.rows > 0 { item.rows } else { 4 }}")
-                    v.attr("placeholder", item.hint)
+                    v.attr("placeholder", if item.key == "passkey.origins" { s.origin.clone() } else { item.hint.clone() })
                     v.attr("data-slot", "form-control")
                     v.prop_str("value", value)
                     v.on_input(.Type(.Option(i)))
                 }
-                option_help(s, item, value, mut v)
+                if item.key == "passkey.origins" && !value.trim().is_empty() && !",${comma_list(value)},".contains(",${s.origin},") {
+                    v.p { v =>
+                        v.class("text-sm text-amber-700 dark:text-amber-400")
+                        v.attr("data-slot", "form-description")
+                        v.attr("aria-live", "polite")
+                        v.text("This list does not include the current website. Add ${s.origin} if users sign in here.")
+                    }
+                } else {
+                    option_help(s, item, value, mut v)
+                }
             }
         }
         .Json => {
@@ -243,6 +257,8 @@ priv fn draw_item(s: State, item: Item, i: u64, mut v: web.View<Msg>) {
         .Special => {
             if item.key == "groups" {
                 draw_groups(s, mut v)
+            } else if item.options == "gate" {
+                draw_gate_part(s, item, i, mut v)
             } else if item.key.starts_with("guide-") {
                 setup_guide(s, item.key.replace("guide-", ""), mut v)
             } else {
@@ -261,7 +277,7 @@ priv fn option_label(item: Item, value: str) -> str {
 priv fn option_help(s: State, item: Item, value: str, mut v: web.View<Msg>) {
     if !item.help.is_empty() {
         v.p { v =>
-            v.class("text-muted-foreground text-sm")
+            v.class(if item.key.starts_with("Waffo") { "text-muted-foreground text-xs" } else { "text-muted-foreground text-sm" })
             v.attr("data-slot", "form-description")
             v.text(help_of(s, item, value))
         }
@@ -293,7 +309,7 @@ priv fn toggle_line(item: Item, i: u64, on: bool, class: str, mut v: web.View<Ms
 
 priv fn option_input(s: State, item: Item, i: u64, value: str, kind: str, unit: str, mut v: web.View<Msg>) {
     v.div { v =>
-        v.class("grid gap-2")
+        v.class(if item.key.starts_with("Waffo") { "grid gap-1.5" } else { "grid gap-2" })
         v.attr("data-slot", "form-item")
         v.label { v =>
             v.class(LABEL)
@@ -302,7 +318,20 @@ priv fn option_input(s: State, item: Item, i: u64, value: str, kind: str, unit: 
             v.text(if item.key == "USDExchangeRate" && s.option_text(s.option_place("general_setting.quota_display_type")) == "CNY" { "CNY per USD" } else { item.label })
         }
         if unit.is_empty() {
-            plain_input(item, i, value, kind, mut v)
+            if item.key == "passkey.rp_id" && !s.domain_fits() {
+                v.input { v =>
+                    v.class(PASS_AMBER)
+                    v.attr("id", "opt-$i")
+                    v.attr("name", item.key)
+                    v.attr("type", "text")
+                    v.attr("placeholder", item.hint)
+                    v.attr("data-slot", "form-control")
+                    v.prop_str("value", value)
+                    v.on_input(.Type(.Option(i)))
+                }
+            } else {
+                plain_input(item, i, value, kind, mut v)
+            }
         } else {
             box(mut v, "flex items-center gap-2") { v =>
                 plain_input(item, i, value, kind, mut v)
@@ -314,13 +343,14 @@ priv fn option_input(s: State, item: Item, i: u64, value: str, kind: str, unit: 
 }
 
 priv fn plain_input(item: Item, i: u64, value: str, kind: str, mut v: web.View<Msg>) {
+    let fixed = item.key == "=QuotaPerUnit" || item.key == "WaffoCurrency"
     v.input { v =>
         v.class(INPUT)
         v.attr("id", "opt-$i")
         v.attr("name", item.key)
         v.attr("type", kind)
         v.attr("step", "any")
-        v.disabled(item.key == "=QuotaPerUnit")
+        v.disabled(fixed)
         v.attr("autocomplete", if kind == "password" { "new-password" } else { "off" })
         v.attr("data-slot", "form-control")
         v.attr("placeholder", if item.part is .Counted { "" } else { item.hint.clone() })
@@ -421,92 +451,103 @@ pub fn draw_option_menu(s: State, i: u64, mut v: web.View<Msg>) {
 
 // ── JSON ─────────────────────────────────────────────────────────────────────
 
-priv fn json_editor(s: State, item: Item, i: u64, value: str, mut v: web.View<Msg>) {
-    let good = value.trim().is_empty() || is_json(value)
+pub fn json_editor(s: State, item: Item, i: u64, value: str, mut v: web.View<Msg>) {
     v.div { v =>
         v.class("grid gap-2")
         v.attr("data-slot", "form-item")
-        v.label { v =>
-            v.class(LABEL)
-            v.attr("data-slot", "form-label")
-            v.attr("for", "opt-$i")
-            v.text(item.label)
-        }
-        v.div { v =>
-            v.class(CODE_BOX)
-            v.attr("data-slot", "form-control")
-            box(mut v, "bg-muted/30 flex h-8 items-center justify-between border-b px-2") { v =>
-                box(mut v, "text-muted-foreground flex min-w-0 items-center gap-1.5 text-xs font-medium") { v =>
-                    icon(mut v, "braces", "24", "h-3.5 w-3.5")
-                    leaf(mut v, "span", "", "JSON")
-                }
-                box(mut v, "flex items-center gap-2") { v =>
-                    if good {
-                        span(mut v, "flex items-center gap-1 text-xs text-emerald-600") { v =>
-                            icon(mut v, "circle-check", "24", "h-3.5 w-3.5")
-                            v.text("JSON")
-                        }
-                    } else {
-                        span(mut v, "text-destructive flex items-center gap-1 text-xs") { v =>
-                            icon(mut v, "circle-alert", "24", "h-3.5 w-3.5")
-                            v.text("Invalid JSON")
-                        }
-                    }
-                    v.button { v =>
-                        v.class(CODE_BUTTON)
-                        v.attr("type", "button")
-                        v.attr("data-slot", "button")
-                        v.on_click(.CopyOption(i))
-                        icon(mut v, if s.copied == i.to_i64() + 1 { "check" } else { "copy" }, "24", "mr-1 h-3.5 w-3.5")
-                        v.text("Copy")
-                    }
-                    v.button { v =>
-                        v.class(CODE_BUTTON)
-                        v.attr("type", "button")
-                        v.attr("data-slot", "button")
-                        v.on_click(.FormatOption(i))
-                        icon(mut v, "code-xml", "24", "mr-1 h-3.5 w-3.5")
-                        v.text("Format JSON")
-                    }
-                }
-            }
-            box(mut v, if item.rows == 1 { CODE_AREA_LOW } else { CODE_AREA }) { v =>
-                v.div { v =>
-                    v.class("json-code-editor-yace text-foreground h-full font-mono text-xs leading-5")
-                    v.attr("style", "position: relative; box-sizing: border-box; overflow: auto; font-size: 0.75rem; font-family: Menlo, Consolas, 'Liberation Mono', Monaco, monospace; line-height: 1.25rem; min-height: 100%; padding: 0.5rem 0.75rem 0.5rem 2ch;")
-                    v.textarea { v =>
-                        v.class("json-code-editor-textarea")
-                        v.attr("id", "opt-$i")
-                        v.attr("name", item.key)
-                        v.attr("spellcheck", "false")
-                        v.attr("autocapitalize", "off")
-                        v.attr("autocomplete", "off")
-                        v.attr("style", "line-height: inherit; background: none; position: absolute; width: 100%; height: 100%; z-index: 1; resize: none; caret-color: currentcolor; padding: inherit; outline: none; font-size: inherit; font-family: inherit; box-sizing: border-box; border: none; top: 0; left: 0; color: inherit; -webkit-text-fill-color: transparent;")
-                        v.prop_str("value", value)
-                        v.on_input(.Type(.Option(i)))
-                    }
-                    v.pre { v =>
-                        v.class("json-code-editor-highlight")
-                        v.attr("aria-hidden", "true")
-                        v.attr("style", "line-height: inherit; position: relative; padding: 0; width: 100%; margin: 0; pointer-events: none; box-sizing: border-box; font-family: inherit;")
-                        for (kind, text) in json_tokens(value) {
-                            if kind.is_empty() {
-                                v.text(text)
-                            } else {
-                                leaf(mut v, "span", "yace-tok yace-tok--$kind", text)
-                            }
-                        }
-                    }
-                    v.pre { v =>
-                        v.class("json-code-editor-lines")
-                        v.attr("aria-hidden", "true")
-                        v.attr("style", "line-height: inherit; position: absolute; width: 1ch; height: 100%; padding: inherit; padding-left: 0; padding-right: 0; margin: 0; top: 0; left: 0; pointer-events: none; box-sizing: border-box; font-family: inherit; opacity: .3; text-align: right;")
-                        v.text(line_numbers(value))
-                    }
-                }
+        if !item.label.is_empty() {
+            v.label { v =>
+                v.class(LABEL)
+                v.attr("data-slot", "form-label")
+                v.attr("for", "opt-$i")
+                v.text(item.label)
             }
         }
+        json_code(value, "opt-$i", item.key, "", item.rows == 1, s.copied == i.to_i64() + 1, .CopyOption(i), .FormatOption(i), .Option(i), mut v)
         option_help(s, item, value, mut v)
+    }
+}
+
+pub fn json_code(value: str, id: str, name: str, hint: str, low: bool, copied: bool, copy: Msg, tidy: Msg, field: Field, mut v: web.View<Msg>) {
+    let blank = value.trim().is_empty()
+    let good = blank || is_json(value)
+    let off = blank && !hint.is_empty()
+    v.div { v =>
+        v.class(CODE_BOX)
+        v.attr("data-slot", "form-control")
+        box(mut v, "bg-muted/30 flex h-8 items-center justify-between border-b px-2") { v =>
+            box(mut v, "text-muted-foreground flex min-w-0 items-center gap-1.5 text-xs font-medium") { v =>
+                icon(mut v, "braces", "24", "h-3.5 w-3.5")
+                leaf(mut v, "span", "", "JSON")
+            }
+            box(mut v, "flex items-center gap-2") { v =>
+                if good {
+                    span(mut v, "flex items-center gap-1 text-xs text-emerald-600") { v =>
+                        icon(mut v, "circle-check", "24", "h-3.5 w-3.5")
+                        v.text("JSON")
+                    }
+                } else {
+                    span(mut v, "text-destructive flex items-center gap-1 text-xs") { v =>
+                        icon(mut v, "circle-alert", "24", "h-3.5 w-3.5")
+                        v.text("Invalid JSON")
+                    }
+                }
+                v.button { v =>
+                    v.class(CODE_BUTTON)
+                    v.attr("type", "button")
+                    v.attr("data-slot", "button")
+                    v.disabled(off)
+                    v.on_click(copy)
+                    icon(mut v, if copied { "check" } else { "copy" }, "24", "mr-1 h-3.5 w-3.5")
+                    v.text("Copy")
+                }
+                v.button { v =>
+                    v.class(CODE_BUTTON)
+                    v.attr("type", "button")
+                    v.attr("data-slot", "button")
+                    v.disabled(off)
+                    v.on_click(tidy)
+                    icon(mut v, "code-xml", "24", "mr-1 h-3.5 w-3.5")
+                    v.text("Format JSON")
+                }
+            }
+        }
+        box(mut v, if low { CODE_AREA_LOW } else { CODE_AREA }) { v =>
+            v.div { v =>
+                v.class("json-code-editor-yace text-foreground h-full font-mono text-xs leading-5")
+                v.attr("style", "position: relative; box-sizing: border-box; overflow: auto; font-size: 0.75rem; font-family: Menlo, Consolas, 'Liberation Mono', Monaco, monospace; line-height: 1.25rem; min-height: 100%; padding: 0.5rem 0.75rem 0.5rem 2ch;")
+                v.textarea { v =>
+                    v.class("json-code-editor-textarea")
+                    v.attr("id", id)
+                    v.attr("name", name)
+                    v.attr("placeholder", hint)
+                    v.attr("spellcheck", "false")
+                    v.attr("autocapitalize", "off")
+                    v.attr("autocomplete", "off")
+                    v.attr("style", "line-height: inherit; background: none; position: absolute; width: 100%; height: 100%; z-index: 1; resize: none; caret-color: currentcolor; padding: inherit; outline: none; font-size: inherit; font-family: inherit; box-sizing: border-box; border: none; top: 0; left: 0; color: inherit; -webkit-text-fill-color: transparent;")
+                    v.prop_str("value", value)
+                    v.on_input(.Type(field))
+                }
+                v.pre { v =>
+                    v.class("json-code-editor-highlight")
+                    v.attr("aria-hidden", "true")
+                    v.attr("style", "line-height: inherit; position: relative; padding: 0; width: 100%; margin: 0; pointer-events: none; box-sizing: border-box; font-family: inherit;")
+                    for (kind, text) in json_tokens(value) {
+                        if kind.is_empty() {
+                            v.text(text)
+                        } else {
+                            leaf(mut v, "span", "yace-tok yace-tok--$kind", text)
+                        }
+                    }
+                }
+                v.pre { v =>
+                    v.class("json-code-editor-lines")
+                    v.attr("aria-hidden", "true")
+                    v.attr("style", "line-height: inherit; position: absolute; width: 1ch; height: 100%; padding: inherit; padding-left: 0; padding-right: 0; margin: 0; top: 0; left: 0; pointer-events: none; box-sizing: border-box; font-family: inherit; opacity: .3; text-align: right;")
+                    v.text(line_numbers(value))
+                }
+            }
+        }
     }
 }
 
@@ -867,6 +908,9 @@ priv fn special_part(s: State, name: str, mut v: web.View<Msg>) {
                 }
             }
         }
+        "pass-domains" => {
+            pass_domains_note(s, mut v)
+        }
         "epay-reminder" => {
             v.div { v =>
                 v.class(ALERT_PLAIN)
@@ -1085,6 +1129,186 @@ priv fn special_part(s: State, name: str, mut v: web.View<Msg>) {
     }
 }
 
+/// Says whether the main passkey domain fits this address.
+priv fn pass_domains_note(s: State, mut v: web.View<Msg>) {
+    let fits = s.domain_fits()
+    v.div { v =>
+        v.class(if fits { PASS_NOTE } else { PASS_WARN })
+        v.attr("data-slot", "alert")
+        v.attr("role", "status")
+        v.div { v =>
+            v.class(PASS_NOTE_TEXT)
+            v.attr("data-slot", "alert-description")
+            leaf(mut v, "span", "", if s.shown_domain().is_empty() { "Set the website where users will use their Passkeys." } else if fits { "New Passkeys use the primary domain. Compatible domains keep existing Passkeys working." } else { "This domain does not match the current website. Passkeys may not work here." })
+            v.button { v =>
+                v.class(PASS_WHY)
+                v.attr("type", "button")
+                v.attr("data-slot", "dialog-trigger")
+                v.on_click(.PassHelp)
+                v.text("Why set this?")
+            }
+        }
+    }
+}
+
+pub fn draw_pass_help(s: State, mut v: web.View<Msg>) {
+    let (offered, known) = s.offered_domain()
+    let able = s.can_hold_passkeys()
+    v.div { v =>
+        v.class(OVERLAY_DIALOG)
+        if true { v.attr("data-open", "") }
+        v.attr("role", "presentation")
+        v.attr("data-slot", "dialog-overlay")
+        v.on_click(.CloseDialog)
+    }
+    v.div { v =>
+        v.class(DIALOG_STEPS)
+        if true { v.attr("data-open", "") }
+        v.attr("role", "dialog")
+        v.attr("aria-modal", "true")
+        v.attr("aria-label", "How to set up Passkey domains")
+        v.attr("tabindex", "-1")
+        v.attr("data-slot", "dialog-content")
+        v.attr("style", "--dialog-content-height: auto;")
+        dialog_head("", "How to set up Passkey domains", "New Passkeys use the primary domain. Compatible domains keep existing Passkeys working.", mut v)
+        box(mut v, "-mx-1 min-h-0 overflow-x-hidden overflow-y-auto overscroll-contain h-[var(--dialog-content-height)]") { v =>
+            box(mut v, PASS_BODY) { v =>
+                v.el("dl") { v =>
+                    v.class("grid gap-4")
+                    box(mut v, "") { v =>
+                        leaf(mut v, "dt", "font-medium", "Primary Passkey domain")
+                        leaf(mut v, "dd", "text-muted-foreground mt-1", "New Passkeys use this domain. Enter a domain without https://, a port or a path. An empty field uses the system website address.")
+                    }
+                    box(mut v, "") { v =>
+                        leaf(mut v, "dt", "font-medium", "Compatible Passkey domains")
+                        leaf(mut v, "dd", "text-muted-foreground mt-1", "Keep the domains used by existing Passkeys, one per line. If the primary domain changed from www.example.com to example.com, enter www.example.com here.")
+                    }
+                }
+                box(mut v, "bg-muted space-y-2 rounded-lg p-3 break-all") { v =>
+                    leaf(mut v, "p", "", "Current site: ${s.origin}")
+                    if !known {
+                        leaf(mut v, "p", "font-medium", "For this website, you can enter: $offered")
+                    }
+                    if !s.site.passkey_rp_id.is_empty() {
+                        leaf(mut v, "p", "text-muted-foreground", "The system currently uses: ${s.site.passkey_rp_id}")
+                    }
+                }
+                leaf(mut v, "p", "", "A Passkey created for www.example.com cannot be used on example.com. Keep the old website available so users can still verify there.")
+                leaf(mut v, "p", "", "When the primary domain changes, the previous domain is automatically kept in the compatible domains list.")
+                if !able {
+                    leaf(mut v, "p", "", "Use an HTTPS domain (or localhost for development) to configure Passkey.")
+                }
+                leaf(mut v, "p", "text-muted-foreground", "Review the compatible domains and allowed websites, then save changes on the settings page.")
+            }
+        }
+        v.div { v =>
+            v.class(DIALOG_BAR)
+            v.attr("data-slot", "dialog-footer")
+            v.button { v =>
+                v.class(BTN_OUTLINE)
+                v.attr("type", "button")
+                v.attr("data-slot", "button")
+                v.on_click(.CloseDialog)
+                v.text("Close")
+            }
+            v.button { v =>
+                v.class(BTN_PRIMARY)
+                v.attr("type", "button")
+                v.attr("data-slot", "button")
+                v.disabled(!able)
+                v.on_click(.FillPassDomain)
+                v.text(if known { "Keep existing domain" } else { "Fill in this website" })
+            }
+        }
+        v.button { v =>
+            v.class(DIALOG_X)
+            v.attr("type", "button")
+            v.attr("data-slot", "dialog-close")
+            v.on_click(.CloseDialog)
+            icon(mut v, "close", "24", "")
+            leaf(mut v, "span", "sr-only", "Close")
+        }
+    }
+}
+
+pub fn draw_domain_change(s: State, mut v: web.View<Msg>) {
+    let c = s.pass.change
+    let ends = !c.removed_rp_ids.is_empty()
+    let title = if ends { "Remove compatible Passkey domains?" } else { "Change the Passkey domain?" }
+    v.div { v =>
+        v.class(OVERLAY_DIALOG)
+        if true { v.attr("data-open", "") }
+        v.attr("role", "presentation")
+        v.attr("data-slot", "alert-dialog-overlay")
+        v.on_click(.CloseDialog)
+    }
+    v.div { v =>
+        v.class(DIALOG)
+        if true { v.attr("data-open", "") }
+        v.attr("role", "alertdialog")
+        v.attr("aria-modal", "true")
+        v.attr("aria-label", title)
+        v.attr("tabindex", "-1")
+        v.attr("data-slot", "alert-dialog-content")
+        v.attr("data-size", "default")
+        v.div { v =>
+            v.class(DIALOG_HEAD)
+            v.attr("data-slot", "alert-dialog-header")
+            v.h2 { v =>
+                v.class(DIALOG_TITLE)
+                v.attr("data-slot", "alert-dialog-title")
+                v.text(title)
+            }
+            v.div { v =>
+                v.class(DIALOG_TEXT)
+                v.attr("data-slot", "alert-dialog-description")
+                v.text(if ends { "Passkeys for removed domains will stop working. Confirm only if affected users can sign in another way." } else { "New Passkeys will use the new primary domain. The previous domain will be kept so existing Passkeys can still verify." })
+            }
+        }
+        box(mut v, "space-y-2 text-sm break-all") { v =>
+            if !s.pass.notice.is_empty() {
+                v.div { v =>
+                    v.class(ALERT_PLAIN)
+                    v.attr("data-slot", "alert")
+                    v.attr("role", "alert")
+                    v.div { v =>
+                        v.class(ALERT_TEXT)
+                        v.attr("data-slot", "alert-description")
+                        v.text(s.pass.notice)
+                    }
+                }
+            }
+            if ends {
+                leaf(mut v, "p", "", joined(c.removed_rp_ids, ", "))
+                leaf(mut v, "p", "", "Passkeys known to use removed domains: ${c.affected_credentials}")
+                leaf(mut v, "p", "", "Passkeys with an unknown domain that may be affected: ${c.unknown_credentials}")
+            }
+            leaf(mut v, "p", "", "Current domain: ${if c.previous_rp_id.is_empty() { s.tr("Unknown") } else { c.previous_rp_id.clone() }}")
+            leaf(mut v, "p", "", "New domain: ${if c.effective_rp_id.is_empty() { s.tr("Automatic from system website address") } else { c.effective_rp_id.clone() }}")
+        }
+        v.div { v =>
+            v.class(DIALOG_FOOT)
+            v.attr("data-slot", "alert-dialog-footer")
+            v.button { v =>
+                v.class(BTN_OUTLINE)
+                v.attr("type", "button")
+                v.attr("data-slot", "alert-dialog-cancel")
+                v.on_click(.CloseDialog)
+                v.text("Cancel")
+            }
+            v.button { v =>
+                v.class(if ends { BTN_DANGER } else { BTN_PRIMARY })
+                v.attr("type", "button")
+                v.attr("id", "confirm-delete")
+                v.attr("data-slot", "button")
+                v.disabled(s.busy)
+                v.on_click(.ConfirmDelete)
+                v.text(if ends { "Remove domains" } else { "Change domain" })
+            }
+        }
+    }
+}
+
 priv fn compliance_part(s: State, mut v: web.View<Msg>) {
     if s.option_text(0) == "true" {
         v.div { v =>
@@ -1099,7 +1323,7 @@ priv fn compliance_part(s: State, mut v: web.View<Msg>) {
             v.div { v =>
                 v.class(ALERT_TEXT)
                 v.attr("data-slot", "alert-description")
-                v.text("Redemption codes are unlocked.")
+                v.text(s.tr("Confirmed at {{time}} by user #{{userId}}").replace("{{time}}", if s.agreed_at == 0 { "-" } else { clock_text(s, s.agreed_at, "%-m/%-d/%Y, %-I:%M:%S %p") }).replace("{{userId}}", s.agreed_by))
             }
         }
     } else {

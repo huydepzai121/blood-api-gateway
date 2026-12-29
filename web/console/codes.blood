@@ -65,9 +65,6 @@ pub fn draw_codes(s: State, mut v: web.View<Msg>) {
                     box(mut v, "flex flex-col h-full min-h-0") { v =>
                         box(mut v, TABLE_SCROLL) { v =>
                             code_table(s, mut v)
-                            if s.codes.is_empty() {
-                                list_note(s, "No Redemption Codes Found", "No redemption codes available. Create your first redemption code to get started.", mut v)
-                            }
                         }
                     }
                 }
@@ -150,6 +147,9 @@ priv fn code_table(s: State, mut v: web.View<Msg>) {
         v.tbody { v =>
             v.class("[&>tr]:h-15 [&_tr:last-child]:border-0")
             v.attr("data-slot", "table-body")
+            if s.codes.is_empty() {
+                table_note(s, "No Redemption Codes Found", "No redemption codes available. Create your first redemption code to get started.", mut v)
+            }
             for c in s.codes {
                 code_row(s, c, mut v)
             }

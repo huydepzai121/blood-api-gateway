@@ -1,0 +1,7 @@
+/// Runs one hook of a plugin from the command line, to compare with Node.
+Package {
+    name: "jsrun"
+    src: "."
+    entry: "jsrun.main"
+    deps: [Dep { name: "js", caps: [] }]
+}

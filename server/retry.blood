@@ -21,7 +21,7 @@ priv struct Beat { conn: http.ConnId, meta: http.RequestMeta, minor: u8, every_n
 priv const MAX_FAILURE_BYTES: u64 = 65_536
 
 pub layer PipeLane.Retry(flights: std.sync.Shared<std.sync.Mutex<Map<u64, Flight>>>): http.PipeLane
-    needs { http.PipeLane, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    needs { http.PipeLane, http.HostLookup, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio }
 {
     let held: std.sync.Shared<std.sync.Mutex<Map<u64, Held>>> = std.sync.Shared.new_mutex<Map<u64, Held>>(Map.new())
     let beats: std.sync.Shared<std.sync.Mutex<Map<u64, Beat>>> = std.sync.Shared.new_mutex<Map<u64, Beat>>(Map.new())
@@ -148,7 +148,7 @@ priv fn keeps_back(flights: std.sync.Shared<std.sync.Mutex<Map<u64, Flight>>>, i
     std.sync.Shared.with_mutex(flights, { mut all =>
         let back = false
         let _ = all.modify(id, { mut f =>
-            back = f.is_test || f.errand.is_some() || (f.may_go_on() && code_in(f.retry_on, status))
+            back = f.is_test || f.errand.is_some() || (match f.through { .Some(t) => !t.is_fine(status), .None => false }) || (f.may_go_on() && code_in(f.retry_on, status))
             if !back {
                 // This reply is final, so the request is not needed again.
                 f.body = []
@@ -169,7 +169,7 @@ priv fn read_on(reactor_id: u64, mut poll: std.sys.Poller, conn: http.ConnId, no
 
 /// Sends a failed request to its next channel, or gives the caller what was kept back.
 priv fn decide(flights: std.sync.Shared<std.sync.Mutex<Map<u64, Flight>>>, reactor_id: u64, move h: Held, mut out: Vec<http.PipeAction>)
-    needs { http.PipeLane, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    needs { http.PipeLane, http.HostLookup, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio }
 {
     let id = h.meta.request_id
     let flight = std.sync.Shared.with_mutex(flights, { mut all => all.remove(id) })
@@ -181,6 +181,7 @@ priv fn decide(flights: std.sync.Shared<std.sync.Mutex<Map<u64, Flight>>>, react
         if f.errand is .Some(_) {
             let let_go = std.mem.replace(mut f.errand, .None)
             let .Some(e) = move let_go else { return }
+            e.mark = headers.get("x-signature") ?? ""
             let next = e.go_on(status, text) catch { why => {
                 std.sys.Stdio.eprintln("request ${f.request_id} failed: $why")
                 Next.Done(json_reply(500, "{\"message\":\"Please try again later.\",\"message_key\":\"Please try again later.\",\"success\":false}"))
@@ -204,6 +205,25 @@ priv fn decide(flights: std.sync.Shared<std.sync.Mutex<Map<u64, Flight>>>, react
                     }
                 },
             }
+        } else if f.through is .Some(t) {
+            // The file is elsewhere: go there, if the settings let us.
+            if http.is_redirect(status) && f.hops < 5 {
+                let to = headers.get("location") ?? ""
+                if to.starts_with("https://") || to.starts_with("http://") {
+                    if outside_call(to) is .Ok(onward) {
+                        f.hops += 1
+                        std.sync.Shared.with_mutex(flights, { mut all => all.insert(id, move f) })
+                        if http.PipeLane.enqueue(reactor_id, h.conn, h.meta, move onward, http.FlightId.new(id), h.head_only, h.minor) { return }
+                        out.push(.Abort { conn: h.conn })
+                        return
+                    }
+                }
+            }
+            let r = t.problem(status)
+            status = r.status
+            body = std.bytes.of_str(std.text.from_utf8_lossy(r.body.as_bytes())).clone()
+            headers = http.ClientHeaders.new()
+            let _ = try headers.set("Content-Type", r.content_type)
         } else if f.is_test {
             let ms = std.num.max(((std.sys.Clock.now() - f.started_ns) / 1_000_000).to_i64(), 1)
             body = std.bytes.of_str(judge(f, status, text, ms)).clone()

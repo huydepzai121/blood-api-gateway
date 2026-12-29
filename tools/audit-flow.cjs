@@ -56,7 +56,7 @@ const call = async (method, path, body, token, headers = {}) => (await fetch(bas
   await page.goto(base + '/sign-in'); await page.fill('input[name=username]', root); await page.fill('input[name=password]', rootPassword);
   await page.click('button[type=submit]'); await page.waitForURL(/dashboard/);
   await page.goto(base + '/usage-logs/audit');
-  const rows = page.locator('tbody tr');
+  const rows = page.locator('tbody tr:not(:has([data-slot=empty]))');
   await rows.first().waitFor();
   const settled = async (what, test) => { for (let i = 0; i < 30; i++) { if (await test()) return ok(what, true); await page.waitForTimeout(150); } ok(what, false, (await rows.allInnerTexts()).slice(0, 2)); };
   await page.getByText('Expand', { exact: true }).click(); await page.getByPlaceholder('Username').fill(name);

@@ -1,0 +1,538 @@
+/// Task plugins: JavaScript that knows the task format of one provider. New API's own come with the program, in `plugins/`; a super
+/// administrator can add others, or newer versions of these, which are kept in the database and take the place of the built-in ones.
+namespace server
+
+/// A plugin as it is used now.
+pub struct Gear {
+    pub key: str, pub name: str, pub version: str, pub author: str,
+    /// Its description in the form of the original.
+    pub meta: str,
+    /// Whether it is an upload, and the row it is kept in.
+    pub custom: bool, pub row: i64,
+}
+
+@derive(sql.Row)
+priv struct GearRow { id: i64, key: str, version: str, meta: str }
+
+/// One version that was uploaded.
+@derive(sql.Row)
+priv struct PluginRow {
+    id: i64, key: str, version: str, source: str, source_hash: str, icon: str, enabled: bool, active: bool, created_at: i64, remark: str, meta: str, hooks: str,
+}
+
+priv const PLUGIN_COLUMNS: str = "id, key, version, source, source_hash, icon, enabled, active, created_at, remark, meta, hooks"
+priv const DISABLED_KEYS: str = "TaskPluginDisabledFactoryKeys"
+priv const MOST_SOURCE: u64 = 8_388_608
+priv const PLUGIN_MISSING: str = "task plugin not found"
+priv const IN_USE: str = "task plugin is still in use"
+
+/// What a plugin may do to requests on their way, in the order it happens.
+priv const STAGES: [str; 6] = ["ingress", "request", "outbound", "egress", "reply", "report"]
+
+/// Paths of the gateway itself, which a plugin's own address must not hide.
+priv const TAKEN_KEYS: [str; 22] = ["api", "v1", "v1beta", "v1beta1", "v2", "pg", "mj", "suno", "assets", "static", "dashboard", "console", "setup", "login", "register", "oauth", "pricing", "about", "rankings", "task-plugins", "favicon.ico", "logo.png"]
+
+// ── Reading a plugin ─────────────────────────────────────────────────────────
+
+/// A plugin that was read and may be used.
+pub struct ReadPlugin { key: str, version: str, meta: str, hooks: str }
+
+/// A field as it stands, or `null`.
+pub fn field_raw(json: str, name: str) -> str {
+    let c = std.json.Cursor.new(std.bytes.of_str(json))
+    let .Some(v) = (c.opt_field(name) ?? .None) else { return "null" }
+    std.text.from_utf8_lossy(v.raw() ?? return "null")
+}
+
+pub fn field_text(json: str, name: str) -> str {
+    let c = std.json.Cursor.new(std.bytes.of_str(json))
+    let .Some(v) = (c.opt_field(name) ?? .None) else { return "" }
+    v.as_str() ?? ""
+}
+
+/// The texts of a list; what is not a text is left out.
+pub fn field_texts(json: str, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let c = std.json.Cursor.new(std.bytes.of_str(json))
+    let .Some(walk) = (c.opt_field(name) ?? .None) else { return out }
+    while true {
+        let next = walk.next_elem() ?? return out
+        let .Some(v) = next else { return out }
+        out.push(v.as_str() ?? "")
+    }
+    out
+}
+
+/// The parts of a list, each as it stands.
+pub fn field_items(json: str, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let c = std.json.Cursor.new(std.bytes.of_str(json))
+    let .Some(walk) = (c.opt_field(name) ?? .None) else { return out }
+    while true {
+        let next = walk.next_elem() ?? return out
+        let .Some(v) = next else { return out }
+        out.push(std.text.from_utf8_lossy(v.raw() ?? return out))
+    }
+    out
+}
+
+pub fn has_field(json: str, name: str) -> bool { (std.json.Cursor.new(std.bytes.of_str(json)).opt_field(name) ?? .None) is .Some(_) }
+
+priv fn is_kind(raw: str, open: str) -> bool { raw.starts_with(open) }
+
+/// The parts of a version: three numbers, with something behind `-` or `+` perhaps.
+pub fn is_semver(text: str) -> bool {
+    let core = (text.split("+")[0]).split("-")[0].clone()
+    let parts = core.split(".")
+    if parts.len() != 3 { return false }
+    for p in parts {
+        if p.is_empty() || (p.len() > 1 && p.starts_with("0")) { return false }
+        for b in std.bytes.of_str(p) { if b < 48 || b > 57 { return false } }
+    }
+    for b in std.bytes.of_str(text) { if !((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 43 || b == 46) { return false } }
+    !text.ends_with("-") && !text.ends_with("+")
+}
+
+priv fn is_key(text: str) -> bool {
+    let first = true
+    for b in std.bytes.of_str(text) {
+        let plain = (b >= 48 && b <= 57) || (b >= 97 && b <= 122)
+        if !plain && (first || (b != 95 && b != 45)) { return false }
+        first = false
+    }
+    !first
+}
+
+/// The description of a plugin in the form of the original, which gives fields that are not there a value too.
+priv fn tidy_meta(raw: str) -> str fails { std.json.Bad } {
+    let c = raw.clone()
+    let parts: Vec<str> = []
+    let name = field_raw(c, "name")
+    if is_kind(name, "{") {
+        let n = std.json.Cursor.new(std.bytes.of_str(name))
+        let en = field_text(name, "en")
+        if en.is_empty() { if n.next_field()? is .Some(f) { en = field_text(name, f.key_str()?) } }
+        parts.push("\"name\":${jstr(en)},\"name_i18n\":$name")
+    } else { parts.push("\"name\":$name") }
+    let walk = std.json.Cursor.new(std.bytes.of_str(raw))
+    while walk.next_field()? is .Some(f) {
+        let k = f.key_str()?
+        if k == "name" || k == "auth" { continue }
+        if k == "protocols" || k == "routes" {
+            let list: Vec<str> = []
+            for one in field_items(c, k) {
+                if k == "protocols" { list.push(if is_kind(one, "\"") { "{\"name\":$one}" } else { one.clone() }); continue }
+                let bare = has_field(one, "taskIdParam") || !field_text(one, "path").contains("/:task_id")
+                list.push(if bare { one.clone() } else { "${one[0..one.len() - 1]},\"taskIdParam\":\"task_id\"}" })
+            }
+            parts.push("${jstr(k)}:${jlist(list)}")
+            continue
+        }
+        parts.push("${jstr(k)}:${field_raw(c, k)}")
+    }
+    for (k, v) in [("submitResponseTypes", "[\"json\"]"), ("models", "null"), ("fetchMode", "\"\""), ("allowedHosts", "null"), ("routes", "null"), ("protocols", "null")] { if !has_field(c, k) { parts.push("\"$k\":$v") } }
+    let auth = field_raw(c, "auth")
+    parts.push("\"auth\":${if is_kind(auth, "{") { auth } else if is_kind(auth, "\"") { "{\"type\":$auth}" } else { "{\"type\":\"\"}" }}")
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// Runs the top of a plugin and checks what it says about itself.
+pub fn read_plugin(source: str, now: i64) -> Result<ReadPlugin, str> {
+    let loaded = try js.Plugin.load(source, now)
+    let p = match move loaded { .Ok(p) => p, .Err(e) => return .Err(e.message.clone()) }
+    let raw = p.export_json("meta") ?? return .Err("plugin meta must be an object")
+    if !is_kind(raw, "{") { return .Err("plugin meta must be an object") }
+    let meta = tidy_meta(raw) ?? return .Err("plugin meta must be an object")
+    let c = meta.clone()
+    let key = field_text(c, "key")
+    let version = field_text(c, "version")
+    if field_raw(c, "apiVersion") != "1" { return .Err("unsupported plugin apiVersion ${field_raw(c, "apiVersion").replace("null", "0")}") }
+    if key.trim().is_empty() || field_text(c, "name").trim().is_empty() || version.trim().is_empty() { return .Err("plugin meta key, name, and version are required") }
+    if key.len() > 30 { return .Err("plugin meta key must not exceed 30 characters") }
+    if !is_key(key) { return .Err("plugin meta key must match ^[a-z0-9][a-z0-9_-]*$$") }
+    for t in TAKEN_KEYS { if t == key { return .Err("plugin meta key \"$key\" is a reserved path segment") } }
+    if !is_semver(version) { return .Err("plugin meta version must be semver") }
+    if field_text(field_raw(c, "author"), "name").trim().is_empty() { return .Err("plugin meta author name is required") }
+    let mode = field_text(c, "fetchMode")
+    let stages: Vec<str> = []
+    for s in STAGES { if p.has(s) { stages.push(jstr(s)) } }
+    let provides = !field_items(c, "relay").is_empty()
+    let models = field_texts(c, "models")
+    if (!mode.is_empty() || (stages.is_empty() && !provides)) && mode != "per_task" && mode != "batch" { return .Err("plugin meta fetchMode must be per_task or batch") }
+    if !mode.is_empty() {
+        if models.is_empty() { return .Err("plugin meta models must contain at least one model") }
+        let seen: Vec<str> = []
+        for m in models {
+            if m.trim().is_empty() || m.trim() != m { return .Err("plugin meta models must contain non-empty canonical names") }
+            let small = m.lower()
+            if seen.contains(small) { return .Err("plugin meta models must be unique case-insensitively") }
+            seen.push(small)
+        }
+        let needed: Vec<str> = ["buildSubmitRequest", "parseSubmitResponse"]
+        for h in if mode == "batch" { ["buildBatchQueryRequest", "parseBatchResult"] } else { ["buildQueryRequest", "parseTaskResult"] } { needed.push(h.clone()) }
+        for claim in field_items(c, "protocols") {
+            let name = if is_kind(claim, "{") { field_text(claim, "name") } else { std.json.decode<str>(claim) ?? "" }
+            match name {
+                "openai_video" => for h in ["protocols.openai_video.decodeRequest", "protocols.openai_video.render", "listArtifacts", "buildContentRequest"] { needed.push(h.clone()) },
+                "openai_image" => for h in ["protocols.openai_image.decodeRequest", "protocols.openai_image.render"] { needed.push(h.clone()) },
+                "openai_responses" => needed.push("protocols.openai_responses.decodeRequest"),
+                _ => return .Err("plugin meta protocol \"$name\" is unknown"),
+            }
+        }
+        for route in field_items(c, "routes") {
+            let r = route.clone()
+            if !field_text(r, "path").starts_with("/") || field_text(r, "method").is_empty() { return .Err("plugin meta routes must have a method and an absolute path") }
+            for k in ["decode", "render"] { let h = field_text(r, k); if !h.is_empty() { needed.push("native.$h") } }
+        }
+        for h in needed { if !p.has(h) { return .Err("plugin must export $h") } }
+    }
+    for t in field_items(c, "channelTypes") {
+        let n = std.num.parse_i64(t) ?? 0
+        if n <= 0 { return .Err("plugin meta channelTypes must contain positive channel types") }
+        if n == 61 { return .Err("plugin meta channelTypes must not contain the task plugin channel type") }
+        if n == 60 { return .Err("plugin meta channelTypes must not contain the New API channel type; bind the plugin through task_extend_plugin_keys instead") }
+    }
+    .Ok(ReadPlugin { key, version, meta, hooks: jlist(stages) })
+}
+
+/// Reads the plugins that came with the program into the database, where requests find them.
+pub fn keep_builtins(dir: str) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    let now = now_s()
+    let _ = sql"DELETE FROM builtin_plugins".exec()?
+    let found = std.sys.Fs.list(dir) ?? []
+    if found.is_empty() { std.sys.Stdio.eprintln("no plugins in $dir; PLUGINS_DIR names another place") }
+    for e in found {
+        let source = std.sys.Fs.read_text("$dir/${e.name}/plugin.js") ?? continue
+        let picture = ""
+        if (try std.sys.Fs.read("$dir/${e.name}/icon.svg")).ok() is .Some(b) { picture = "data:image/svg+xml;base64,${std.enc.base64_str(b, .Standard)}" }
+        match read_plugin(source, now) {
+            .Ok(p) => { let _ = sql"INSERT OR REPLACE INTO builtin_plugins(key, version, source, source_hash, icon, meta, hooks) VALUES(${p.key}, ${p.version}, $source, ${digest(source)}, $picture, ${p.meta}, ${p.hooks})".exec()? }
+            .Err(why) => std.sys.Stdio.eprintln("plugin ${e.name} was left out: $why"),
+        }
+    }
+}
+
+// ── Which plugins are used ───────────────────────────────────────────────────
+
+priv fn off_keys() -> Vec<str> needs { sql.Db } { std.json.decode<Vec<str>>(option_value(DISABLED_KEYS, "[]")) ?? [] }
+
+pub fn plugins_on() -> bool needs { sql.Db } { setting_on("TaskPluginEnabled") }
+
+/// The plugins for tasks that are in use, by key.
+pub fn gears() -> Vec<Gear> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Gear> = []
+    if !plugins_on() { return out }
+    let off = off_keys()
+    let own = sql"SELECT id, key, version, meta FROM task_plugins WHERE active AND enabled ORDER BY key".query_as<GearRow>()?
+    let rows = sql"SELECT 0 AS id, key, version, meta FROM builtin_plugins ORDER BY key".query_as<GearRow>()?
+    for r in rows {
+        let taken = false
+        for o in own { if o.key == r.key { taken = true } }
+        if !taken && !off.contains(r.key) { if gear_of(r) is .Some(g) { out.push(g) } }
+    }
+    for o in own { if gear_of(o) is .Some(g) { out.push(g) } }
+    out.sort_by { a, b => a.key.cmp(b.key) }
+    out
+}
+
+priv fn gear_of(r: GearRow) -> Option<Gear> {
+    let c = r.meta.clone()
+    if field_text(c, "fetchMode").is_empty() { return .None }
+    .Some(Gear { key: r.key.clone(), name: field_text(c, "name"), version: r.version.clone(), author: field_raw(c, "author"), meta: r.meta.clone(), custom: r.id > 0, row: r.id })
+}
+
+pub fn Gear.same(g: Gear) -> Gear { Gear { key: g.key.clone(), name: g.name.clone(), version: g.version.clone(), author: g.author.clone(), meta: g.meta.clone(), custom: g.custom, row: g.row } }
+
+pub fn gear(key: str) -> Option<Gear> needs { sql.Db } fails { sql.Error } {
+    for g in gears()? { if g.key == key { return .Some(g.same()) } }
+    .None
+}
+
+/// Whether tasks of a channel of this type are the plugin's.
+pub fn Gear.serves(g: Gear, c: Channel) -> bool {
+    if c.kind == 61 || c.kind == 60 { return c.plugin == g.key }
+    field_items(g.meta, "channelTypes").contains("${c.kind}")
+}
+
+pub fn Gear.speaks(g: Gear, protocol: str) -> bool {
+    for p in field_items(g.meta, "protocols") { if p == jstr(protocol) || (p.starts_with("{") && field_text(p, "name") == protocol) { return true } }
+    false
+}
+
+/// The plugin ready to run.
+pub fn Gear.start(g: Gear) -> Result<js.Plugin, str> needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let found: Option<str> = if g.custom { sql"SELECT source FROM task_plugins WHERE id = ${g.row}".scalar_opt<str>() ?? .None } else { sql"SELECT source FROM builtin_plugins WHERE key = ${g.key}".scalar_opt<str>() ?? .None }
+    let .Some(source) = found else { return .Err(PLUGIN_MISSING) }
+    match try js.Plugin.load(source, now_s()) {
+        .Ok(p) => { p.machine.seed = random_text(24); .Ok(p) }
+        .Err(e) => .Err(e.message.clone()),
+    }
+}
+
+// ── The page of the console ──────────────────────────────────────────────────
+
+/// Channels bound to a plugin by its key, and tasks of it that have not ended.
+priv fn usage_of(key: str) -> (Vec<str>, i64) needs { sql.Db } fails { sql.Error } {
+    let list: Vec<str> = []
+    for c in all_channels()? { if (c.kind == 60 || c.kind == 61) && c.status == CHANNEL_ENABLED && c.plugin == key { list.push("{\"id\":${c.id},\"name\":${jstr(c.name)},\"type\":${c.kind}}") } }
+    (list, sql"SELECT count(*) FROM tasks WHERE platform = $key AND status NOT IN ('SUCCESS', 'FAILURE')".scalar<i64>()?)
+}
+
+priv fn parts_json(meta: str, hooks: str) -> str {
+    let c = meta.clone()
+    "\"task\":${!field_text(c, "fetchMode").is_empty()},\"provider\":${!field_items(c, "relay").is_empty()},\"transform\":${hooks != "[]"},\"transform_hooks\":$hooks,\"login\":false,\"refresh\":false"
+}
+
+@derive(sql.Row)
+priv struct BuiltinRow { key: str, version: str, source: str, source_hash: str, icon: str, meta: str, hooks: str }
+
+priv fn builtin(key: str) -> Option<BuiltinRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT key, version, source, source_hash, icon, meta, hooks FROM builtin_plugins WHERE key = $key".query_opt<BuiltinRow>()?
+}
+
+priv fn versions_of(key: str) -> Vec<PluginRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${sql.unsafe_raw(PLUGIN_COLUMNS)} FROM task_plugins WHERE key = $key ORDER BY created_at DESC, id DESC".query_as<PluginRow>()?
+}
+
+/// The version in use, or the one asked for.
+priv fn version_of(key: str, version: str) -> Option<PluginRow> needs { sql.Db } fails { sql.Error } {
+    if version.is_empty() { return sql"SELECT ${sql.unsafe_raw(PLUGIN_COLUMNS)} FROM task_plugins WHERE key = $key AND active".query_opt<PluginRow>()? }
+    sql"SELECT ${sql.unsafe_raw(PLUGIN_COLUMNS)} FROM task_plugins WHERE key = $key AND version = $version".query_opt<PluginRow>()?
+}
+
+priv fn PluginRow.json(r: PluginRow) -> str {
+    "{\"id\":${r.id},\"key\":${jstr(r.key)},\"api_version\":1,\"version\":${jstr(r.version)},\"source\":${jstr(r.source)},\"source_hash\":${jstr(r.source_hash)},\"enabled\":${r.enabled},\"active\":${r.active},\"created_at\":${r.created_at},\"remark\":${jstr(r.remark)}}"
+}
+
+priv fn PluginRow.detail(r: PluginRow) -> str {
+    "{\"plugin\":${r.json()},\"meta\":${r.meta},\"source\":${jstr(r.source)},\"layer\":\"override\",\"has_icon\":${!r.icon.is_empty()},\"skipped_routes\":[],${parts_json(r.meta, r.hooks)}}"
+}
+
+priv fn list_plugins() -> http.Response needs { sql.Db } fails { sql.Error } {
+    let off = off_keys()
+    let own = sql"SELECT ${sql.unsafe_raw(PLUGIN_COLUMNS)} FROM task_plugins WHERE active ORDER BY key".query_as<PluginRow>()?
+    let lines: Vec<(i64, str, str)> = []
+    let rows = sql"SELECT key, version, source, source_hash, icon, meta, hooks FROM builtin_plugins ORDER BY key".query_as<BuiltinRow>()?
+    for b in rows {
+        let taken = false
+        for o in own { if o.key == b.key { taken = true } }
+        if taken { continue }
+        let on = !off.contains(b.key)
+        lines.push((std.num.parse_i64(field_raw(b.meta, "sortPriority")) ?? 0, b.key.clone(), "{\"meta\":${b.meta},\"source\":\"factory\",\"enabled\":$on,\"active\":true,\"source_hash\":${jstr(b.source_hash)},\"has_icon\":${!b.icon.is_empty()},\"remark\":\"\",\"runtime_status\":\"${if on { "registered" } else { "disabled" }}\",\"channel_count\":0,\"in_flight_count\":0,\"skipped_routes\":[],${parts_json(b.meta, b.hooks)}}"))
+    }
+    for o in own {
+        let factory = builtin(o.key)?
+        let below = factory is .Some(_)
+        let state = if o.enabled { "registered" } else if below && off.contains(o.key) { "disabled" } else { "disabled_fallback" }
+        let (channels, open): (Vec<str>, i64) = if below { let none: Vec<str> = []; (none, 0) } else { usage_of(o.key)? }
+        let more = match factory { .Some(b) => ",\"factory_meta\":${b.meta}", .None => "" }
+        lines.push((std.num.parse_i64(field_raw(o.meta, "sortPriority")) ?? 0, o.key.clone(), "{\"meta\":${o.meta},\"source\":\"${if below { "override_over_factory" } else { "override" }}\",\"enabled\":${o.enabled},\"active\":true,\"source_hash\":${jstr(o.source_hash)},\"has_icon\":${!o.icon.is_empty()},\"remark\":${jstr(o.remark)},\"runtime_status\":\"$state\"$more,\"channel_count\":${channels.len()},\"in_flight_count\":$open,\"skipped_routes\":[],${parts_json(o.meta, o.hooks)}}"))
+    }
+    lines.sort_by { a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) } }
+    let items: Vec<str> = []
+    for (_, _, text) in lines { items.push(text.clone()) }
+    ok_data(jlist(items))
+}
+
+/// Whether a picture is a PNG, or a drawing that neither runs nor loads anything.
+priv fn icon_problem(icon: str) -> str {
+    if icon.len() > 700_000 { return "plugin icon must not exceed 700000 bytes" }
+    let png = "data:image/png;base64,"
+    let svg = "data:image/svg+xml;base64,"
+    if !icon.starts_with(png) && !icon.starts_with(svg) { return "plugin icon must be data:image/png;base64,... or data:image/svg+xml;base64,..." }
+    let load = if icon.starts_with(png) { icon[png.len()..icon.len()].clone() } else { icon[svg.len()..icon.len()].clone() }
+    let bytes = (try std.enc.base64_decode_vec(std.bytes.of_str(load), .Standard)).ok() ?? return "plugin icon payload is not valid base64"
+    if icon.starts_with(png) { return if bytes.len() > 8 && bytes[1..4] == b"PNG" { "" } else { "plugin icon PNG payload is not a PNG image" } }
+    let text = std.text.from_utf8_lossy(bytes).lower()
+    if !text.contains("<svg") { return "plugin icon SVG root element must be svg" }
+    if text.contains("<!") && !text.contains("<!--") { return "plugin icon SVG must not contain a DOCTYPE or other directives" }
+    for bad in ["<script", "<foreignobject"] { if text.contains(bad) { return "plugin icon SVG must not contain ${bad[1..bad.len()]} elements" } }
+    for bad in ["javascript:", "href=\"http", "href='http", "url(http", "@import"] { if text.contains(bad) { return "plugin icon SVG must not reference scripts or external resources" } }
+    for bad in [" onload", " onclick", " onerror", " onmouse", " onfocus", " onbegin"] { if text.contains(bad) { return "plugin icon SVG must not contain event handler attributes" } }
+    ""
+}
+
+priv fn upload_plugin(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let body = std.text.from_utf8_lossy(req.body_bytes())
+    let c = body.clone()
+    let source = field_text(c, "source")
+    if source.is_empty() { return refuse("Key: 'taskPluginUploadRequest.Source' Error:Field validation for 'Source' failed on the 'required' tag") }
+    if source.len() > MOST_SOURCE { return refuse("plugin source exceeds 8 MiB") }
+    let hash = digest(source)
+    let told = field_text(c, "sourceSha256").trim().lower()
+    if !told.is_empty() && told != hash { return refuse("plugin source sha256 mismatch") }
+    let p = match read_plugin(source, now_s()) { .Ok(p) => p, .Err(why) => return refuse(why) }
+    if !field_items(p.meta, "relay").is_empty() { return refuse("Plugins that relay chat requests are not supported by this gateway yet") }
+    let icon = field_text(c, "icon").trim().clone()
+    if !icon.is_empty() { let why = icon_problem(icon); if !why.is_empty() { return refuse(why) } }
+    let on = field_raw(c, "enabled") != "false"
+    let remark = field_text(c, "remark")
+    let old = version_of(p.key, p.version)?
+    if old is .Some(o) {
+        if o.source_hash != hash { return refuse("plugin key and version already exist with different source") }
+        let kept = if icon.is_empty() { o.icon.clone() } else { icon.clone() }
+        let _ = sql"UPDATE task_plugins SET enabled = $on, remark = $remark, icon = $kept, meta = ${p.meta}, hooks = ${p.hooks} WHERE id = ${o.id}".exec()?
+    } else {
+        let first = version_of(p.key, "")? is .None
+        let _ = sql"INSERT INTO task_plugins(key, version, source, source_hash, icon, enabled, active, created_at, remark, meta, hooks) VALUES(${p.key}, ${p.version}, $source, $hash, $icon, $on, $first, ${now_s()}, $remark, ${p.meta}, ${p.hooks})".exec()?
+    }
+    match version_of(p.key, p.version)? { .Some(r) => ok_data(r.detail()), .None => refuse(PLUGIN_MISSING) }
+}
+
+priv fn show_plugin(key: str, version: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    if version_of(key, version)? is .Some(r) { return ok_data(r.detail()) }
+    if !version.is_empty() { return refuse("record not found") }
+    let .Some(b) = builtin(key)? else { return refuse(PLUGIN_MISSING) }
+    ok_data("{\"meta\":${b.meta},\"source\":${jstr(b.source)},\"layer\":\"factory\",\"has_icon\":${!b.icon.is_empty()},\"skipped_routes\":[],${parts_json(b.meta, b.hooks)}}")
+}
+
+/// `GET /api/plugin/task/:key/icon`: the picture itself, which a browser only draws.
+priv fn plugin_icon(key: str, version: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let icon = match version_of(key, version)? { .Some(r) => r.icon, .None => "" }
+    if icon.is_empty() && version.is_empty() { icon = match builtin(key)? { .Some(b) => b.icon, .None => "" } }
+    let parts = icon.split(";base64,")
+    if parts.len() != 2 { return http.Response.status(404) }
+    let bytes = (try std.enc.base64_decode_vec(std.bytes.of_str(parts[1]), .Standard)).ok() ?? return http.Response.status(404)
+    http.Response.bytes(200, bytes).with_content_type(parts[0].replace("data:", "")).with_header("Cache-Control", "private, max-age=3600")
+        .with_header("X-Content-Type-Options", "nosniff").with_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
+}
+
+priv fn in_use(channels: [str], open: i64) -> http.Response {
+    json_reply(200, "{\"success\":false,\"message\":\"$IN_USE\",\"data\":{\"channels\":${jlist(channels)},\"in_flight_count\":$open}}")
+}
+
+priv fn use_version(key: str, req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let body = std.text.from_utf8_lossy(req.body_bytes())
+    let .Some(r) = version_of(key, field_text(body, "version"))? else { return refuse("plugin version not found") }
+    let _ = sql.tx_write<i64>({ mut tx: sql.Tx =>
+        let _ = tx.exec(sql"UPDATE task_plugins SET active = 0 WHERE key = $key")?
+        tx.exec(sql"UPDATE task_plugins SET active = 1, enabled = 1 WHERE id = ${r.id}")?
+    })?
+    ok_data("{\"pricing_issues\":[]}")
+}
+
+priv fn switch_plugin(key: str, query: str, req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let body = std.text.from_utf8_lossy(req.body_bytes())
+    let on = match field_raw(body, "enabled") { "true" => true, "false" => false, _ => return refuse("enabled is required") }
+    let own = version_of(key, "")?
+    let below = builtin(key)? is .Some(_)
+    if own is .None && !below { return refuse("record not found") }
+    let stopped: i64 = 0
+    let freed: i64 = 0
+    if !on {
+        let (channels, open) = usage_of(key)?
+        let cascade = query_value(query, "cascade") == "true"
+        if (!channels.is_empty() && !cascade) || (open > 0 && query_value(query, "force") != "true") { return in_use(channels, open) }
+        if cascade {
+            freed = sql"UPDATE channels SET plugin = '' WHERE type = 60 AND status = 1 AND plugin = $key".exec()?
+            stopped = sql"UPDATE channels SET status = 2 WHERE type = 61 AND status = 1 AND plugin = $key".exec()?
+        }
+    }
+    if below {
+        let list: Vec<str> = []
+        for k in off_keys() { if k != key { list.push(k.clone()) } }
+        if !on { list.push(key.clone()) }
+        list.sort()
+        let names: Vec<str> = []
+        for k in list { names.push(jstr(k)) }
+        set_option(DISABLED_KEYS, jlist(names))?
+    }
+    if own is .Some(r) { let _ = sql"UPDATE task_plugins SET enabled = $on WHERE id = ${r.id}".exec()? }
+    ok_data("{\"plugin_enabled\":$on,\"disabled_channels\":$stopped,\"unbound_channels\":$freed${if on { ",\"pricing_issues\":[]" } else { "" }}}")
+}
+
+priv fn drop_version(key: str, version: str, force: bool) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let .Some(r) = version_of(key, version)? else { return refuse("override plugin version not found; factory plugins cannot be deleted") }
+    if r.active && builtin(key)? is .None {
+        let (channels, open) = usage_of(key)?
+        if (!channels.is_empty() || open > 0) && !force { return in_use(channels, open) }
+    }
+    let _ = sql.tx_write<i64>({ mut tx: sql.Tx =>
+        let _ = tx.exec(sql"DELETE FROM task_plugins WHERE id = ${r.id}")?
+        if r.active { let _ = tx.exec(sql"UPDATE task_plugins SET active = 1 WHERE id = (SELECT id FROM task_plugins WHERE key = $key ORDER BY created_at DESC, id DESC LIMIT 1)")? }
+        0
+    })?
+    if r.active { ok_data("{\"pricing_issues\":[]}") } else { ok_data("null") }
+}
+
+/// `POST …/dryrun`: calls one function of a plugin with the given values.
+priv fn try_plugin(key: str, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let body = std.text.from_utf8_lossy(req.body_bytes())
+    let c = body.clone()
+    let hook = field_text(c, "hook")
+    if hook.is_empty() { return refuse("Key: 'taskPluginDryRunRequest.Hook' Error:Field validation for 'Hook' failed on the 'required' tag") }
+    let own = version_of(key, "")?
+    let source = match own { .Some(r) => r.source, .None => match builtin(key)? { .Some(b) => b.source, .None => return refuse(PLUGIN_MISSING) } }
+    let member = field_text(c, "member")
+    match try js.Plugin.load(source, now_s()) {
+        .Err(e) => refuse(e.message),
+        .Ok(p) => {
+            p.machine.seed = random_text(24)
+            match try p.call(if member.is_empty() { hook } else { "$hook.$member" }, field_items(c, "args")) {
+                .Ok(out) => ok_data(if out.is_empty() { "null" } else { out }),
+                .Err(e) => refuse(e.message),
+            }
+        }
+    }
+}
+
+priv const MARKETS: str = "[{\"name\":\"Official\",\"index_url\":\"https://www.newapi.ai/api/v1/plugins/index.json\"},{\"name\":\"GitHub\",\"index_url\":\"https://raw.githubusercontent.com/QuantumNous/new-api-plugins/main/index.json\"},{\"name\":\"Community\",\"index_url\":\"https://www.newapi.ai/api/v1/community/index.json\"}]"
+
+priv fn save_markets(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let body = "{\"l\":${std.text.from_utf8_lossy(req.body_bytes())}}"
+    let out: Vec<str> = []
+    for raw in field_items(body, "l") {
+        let name = field_text(raw, "name").trim().clone()
+        let url = field_text(raw, "index_url").trim().clone()
+        if name.is_empty() { return refuse("marketplace source name is required") }
+        if (!url.starts_with("http://") && !url.starts_with("https://")) || (try http.parse_url(url)) is .Err(_) { return refuse("marketplace source index_url must be an absolute http(s) URL") }
+        out.push("{\"name\":${jstr(name)},\"index_url\":${jstr(url)}}")
+    }
+    set_option("TaskPluginMarketplaceSources", jlist(out))?
+    ok_data(jlist(out))
+}
+
+/// Everything under `/api/plugin/task`, for super administrators.
+pub fn plugin_page(req: http.Request, route: str, parts: [str], query: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    match route {
+        "GET /api/plugin/task" => return list_plugins()?,
+        "POST /api/plugin/task" | "PUT /api/plugin/task" => return upload_plugin(req)?,
+        "GET /api/plugin/task/marketplace/sources" => return ok_data(option_value("TaskPluginMarketplaceSources", MARKETS)),
+        "PUT /api/plugin/task/marketplace/sources" => return save_markets(req)?,
+        _ => {},
+    }
+    let key = if parts.len() > 4 { percent_plain(parts[4]) } else { "" }
+    let version = query_value(query, "version")
+    let method = route.split(" ")[0].clone()
+    if parts.len() == 5 && method == "GET" { return show_plugin(key, version)? }
+    if parts.len() == 6 {
+        return match "$method ${parts[5]}" {
+            "GET icon" => plugin_icon(key, version)?,
+            "GET versions" => { let list: Vec<str> = []; for r in versions_of(key)? { list.push(r.json()) }; ok_data(jlist(list)) }
+            "POST activate" => use_version(key, req)?,
+            "POST status" => switch_plugin(key, query, req)?,
+            "POST dryrun" => try_plugin(key, req)?,
+            _ => json_reply(404, "{\"error\":{\"message\":\"Invalid URL\",\"type\":\"invalid_request_error\"}}"),
+        }
+    }
+    if parts.len() >= 7 && parts[5] == "versions" && ((method == "DELETE" && parts.len() == 7) || (method == "POST" && parts.len() == 8 && parts[7] == "delete")) {
+        return drop_version(key, percent_plain(parts[6]), query_value(query, "force") == "true")?
+    }
+    json_reply(404, "{\"error\":{\"message\":\"Invalid URL\",\"type\":\"invalid_request_error\"}}")
+}
+
+test "versions and keys of plugins" {
+    assert is_semver("1.2.3") && is_semver("1.0.0-beta.1") && is_semver("1.0.0+5")
+    assert !is_semver("1.2") && !is_semver("01.2.3") && !is_semver("1.2.x") && !is_semver("1.2.3-")
+    assert is_key("my_plugin-2") && !is_key("_x") && !is_key("Ab") && !is_key("")
+}
+
+test "a plugin says what it is" {
+    let good = "export const meta = {apiVersion: 1, key: 'demo', name: {en: 'Demo', zh: 'D'}, version: '1.0.0', author: {name: 'x'}, models: ['m'], fetchMode: 'per_task', auth: 'none'};\nexport function buildSubmitRequest() {}\nexport function parseSubmitResponse() {}\nexport function buildQueryRequest() {}\nexport function parseTaskResult() {}\n"
+    match read_plugin(good, 0) {
+        .Ok(p) => { assert p.key == "demo"; assert p.meta.starts_with("{\"name\":\"Demo\",\"name_i18n\":{"); assert p.meta.contains("\"auth\":{\"type\":\"none\"}"); assert p.hooks == "[]" }
+        .Err(_) => { assert false }
+    }
+    match read_plugin(good.replace("export function parseTaskResult() {}", ""), 0) { .Err(why) => { assert why == "plugin must export parseTaskResult" }, .Ok(_) => { assert false } }
+    match read_plugin(good.replace("'demo'", "'api'"), 0) { .Err(why) => { assert why == "plugin meta key \"api\" is a reserved path segment" }, .Ok(_) => { assert false } }
+}

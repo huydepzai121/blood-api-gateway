@@ -1,0 +1,687 @@
+/// Passkeys (WebAuthn level 2): registering one, signing in with it, and using it to confirm a sensitive change.
+/// Only what a browser signs is trusted: the challenge, the website it was signed on, and that the person was checked.
+/// Who made the authenticator is not asked for, so statements about it are not looked at.
+namespace server
+
+priv const CEREMONY_SECONDS: i64 = 120
+priv const NOT_HERE: str = "This Passkey domain is not available on this website. Use its original website or another verification method."
+priv const BAD_DOMAIN: str = "Invalid Passkey domain. Enter a domain without a scheme, port, path or wildcard."
+priv const NO_PASSKEY: str = "No Passkey is registered."
+priv const PASSKEYS_OFF: str = "Passkey authentication is disabled."
+
+@derive(sql.Row)
+priv struct Passkey {
+    user_id: i64, credential_id: str, public_key: str, rp_id: str, sign_count: i64, backup_eligible: i64,
+    transports: str, last_used_at: i64,
+}
+
+priv fn Passkey.of(user: i64) -> Option<Passkey> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT user_id, credential_id, public_key, rp_id, sign_count, backup_eligible, transports, last_used_at FROM passkeys WHERE user_id = $user".query_opt<Passkey>()?
+}
+
+pub fn has_passkey(user: i64) -> bool needs { sql.Db } fails { sql.Error } { Passkey.of(user)? is .Some(_) }
+
+priv fn b64(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+
+priv fn from_b64(text: str) -> Option<Vec<u8>> {
+    let bare = text.clone()
+    while bare.ends_with("=") { bare = bare[0..bare.len() - 1].clone() }
+    (try std.enc.base64_decode_vec(std.bytes.of_str(bare), .UrlNoPad)).ok()
+}
+
+// ── Websites and domains ─────────────────────────────────────────────────────
+
+/// `https://example.com:8443` as a browser writes it: small letters, no usual port, no path. Empty if it is no web address.
+priv fn origin_of(address: str) -> str {
+    let text = address.trim().lower()
+    let scheme = if text.starts_with("https://") { "https://" } else if text.starts_with("http://") { "http://" } else { return "" }
+    let rest = text[scheme.len()..text.len()].clone()
+    for mark in ["/", "?", "#"] { if (try rest.find(mark)).ok() is .Some(at) { rest = rest[0..at].clone() } }
+    if rest.is_empty() || rest.contains("@") { return "" }
+    let usual = if scheme == "https://" { ":443" } else { ":80" }
+    if rest.ends_with(usual) { rest = rest[0..rest.len() - usual.len()].clone() }
+    "$scheme$rest"
+}
+
+/// The name in a web address or in `name:port`.
+priv fn bare_host(address: str) -> str {
+    let origin = origin_of(address)
+    let host = if origin.is_empty() { address.trim().clone() } else { origin.split("://")[1].clone() }
+    if host.starts_with("[") { return host }
+    match (try host.find(":")).ok() { .Some(at) => host[0..at].clone(), .None => host }
+}
+
+/// The entries of a list split by commas or lines, each once.
+priv fn listed(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in text.replace("\r", "\n").replace("\n", ",").split(",") {
+        let one = part.trim().clone()
+        if !one.is_empty() && !out.contains(one) { out.push(one) }
+    }
+    out
+}
+
+/// Whether a browser on `origin` may use passkeys of the domain `id`: the domain itself or a name below it.
+priv fn covers(id: str, origin: str) -> bool {
+    let host = bare_host(origin)
+    let domain = id.lower()
+    if domain.is_empty() { return false }
+    if !domain.contains(".") && domain != "localhost" { return host == domain && origin.starts_with("https://") }
+    host == domain || host.ends_with(".$domain")
+}
+
+/// A domain passkeys can belong to, in small letters. `None` for addresses, numbers and bare endings such as `com`.
+priv fn domain_name(text: str, origins: Vec<str>) -> Option<str> {
+    let name = text.trim().lower()
+    if name.is_empty() || name.len() > 253 || ip_bytes(name) is .Some(_) { return .None }
+    for label in name.split(".") {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return .None }
+        for b in std.bytes.of_str(label) { if !(b == 45 || (b >= 48 && b <= 57) || (b >= 97 && b <= 122)) { return .None } }
+    }
+    if name == "localhost" || name.contains(".") { return .Some(name) }
+    // A single word is good only as the very name of a website that is allowed.
+    for o in origins { if origin_of(o).starts_with("https://") && bare_host(o) == name { return .Some(name) } }
+    .None
+}
+
+test "websites and passkey domains" {
+    assert origin_of("HTTPS://Example.com:443/console?x=1") == "https://example.com"
+    assert origin_of("http://localhost:3200/") == "http://localhost:3200"
+    assert origin_of("example.com") == "" && origin_of("https://a@b.com") == ""
+    assert bare_host("https://example.com:8443/x") == "example.com" && bare_host("example.com:80") == "example.com"
+    assert covers("example.com", "https://www.example.com") && covers("localhost", "http://localhost:3200")
+    assert !covers("example.com", "https://notexample.com") && !covers("www.example.com", "https://example.com")
+    assert covers("office", "https://office:8443") && !covers("office", "http://office") && !covers("com", "https://example.com")
+    assert domain_name(" Example.COM ", []) == .Some("example.com")
+    assert domain_name("127.0.0.1", []) is .None && domain_name("example.com:80", []) is .None && domain_name("*.example.com", []) is .None
+    assert domain_name("com", ["https://example.com"]) is .None && domain_name("office", ["https://office"]) == .Some("office")
+}
+
+/// Where passkeys work, as the settings say.
+pub struct Domains { pub address: str, pub primary: str, pub older: str, pub origins: str }
+
+pub fn Domains.now() -> Domains needs { sql.Db } {
+    Domains { address: setting("ServerAddress"), primary: setting("passkey.rp_id"), older: setting("passkey.legacy_rp_ids"), origins: setting("passkey.origins") }
+}
+
+pub fn Domains.websites(d: Domains) -> Vec<str> {
+    let own = listed(d.origins)
+    if own.is_empty() { listed(d.address) } else { own }
+}
+
+/// The domain new passkeys belong to, or an empty text while nothing says so.
+pub fn Domains.chosen(d: Domains) -> str {
+    if !d.primary.trim().is_empty() { return bare_host(d.primary) }
+    if !d.address.trim().is_empty() { return bare_host(d.address) }
+    for o in d.websites() { return bare_host(o) }
+    ""
+}
+
+/// The chosen domain, then the ones older passkeys belong to.
+pub fn Domains.all(d: Domains) -> Vec<str> {
+    let out: Vec<str> = []
+    if !d.chosen().is_empty() { out.push(d.chosen()) }
+    for one in listed(d.older) { if domain_name(one, d.websites()) is .Some(_) && !out.contains(one) { out.push(one.clone()) } }
+    out
+}
+
+/// What one request may do with passkeys: the websites it can come from and the domains that fit them.
+priv struct Place { origins: Vec<str>, domains: Vec<str> }
+
+/// `Err` holds the refusal.
+priv fn Place.of(req: http.Request) -> Result<Place, http.Response> needs { sql.Db } {
+    let d = Domains.now()
+    let lax = setting_on("passkey.allow_insecure_origin")
+    let origins: Vec<str> = []
+    for o in d.websites() {
+        if !lax && o.lower().starts_with("http://") { return .Err(flow_problem("AUTH_INTERNAL_ERROR", "Please try again later.")) }
+        let clean = origin_of(o)
+        if !clean.is_empty() { origins.push(clean) }
+    }
+    if origins.is_empty() {
+        // Nothing is set up yet, so the address this request came to has to do.
+        let host = req.header("Host") ?? ""
+        let secure = (req.header("X-Forwarded-Proto") ?? "").split(",")[0].trim().lower() == "https"
+        let here = bare_host(host)
+        if !secure && !lax && here != "localhost" && here != "127.0.0.1" { return .Err(flow_problem("AUTH_INTERNAL_ERROR", "Please try again later.")) }
+        let clean = origin_of("${if secure { "https" } else { "http" }}://$host")
+        if !clean.is_empty() { origins.push(clean) }
+    }
+    let known = d.all()
+    if known.is_empty() && !origins.is_empty() { known.push(bare_host(origins[0])) }
+    let came = origin_of(req.header("Origin") ?? "")
+    let domains: Vec<str> = []
+    for id in known {
+        let fits = false
+        for o in origins { if covers(id, o) && (came.is_empty() || came == o) { fits = true } }
+        if fits { domains.push(id.clone()) }
+    }
+    if domains.is_empty() { return .Err(flow_problem("PASSKEY_RP_ID_UNAVAILABLE", NOT_HERE)) }
+    .Ok(Place { origins, domains })
+}
+
+/// What the public status tells the console.
+pub fn passkey_status() -> str needs { sql.Db } {
+    let d = Domains.now()
+    "\"passkey_login\":${setting_on("passkey.enabled")},\"passkey_display_name\":${jstr(shop_name())},\"passkey_rp_id\":${jstr(d.chosen())},\"passkey_rp_ids\":${names(d.all())},\"passkey_origins\":${jstr(std.text.join(d.websites(), ","))},\"passkey_allow_insecure\":${setting_on("passkey.allow_insecure_origin")},\"passkey_user_verification\":${jstr(setting("passkey.user_verification"))},\"passkey_attachment\":${jstr(setting("passkey.attachment_preference"))},"
+}
+
+/// The name shown while a device asks for the passkey.
+priv fn shop_name() -> str needs { sql.Db } {
+    let own = setting("passkey.rp_display_name").trim().clone()
+    if own.is_empty() { setting("SystemName") } else { own }
+}
+
+// ── What the authenticator sends ─────────────────────────────────────────────
+
+/// Reads CBOR (RFC 8949) front to back. Once something doesn't fit, `bad` stays set.
+priv struct Cbor { bytes: Vec<u8>, at: u64 = 0, bad: bool = false }
+
+/// The kind of the next item and its number or length.
+priv fn Cbor.head(mut c: Cbor) -> (u64, u64) {
+    if c.at >= c.bytes.len() { c.bad = true; return (0, 0) }
+    let first = c.bytes[c.at].to_u64()
+    c.at += 1
+    let small = first % 32
+    if small < 24 { return (first / 32, small) }
+    // Lengths left open (31) never come from an authenticator.
+    if small > 27 { c.bad = true; return (0, 0) }
+    let wide: u64 = 1u64 << (small - 24)
+    if wide > c.bytes.len() - c.at { c.bad = true; return (0, 0) }
+    let n: u64 = 0
+    for i in 0..wide { n = (n << 8) | c.bytes[c.at + i].to_u64() }
+    c.at += wide
+    (first / 32, n)
+}
+
+/// The next `n` bytes.
+priv fn Cbor.take(mut c: Cbor, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if c.bad || n > c.bytes.len() - c.at { c.bad = true; return out }
+    for i in 0..n { out.push(c.bytes[c.at + i]) }
+    c.at += n
+    out
+}
+
+priv fn Cbor.skip(mut c: Cbor, depth: u64) {
+    if depth > 8 { c.bad = true }
+    if c.bad { return }
+    let (kind, n) = c.head()
+    match kind {
+        0u64 | 1u64 | 7u64 => {},
+        2u64 | 3u64 => { let _ = c.take(n) },
+        4u64 | 5u64 => {
+            // Every item takes a byte at least, so a larger count can't be true.
+            if n > c.bytes.len() { c.bad = true; return }
+            for _ in 0..(if kind == 5 { n * 2 } else { n }) { c.skip(depth + 1); if c.bad { return } }
+        },
+        _ => c.skip(depth + 1),
+    }
+}
+
+/// The key that checks an authenticator's signatures: P-256 (`-7`), Ed25519 (`-8`) or RSA (`-257`).
+priv struct SigningKey { alg: i64 = 0, kind: i64 = 0, curve: i64 = 0, x: Vec<u8> = [], y: Vec<u8> = [] }
+
+/// Reads a COSE key (RFC 9052, section 7) and leaves `c` behind it.
+priv fn SigningKey.read(mut c: Cbor) -> Option<SigningKey> {
+    let k = SigningKey {}
+    let (kind, n) = c.head()
+    if c.bad || kind != 5 || n > 16 { return .None }
+    for _ in 0..n {
+        let (what, raw) = c.head()
+        if c.bad || what > 1 || raw > 65_535 { return .None }
+        let label = if what == 0 { raw.to_i64() } else { -1 - raw.to_i64() }
+        if label == 1 || label == 3 || (label == -1 && k.kind != 3) {
+            let (sort, v) = c.head()
+            if c.bad || sort > 1 || v > 65_535 { return .None }
+            let value = if sort == 0 { v.to_i64() } else { -1 - v.to_i64() }
+            if label == 1 { k.kind = value } else if label == 3 { k.alg = value } else { k.curve = value }
+        } else if label == -1 || label == -2 || label == -3 {
+            let (sort, len) = c.head()
+            if c.bad || sort != 2 { return .None }
+            let part = c.take(len)
+            // An RSA key has its modulus at -1 and its exponent at -2; a point has x at -2 and y at -3.
+            if label == -1 || (label == -2 && k.kind != 3) { k.x = part } else { k.y = part }
+        } else { c.skip(0) }
+    }
+    if c.bad || !k.usable() { .None } else { .Some(k) }
+}
+
+priv fn SigningKey.point(k: SigningKey) -> Vec<u8> {
+    let out: Vec<u8> = [4u8]
+    for b in k.x { out.push(b) }
+    for b in k.y { out.push(b) }
+    out
+}
+
+priv fn SigningKey.usable(k: SigningKey) -> bool {
+    if k.alg == -7 { return k.kind == 2 && k.curve == 1 && k.x.len() == 32 && k.y.len() == 32 && tls.ec_point_valid(.P256, k.point()) }
+    if k.alg == -8 { return k.kind == 1 && k.curve == 6 && k.x.len() == 32 }
+    if k.alg == -257 { return k.kind == 3 && tls.rsa_key_ok(k.x, k.y) }
+    false
+}
+
+priv fn SigningKey.signed(k: SigningKey, message: Vec<u8>, sig: Vec<u8>) -> bool {
+    if !k.usable() { return false }
+    if k.alg == -7 { return (try tls.ecdsa_verify(.P256, k.point(), std.crypto.sha256(message), sig)).is_ok() }
+    if k.alg == -257 { return (try tls.rsa_pkcs1_verify(k.x, k.y, .Sha256, std.crypto.sha256(message), sig)).is_ok() }
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0..32 { key[i] = k.x[i] }
+    std.crypto.ed25519_verify_bytes(key, message, sig) is .Valid
+}
+
+/// How the key is kept: its parts in base64.
+priv fn SigningKey.text(k: SigningKey) -> str { "${k.alg} ${k.kind} ${k.curve} ${b64(k.x)} ${b64(k.y)}" }
+
+priv fn SigningKey.of_text(text: str) -> Option<SigningKey> {
+    let p = text.split(" ")
+    if p.len() != 5 { return .None }
+    let x = from_b64(p[3]) ?? return .None
+    let y = from_b64(p[4]) ?? return .None
+    .Some(SigningKey { alg: std.num.parse_i64(p[0]) ?? 0, kind: std.num.parse_i64(p[1]) ?? 0, curve: std.num.parse_i64(p[2]) ?? 0, x, y })
+}
+
+/// What an authenticator says about itself and the moment.
+priv struct Seen { site: Vec<u8>, flags: u8, count: i64, id: Vec<u8> = [], key: SigningKey = SigningKey {} }
+
+priv fn Seen.has(s: Seen, flag: u8) -> bool { s.flags & flag != 0 }
+
+priv const FLAG_PRESENT: u8 = 1
+priv const FLAG_CHECKED: u8 = 4
+priv const FLAG_CAN_COPY: u8 = 8
+priv const FLAG_COPIED: u8 = 16
+priv const FLAG_KEY: u8 = 64
+priv const FLAG_MORE: u8 = 128
+
+/// Reads the authenticator data (WebAuthn, section 6.1); a new passkey carries its key in it.
+priv fn Seen.read(move data: Vec<u8>, fresh: bool) -> Option<Seen> {
+    let c = Cbor { bytes: data }
+    let site = c.take(32)
+    let flags = c.take(1)
+    let count: i64 = 0
+    for b in c.take(4) { count = count * 256 + b.to_i64() }
+    if c.bad { return .None }
+    let s = Seen { site, flags: flags[0], count }
+    if s.has(FLAG_KEY) {
+        let _ = c.take(16)
+        let size: u64 = 0
+        for b in c.take(2) { size = size * 256 + b.to_u64() }
+        if c.bad || size == 0 || size > 1023 { return .None }
+        s.id = c.take(size)
+        s.key = SigningKey.read(mut c) ?? return .None
+    } else if fresh { return .None }
+    if s.has(FLAG_MORE) { c.skip(0) }
+    if c.bad || c.at != c.bytes.len() { .None } else { .Some(s) }
+}
+
+/// The authenticator data inside an attestation object.
+priv fn attested(move object: Vec<u8>) -> Option<Vec<u8>> {
+    let c = Cbor { bytes: object }
+    let (kind, n) = c.head()
+    if c.bad || kind != 5 || n > 8 { return .None }
+    let found: Option<Vec<u8>> = .None
+    for _ in 0..n {
+        let (sort, len) = c.head()
+        if c.bad || sort != 3 { return .None }
+        let name = std.text.from_utf8_lossy(c.take(len))
+        if name == "authData" {
+            let (what, size) = c.head()
+            if what != 2 { return .None }
+            found = .Some(c.take(size))
+        } else { c.skip(0) }
+    }
+    if c.bad || c.at != c.bytes.len() { .None } else { found }
+}
+
+test "authenticator data" {
+    assert attested([0xa1, 0x68, 0x61, 0x75, 0x74, 0x68, 0x44, 0x61, 0x74, 0x61, 0x42, 1, 2]) == .Some([1u8, 2])
+    assert attested([0xa1, 0x68, 0x61, 0x75, 0x74, 0x68, 0x44, 0x61, 0x74, 0x61, 0x43, 1, 2]) is .None
+    assert attested([0xa1]) is .None && attested([]) is .None && attested([0xbf]) is .None
+    // A list that claims four billion entries ends at once.
+    let c = Cbor { bytes: [0x9a, 0xff, 0xff, 0xff, 0xff, 0] }
+    c.skip(0)
+    assert c.bad
+    // Lists in lists end too.
+    let deep: Vec<u8> = []
+    for _ in 0..100 { deep.push(0x81) }
+    let d = Cbor { bytes: deep }
+    d.skip(0)
+    assert d.bad
+    let short: Vec<u8> = []
+    for _ in 0..36 { short.push(0) }
+    assert Seen.read(move short, false) is .None
+}
+
+@derive(std.Json)
+priv struct SignedPlace { r#type: str = "", challenge: str = "", origin: str = "", crossOrigin: bool = false }
+
+@derive(std.Json)
+priv struct CredentialAnswer {
+    attestationObject: str = "", authenticatorData: str = "", clientDataJSON: str = "", signature: str = "",
+    userHandle: Option<str> = .None, transports: Vec<str> = [],
+}
+
+@derive(std.Json)
+priv struct CredentialForm { id: str = "", rawId: str = "", r#type: str = "", authenticatorAttachment: Option<str> = .None, response: CredentialAnswer = CredentialAnswer {} }
+
+@derive(std.Json)
+priv struct PasskeyForm {
+    flow_token: str = "", passkey_flow_token: str = "", rp_id: str = "", scope: str = "", context: ProofContext = ProofContext {},
+    credential: Option<CredentialForm> = .None,
+}
+
+/// Whether the browser signed this very challenge, on a website that is allowed.
+priv fn CredentialForm.fits(c: CredentialForm, kind: str, f: Ceremony, place: Place) -> bool {
+    let raw = from_b64(c.response.clientDataJSON) ?? return false
+    let p = std.json.decode_bytes<SignedPlace>(raw) ?? return false
+    if c.r#type != "public-key" || p.r#type != kind || p.crossOrigin { return false }
+    if !same_text(p.challenge, f.challenge) { return false }
+    let from = origin_of(p.origin)
+    for o in place.origins { if o == from && covers(f.rp_id, o) { return true } }
+    false
+}
+
+priv fn same_bytes(a: Vec<u8>, b: Vec<u8>) -> bool { a.len() == b.len() && std.crypto.ct_eq(a, b) }
+
+/// Whether the authenticator answered for this domain, with the person there and checked by finger, face or PIN.
+priv fn Seen.good(s: Seen, domain: str) -> bool {
+    let want: Vec<u8> = []
+    for b in std.crypto.sha256(std.bytes.of_str(domain)) { want.push(b) }
+    same_bytes(s.site, want) && s.has(FLAG_PRESENT) && s.has(FLAG_CHECKED) && (s.has(FLAG_CAN_COPY) || !s.has(FLAG_COPIED))
+}
+
+// ── Begun and finished ───────────────────────────────────────────────────────
+
+/// What has to come back: one row lives for two minutes and is used up by the first answer.
+@derive(sql.Row)
+priv struct Ceremony { user_id: i64, sid: str, challenge: str, rp_id: str, scope: str, context: str }
+
+/// Remembers a challenge. The answer holds its token and the time it ends.
+priv fn begin_ceremony(purpose: str, f: Ceremony) -> (str, i64) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let token = random_text(48)
+    let now = now_s()
+    let ends = now + CEREMONY_SECONDS
+    let _ = sql"DELETE FROM passkey_flows WHERE expires_at <= $now".exec()?
+    let _ = sql"INSERT INTO passkey_flows(hash, purpose, user_id, sid, challenge, rp_id, scope, context, expires_at) VALUES(${digest(token)}, $purpose, ${f.user_id}, ${f.sid}, ${f.challenge}, ${f.rp_id}, ${f.scope}, ${f.context}, $ends)".exec()?
+    (token, ends)
+}
+
+/// What a proof that is being asked for is for: the audit log names it.
+pub fn ceremony_scope(token: str) -> str needs { sql.Db } {
+    let found: Option<str> = sql"SELECT scope FROM passkey_flows WHERE hash = ${digest(token)}".scalar_opt<str>() ?? .None
+    found ?? ""
+}
+
+/// Takes the ceremony out, so that no answer counts twice.
+priv fn take_ceremony(purpose: str, token: str, user: i64, sid: str) -> Option<Ceremony> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql"DELETE FROM passkey_flows WHERE hash = ${digest(token)} AND purpose = $purpose AND user_id = $user AND sid = $sid AND expires_at > ${now_s()} RETURNING user_id, sid, challenge, rp_id, scope, context".query_opt<Ceremony>()?
+}
+
+priv fn flow_over() -> http.Response { flow_problem("AUTH_FLOW_INVALID", "Verification flow expired") }
+
+priv fn passkeys_off() -> Option<http.Response> needs { sql.Db } {
+    if setting_on("passkey.enabled") { .None } else { .Some(refuse(PASSKEYS_OFF)) }
+}
+
+/// `GET /api/user/passkey`.
+pub fn show_passkey(me: User) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let .Some(p) = Passkey.of(me.id)? else { return ok_data("{\"enabled\":false}") }
+    ok_data("{\"enabled\":true,\"last_used_at\":${if p.last_used_at == 0 { "null" } else { "\"${std.time.format_rfc3339(std.time.Timestamp { ns: p.last_used_at * 1_000_000_000 })}\"" }}}")
+}
+
+/// `POST /api/user/passkey/register/begin`.
+pub fn begin_passkey(me: User, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if passkeys_off() is .Some(no) { return no }
+    if missing_proof(req, "passkey.register", ProofContext {})? is .Some(no) { return no }
+    let place = match Place.of(req) { .Ok(p) => p, .Err(no) => return no }
+    // A new passkey always belongs to the chosen domain, never to an older one.
+    let domain = place.domains[0].clone()
+    let main = Domains.now().chosen()
+    if !main.is_empty() && domain != main { return flow_problem("PASSKEY_RP_ID_UNAVAILABLE", NOT_HERE) }
+    let challenge = b64(secure_bytes(32))
+    let (token, ends) = begin_ceremony("register", Ceremony { user_id: me.id, sid: session_hash(req), challenge: challenge.clone(), rp_id: domain.clone(), scope: "", context: "" })?
+    let known = match Passkey.of(me.id)? { .Some(p) => ",\"excludeCredentials\":[${p.descriptor()}]", .None => "" }
+    let device = setting("passkey.attachment_preference")
+    let wish = if device.is_empty() { "" } else { "\"authenticatorAttachment\":${jstr(device)}," }
+    let shown = if me.display_name.trim().is_empty() { me.username.clone() } else { me.display_name.trim().clone() }
+    let kinds: Vec<str> = []
+    for alg in [-7i64, -8, -257] { kinds.push("{\"type\":\"public-key\",\"alg\":$alg}") }
+    ok_data("{\"options\":{\"publicKey\":{\"rp\":{\"name\":${jstr(shop_name())},\"id\":${jstr(domain)}},\"user\":{\"name\":${jstr(me.username)},\"displayName\":${jstr(shown)},\"id\":\"${b64(std.bytes.of_str("${me.id}"))}\"},\"challenge\":\"$challenge\",\"pubKeyCredParams\":${jlist(kinds)},\"timeout\":${CEREMONY_SECONDS * 1000}$known,\"authenticatorSelection\":{$wish\"requireResidentKey\":true,\"residentKey\":\"required\",\"userVerification\":\"required\"}}},\"flow_token\":${jstr(token)},\"expires_at\":$ends}")
+}
+
+priv fn Passkey.descriptor(p: Passkey) -> str {
+    let ways = if p.transports.is_empty() { "" } else { ",\"transports\":${names(listed(p.transports))}" }
+    "{\"type\":\"public-key\",\"id\":${jstr(p.credential_id)}$ways}"
+}
+
+/// `POST /api/user/passkey/register/finish`.
+pub fn finish_passkey(me: User, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if passkeys_off() is .Some(no) { return no }
+    let f = std.json.decode_bytes<PasskeyForm>(req.body_bytes()) ?? return refuse("Invalid Passkey verification request")
+    let .Some(c) = f.credential else { return refuse("Invalid Passkey verification request") }
+    let sid = session_hash(req)
+    let .Some(begun) = take_ceremony("register", f.flow_token, me.id, sid)? else { return flow_over() }
+    let place = match Place.of(req) { .Ok(p) => p, .Err(no) => return no }
+    if !place.domains.contains(begun.rp_id) { return flow_problem("PASSKEY_RP_ID_UNAVAILABLE", NOT_HERE) }
+    if !c.fits("webauthn.create", begun, place) { return proof_failed() }
+    let object = from_b64(c.response.attestationObject) ?? return proof_failed()
+    let data = attested(move object) ?? return proof_failed()
+    let seen = Seen.read(move data, true) ?? return proof_failed()
+    if !seen.good(begun.rp_id) || b64(seen.id) != b64(from_b64(c.rawId) ?? return proof_failed()) { return proof_failed() }
+    let ways: Vec<str> = []
+    for w in c.response.transports { if ways.len() < 8 && w.len() < 32 && !w.contains(",") { ways.push(w.clone()) } }
+    let taken = sql"SELECT count(*) FROM passkeys WHERE credential_id = ${b64(seen.id)} AND user_id <> ${me.id}".scalar<i64>()?
+    if taken > 0 { return proof_failed() }
+    let _ = sql.tx_write<i64>({ mut tx: sql.Tx =>
+        let _ = tx.exec(sql"DELETE FROM passkeys WHERE user_id = ${me.id}")?
+        let _ = tx.exec(sql"INSERT INTO passkeys(user_id, credential_id, public_key, rp_id, sign_count, backup_eligible, backup_state, transports, last_used_at, created_at) VALUES(${me.id}, ${b64(seen.id)}, ${seen.key.text()}, ${begun.rp_id}, ${seen.count}, ${if seen.has(FLAG_CAN_COPY) { 1i64 } else { 0 }}, ${if seen.has(FLAG_COPIED) { 1i64 } else { 0 }}, ${std.text.join(ways, ",")}, 0, ${now_s()})")?
+        end_other_ways_in(mut tx, me.id, sid)?
+        0
+    })?
+    json_reply(200, "{\"data\":null,\"message\":\"Passkey registered successfully\",\"success\":true}")
+}
+
+priv fn drop_passkey(user: i64, sid: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.tx_write<i64>({ mut tx: sql.Tx =>
+        let _ = tx.exec(sql"DELETE FROM passkeys WHERE user_id = $user")?
+        end_other_ways_in(mut tx, user, sid)?
+        0
+    })?
+}
+
+/// `DELETE /api/user/passkey`.
+pub fn end_own_passkey(me: User, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if missing_proof(req, "passkey.delete", ProofContext {})? is .Some(no) { return no }
+    if !has_passkey(me.id)? { return flow_problem("PASSKEY_NOT_FOUND", NO_PASSKEY) }
+    drop_passkey(me.id, session_hash(req))?
+    json_reply(200, "{\"data\":null,\"message\":\"Passkey removed successfully\",\"success\":true}")
+}
+
+/// `DELETE /api/user/{id}/reset_passkey`: an administrator helps someone who lost their device.
+pub fn reset_passkey(me: User, id: i64, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(u) = User.find(id) else { return refuse("User does not exist") }
+    if me.role <= u.role && me.role != ROLE_ROOT { return refuse("no permission") }
+    if missing_proof(req, "admin.user.passkey.reset", ProofContext { user_id: id })? is .Some(no) { return no }
+    if !has_passkey(id)? { return refuse(NO_PASSKEY) }
+    drop_passkey(id, "")?
+    json_reply(200, "{\"data\":null,\"message\":\"Passkey reset successfully\",\"success\":true}")
+}
+
+/// Asks for a signature: by the passkey of one person, or by any on the device if `whose` is `None`.
+priv fn ask_for_signature(purpose: str, f: PasskeyForm, whose: Option<Passkey>, sid: str, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let place = match Place.of(req) { .Ok(p) => p, .Err(no) => return no }
+    let bound = match whose { .Some(p) => p.rp_id.clone(), .None => "" }
+    let open: Vec<str> = []
+    for d in place.domains { if bound.is_empty() || d == bound { open.push(d.clone()) } }
+    // The domain a person picked, or the one that worked last time, is only a wish.
+    let wish = if bound.is_empty() { f.rp_id.clone() } else { bound }
+    let domain = if wish.is_empty() && !open.is_empty() { open[0].clone() } else { wish }
+    if !open.contains(domain) { return flow_problem("PASSKEY_RP_ID_UNAVAILABLE", NOT_HERE) }
+    let challenge = b64(secure_bytes(32))
+    let user = match whose { .Some(p) => p.user_id, .None => 0 }
+    let (token, ends) = begin_ceremony(purpose, Ceremony { user_id: user, sid: sid.clone(), challenge: challenge.clone(), rp_id: domain.clone(), scope: f.scope.clone(), context: f.context.text() })?
+    let allowed = match whose { .Some(p) => ",\"allowCredentials\":[${p.descriptor()}]", .None => "" }
+    ok_data("{\"options\":{\"publicKey\":{\"challenge\":\"$challenge\",\"timeout\":${CEREMONY_SECONDS * 1000},\"rpId\":${jstr(domain)}$allowed,\"userVerification\":\"required\"}},\"rp_ids\":${names(open)},\"flow_token\":${jstr(token)},\"expires_at\":$ends}")
+}
+
+/// Checks a signature against the kept key and notes the use. `false` refuses it.
+priv fn signature_counts(p: Passkey, c: CredentialForm, begun: Ceremony, req: http.Request) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let place = match Place.of(req) { .Ok(x) => x, .Err(_) => return false }
+    if !place.domains.contains(begun.rp_id) || (!p.rp_id.is_empty() && p.rp_id != begun.rp_id) { return false }
+    let id = from_b64(c.rawId) ?? return false
+    if b64(id) != p.credential_id || !c.fits("webauthn.get", begun, place) { return false }
+    if c.response.userHandle is .Some(whose) {
+        let named = from_b64(whose) ?? return false
+        if !named.is_empty() && std.text.from_utf8_lossy(named) != "${p.user_id}" { return false }
+    }
+    let data = from_b64(c.response.authenticatorData) ?? return false
+    let message = data.clone()
+    let place_json = from_b64(c.response.clientDataJSON) ?? return false
+    for b in std.crypto.sha256(place_json) { message.push(b) }
+    let seen = Seen.read(move data, false) ?? return false
+    if !seen.good(begun.rp_id) || seen.has(FLAG_CAN_COPY) != (p.backup_eligible == 1) { return false }
+    let key = SigningKey.of_text(p.public_key) ?? return false
+    if !key.signed(message, from_b64(c.response.signature) ?? return false) { return false }
+    // A counter that doesn't move on hints at a copy of the device. As in the original, that is noted and not refused.
+    let copied = seen.count <= p.sign_count && (seen.count != 0 || p.sign_count != 0)
+    let count = if copied { p.sign_count } else { seen.count }
+    let kept = sql"UPDATE passkeys SET rp_id = ${begun.rp_id}, sign_count = $count, clone_warning = ${if copied { 1i64 } else { 0 }}, backup_state = ${if seen.has(FLAG_COPIED) { 1i64 } else { 0 }}, last_used_at = ${now_s()} WHERE user_id = ${p.user_id} AND credential_id = ${p.credential_id}".exec()?
+    kept == 1
+}
+
+/// `POST /api/user/passkey/login/begin`: signing in with a passkey alone.
+pub fn begin_passkey_login(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if passkeys_off() is .Some(no) { return no }
+    let f = if req.body_bytes().len == 0 { PasskeyForm {} } else { std.json.decode_bytes<PasskeyForm>(req.body_bytes()) ?? return refuse("Invalid Passkey verification request") }
+    ask_for_signature("login", PasskeyForm { rp_id: f.rp_id }, .None, "", req)?
+}
+
+/// `POST /api/user/passkey/login/finish`.
+pub fn finish_passkey_login(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if passkeys_off() is .Some(no) { return no }
+    let f = std.json.decode_bytes<PasskeyForm>(req.body_bytes()) ?? return refuse("Invalid Passkey verification request")
+    let .Some(c) = f.credential else { return refuse("Invalid Passkey verification request") }
+    let .Some(begun) = take_ceremony("login", f.flow_token, 0, "")? else { return flow_over() }
+    let id = b64(from_b64(c.rawId) ?? return proof_failed())
+    let whose: Option<i64> = sql"SELECT user_id FROM passkeys WHERE credential_id = $id".scalar_opt<i64>()?
+    let .Some(uid) = whose else { return proof_failed() }
+    let .Some(p) = Passkey.of(uid)? else { return proof_failed() }
+    let .Some(user) = User.find(uid) else { return proof_failed() }
+    // Without a name typed, the device has to say whose passkey it used.
+    if (c.response.userHandle ?? "").is_empty() || !signature_counts(p, c, begun, req)? { return proof_failed() }
+    if user.status != 1 { return refuse("This user account is disabled.") }
+    open_session(user, "passkey", req.header("User-Agent") ?? "")?
+}
+
+@derive(sql.Row)
+priv struct Waiting { user_id: i64, method: str }
+
+priv fn waiting_login(token: str) -> Option<Waiting> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql"SELECT user_id, method FROM login_flows WHERE hash = ${digest(token)} AND expires_at > ${now_s()}".query_opt<Waiting>()?
+}
+
+/// `POST /api/user/login/passkey/begin`: the passkey as the second step after a password or another service.
+pub fn begin_second_step(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let f = std.json.decode_bytes<PasskeyForm>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    let .Some(w) = waiting_login(f.flow_token)? else { return flow_over() }
+    if !setting_on("passkey.enabled") { return flow_problem("SECURITY_METHOD_UNAVAILABLE", "This verification method is currently unavailable.") }
+    let .Some(p) = Passkey.of(w.user_id)? else { return flow_problem("SECURITY_PROOF_METHOD_MISMATCH", "This verification method is not allowed for this action.") }
+    ask_for_signature("step", PasskeyForm { rp_id: f.rp_id }, .Some(p), digest(f.flow_token), req)?
+}
+
+/// `POST /api/user/login/passkey/finish`.
+pub fn finish_second_step(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let f = std.json.decode_bytes<PasskeyForm>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    let .Some(c) = f.credential else { return refuse("Invalid parameters") }
+    let .Some(w) = waiting_login(f.flow_token)? else { return flow_over() }
+    if !setting_on("passkey.enabled") { return flow_problem("SECURITY_METHOD_UNAVAILABLE", "This verification method is currently unavailable.") }
+    let .Some(begun) = take_ceremony("step", f.passkey_flow_token, w.user_id, digest(f.flow_token))? else { return flow_over() }
+    let .Some(p) = Passkey.of(w.user_id)? else { return proof_failed() }
+    let .Some(user) = User.find(w.user_id) else { return flow_over() }
+    if user.status != 1 { return refuse("User has been banned") }
+    if !signature_counts(p, c, begun, req)? { return proof_failed() }
+    if sql"DELETE FROM login_flows WHERE hash = ${digest(f.flow_token)}".exec()? != 1 { return flow_over() }
+    open_session(user, w.method, req.header("User-Agent") ?? "")?
+}
+
+/// `POST /api/user/passkey/verify/begin`: the passkey instead of a password before a sensitive change.
+pub fn begin_passkey_proof(me: User, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if passkeys_off() is .Some(no) { return no }
+    let f = std.json.decode_bytes<PasskeyForm>(req.body_bytes()) ?? return refuse("Invalid Passkey verification request")
+    if !is_scope(f.scope) { return flow_problem("SECURITY_PROOF_SCOPE_MISMATCH", "Verification does not match this action.") }
+    let .Some(p) = Passkey.of(me.id)? else { return refuse(NO_PASSKEY) }
+    ask_for_signature("proof", f, .Some(p), session_hash(req), req)?
+}
+
+/// `POST /api/user/passkey/verify/finish`.
+pub fn finish_passkey_proof(me: User, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if passkeys_off() is .Some(no) { return no }
+    let f = std.json.decode_bytes<PasskeyForm>(req.body_bytes()) ?? return refuse("Invalid Passkey verification request")
+    let .Some(c) = f.credential else { return refuse("Invalid Passkey verification request") }
+    let .Some(p) = Passkey.of(me.id)? else { return refuse(NO_PASSKEY) }
+    let .Some(begun) = take_ceremony("proof", f.flow_token, me.id, session_hash(req))? else { return flow_over() }
+    if !signature_counts(p, c, begun, req)? { return proof_failed() }
+    hand_out_proof(req, "passkey", begun.scope, begun.context)?
+}
+
+// ── Changing the domains ─────────────────────────────────────────────────────
+
+@derive(std.Json)
+priv struct DomainForm { rp_id: str = "", legacy_rp_ids: str = "", origins: str = "", preview: bool = false, removal_confirmation: str = "" }
+
+/// What a change of the domains does to the passkeys people have.
+pub struct DomainChange {
+    pub primary: str, pub older: str, pub origins: str, before: str, after: str, removed: Vec<str>,
+    known: i64, unknown: i64, token: str,
+}
+
+pub fn DomainChange.needs_yes(c: DomainChange) -> bool { c.known > 0 || c.unknown > 0 }
+
+priv fn DomainChange.json(c: DomainChange) -> str {
+    "{\"rp_id\":${jstr(c.primary)},\"legacy_rp_ids\":${jstr(c.older)},\"origins\":${jstr(c.origins)},\"previous_rp_id\":${jstr(c.before)},\"effective_rp_id\":${jstr(c.after)},\"removed_rp_ids\":${names(c.removed)},\"affected_credentials\":${c.known},\"unknown_credentials\":${c.unknown},\"confirmation_required\":${c.needs_yes()},\"removal_confirmation\":${jstr(c.token)}}"
+}
+
+/// Works out a change without writing it. The domain that was the main one so far stays on the list of older ones.
+pub fn plan_domains(next: Domains) -> Result<DomainChange, str> needs { sql.Db } fails { sql.Error } {
+    let old = Domains.now()
+    let origins = listed(next.origins)
+    let d = Domains { address: next.address.clone(), primary: next.primary.trim().clone(), older: next.older.clone(), origins: std.text.join(origins, ",") }
+    let sites = d.websites()
+    if !d.primary.is_empty() { d.primary = domain_name(d.primary, sites) ?? return .Err(BAD_DOMAIN.clone()) }
+    let older = listed(d.older)
+    for one in older { if domain_name(one, sites) is .None { return .Err(BAD_DOMAIN.clone()) } }
+    let before = old.chosen()
+    let after = d.chosen()
+    if before != after && domain_name(before, old.websites()) is .Some(_) && !older.contains(before) { older.push(before.clone()) }
+    d.older = std.text.join(older, ",")
+    let left = d.all()
+    let removed: Vec<str> = []
+    for one in old.all() { if !left.contains(one) { removed.push(one.clone()) } }
+    let known: i64 = 0
+    let unknown: i64 = 0
+    if !removed.is_empty() {
+        unknown = sql"SELECT count(*) FROM passkeys WHERE rp_id = ''".scalar<i64>()?
+        for one in removed { known += sql"SELECT count(*) FROM passkeys WHERE rp_id = $one".scalar<i64>()? }
+    }
+    // Ties a yes to exactly what was shown: another change in between asks again.
+    let token = digest(std.text.join([old.address.clone(), old.primary.clone(), old.older.clone(), old.origins.clone(), d.address.clone(), d.primary.clone(), d.older.clone(), d.origins.clone(), "$known", "$unknown"], "\n"))
+    .Ok(DomainChange { primary: d.primary, older: d.older, origins: d.origins, before, after, removed, known, unknown, token })
+}
+
+/// `PUT /api/option/passkey/domains`.
+pub fn save_domains(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let f = std.json.decode_bytes<DomainForm>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    let next = Domains { address: setting("ServerAddress"), primary: f.rp_id, older: f.legacy_rp_ids, origins: f.origins }
+    let c = match plan_domains(next)? { .Ok(c) => c, .Err(why) => return flow_problem("PASSKEY_RP_ID_INVALID", why) }
+    if f.preview { return ok_data(c.json()) }
+    if (c.needs_yes() || !f.removal_confirmation.is_empty()) && f.removal_confirmation != c.token {
+        return json_reply(200, "{\"code\":\"PASSKEY_DOMAIN_REMOVAL_CONFIRMATION_REQUIRED\",\"data\":${c.json()},\"message\":\"Review the affected Passkeys and confirm the domain removal.\",\"success\":false}")
+    }
+    let _ = sql.tx_write<i64>({ mut tx: sql.Tx =>
+        for (key, value) in [("passkey.rp_id", c.primary.clone()), ("passkey.legacy_rp_ids", c.older.clone()), ("passkey.origins", c.origins.clone())] {
+            let _ = tx.exec(sql"INSERT INTO options(key, value) VALUES($key, $value) ON CONFLICT(key) DO UPDATE SET value = excluded.value")?
+        }
+        0
+    })?
+    ok_data(c.json())
+}

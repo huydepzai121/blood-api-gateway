@@ -245,16 +245,19 @@ pub fn reset_two_step(me: User, id: i64, req: http.Request) -> http.Response nee
 
 // ── Signing in ───────────────────────────────────────────────────────────────
 
-/// Signs in someone who gave the right password or came from another service, or asks for their code first.
+/// Signs in someone who gave the right password or came from another service, or asks for their code or passkey first.
 pub fn let_in(user: User, method: str, agent: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
-    let .Some(t) = TwoStep.of(user.id)? else { return open_session(user, method, agent)? }
+    let ways = second_steps(user.id)?
+    if ways.is_empty() { return open_session(user, method, agent)? }
+    let open = false
+    for w in ways { if w.contains("\"available\":true") { open = true } }
+    if !open { return flow_problem("SECURITY_METHOD_UNAVAILABLE", "This verification method is currently unavailable.") }
     let now = now_s()
-    if t.locked_until > now { return flow_problem("SECURITY_METHOD_UNAVAILABLE", "This verification method is currently unavailable.") }
     let flow = random_text(48)
     let ends = now + SETUP_SECONDS
     let _ = sql"DELETE FROM login_flows WHERE expires_at <= $now".exec()?
     let _ = sql"INSERT INTO login_flows(hash, user_id, method, expires_at) VALUES(${digest(flow)}, ${user.id}, $method, $ends)".exec()?
-    ok_data("{\"require_verification\":true,\"flow_token\":${jstr(flow)},\"expires_at\":$ends,\"methods\":[{\"method\":\"2fa\",\"available\":true}]}")
+    ok_data("{\"require_verification\":true,\"flow_token\":${jstr(flow)},\"expires_at\":$ends,\"methods\":${jlist(ways)}}")
 }
 
 @derive(sql.Row)

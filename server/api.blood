@@ -14,6 +14,13 @@ priv fn missing(route: str) -> http.Response {
 /// `text` as a positive id, or 0.
 priv fn id_of(text: str) -> i64 { std.num.max(std.num.parse_i64(text) ?? 0, 0) }
 
+/// What follows `head` in the path when it is one more part, or `None`.
+pub fn tail_of(path: str, head: str) -> Option<str> {
+    if !path.starts_with(head) { return .None }
+    let rest = path[head.len()..path.len()].clone()
+    if rest.is_empty() || rest.contains("/") { .None } else { .Some(percent_plain(rest)) }
+}
+
 /// Answers a request and notes it in the audit log where it belongs there.
 pub fn answer(req: http.Request, path: str, web_dir: str, started: i64, rid: str) -> http.Response
     needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs }
@@ -35,6 +42,17 @@ priv fn respond(req: http.Request, path: str, web_dir: str, started: i64, rid: s
             "/dashboard/billing/subscription" | "/v1/dashboard/billing/subscription" => return billing(req, false, rid)?,
             "/dashboard/billing/usage" | "/v1/dashboard/billing/usage" => return billing(req, true, rid)?,
             _ => {},
+        }
+    }
+    if path.starts_with("/v1/") && req.method() is .Get {
+        if tail_of(path, "/v1/videos/") is .Some(id) { return show_clip(req, id, true, rid)? }
+        if tail_of(path, "/v1/video/generations/") is .Some(id) { return show_clip(req, id, false, rid)? }
+        let results = "/artifacts"
+        if path.starts_with("/v1/tasks/") {
+            let id = path[10..path.len()].clone()
+            let user = match caller_of(req, rid)? { .Ok(u) => u, .Err(r) => return r }
+            if id.ends_with(results) { return task_results(user, percent_plain(id[0..id.len() - results.len()]), false)? }
+            if !id.is_empty() && !id.contains("/") { return task_state(user, percent_plain(id))? }
         }
     }
     if path.starts_with("/v1/") || path == "/v1" {
@@ -67,17 +85,24 @@ priv fn respond(req: http.Request, path: str, web_dir: str, started: i64, rid: s
         "GET /api/subscription/epay/return" => return sub_return(query)?,
         "POST /api/subscription/epay/return" => return sub_return(std.text.from_utf8_lossy(req.body_bytes()))?,
         "POST /api/stripe/webhook" => return stripe_news(req)?,
+        "POST /api/creem/webhook" => return creem_news(req)?,
+        "POST /api/waffo/webhook" => return waffo_news(req)?,
         "POST /api/user/login" => return sign_in(req)?,
         "POST /api/user/register" => return register(req)?,
         "POST /api/oauth/state" => return start_flow(req)?,
         "GET /api/verification" => return send_sign_up_code(req, query)?,
         "GET /api/reset_password" => return send_reset_link(req, query)?,
+        "POST /api/user/login/passkey/begin" => return begin_second_step(req)?,
+        "POST /api/user/login/passkey/finish" => return finish_second_step(req)?,
+        "POST /api/user/passkey/login/begin" => return begin_passkey_login(req)?,
+        "POST /api/user/passkey/login/finish" => return finish_passkey_login(req)?,
         "POST /api/user/login/2fa" => return finish_sign_in(req)?,
         "POST /api/user/reset" => return reset_password(req)?,
         "POST /api/user/auth/refresh" => return refresh_session(req)?,
         "POST /api/user/auth/logout" => return sign_out(req)?,
         _ => {},
     }
+    if route.starts_with("POST /api/waffo-pancake/webhook/") { return pancake_news(req, route[32..route.len()])? }
     let .Some(user) = current_user(req) else { return unauthorized("Unauthorized, invalid access token") }
     match route {
         "GET /api/audit/self" => return list_audit(query, user, true)?,
@@ -119,7 +144,15 @@ priv fn respond(req: http.Request, path: str, web_dir: str, started: i64, rid: s
         "GET /api/user/topup/self" => return list_orders(query, .Some(user.id))?,
         "POST /api/user/amount" => return quote(user, req),
         "POST /api/user/stripe/amount" => return stripe_quote(user, req),
+        "POST /api/user/waffo/amount" => return gate_quote(user, req, false),
+        "POST /api/user/waffo-pancake/amount" => return gate_quote(user, req, true),
         "POST /api/user/pay" => return start_payment(user, req)?,
+        "GET /api/user/passkey" => return show_passkey(user)?,
+        "POST /api/user/passkey/register/begin" => return begin_passkey(user, req)?,
+        "POST /api/user/passkey/register/finish" => return finish_passkey(user, req)?,
+        "POST /api/user/passkey/verify/begin" => return begin_passkey_proof(user, req)?,
+        "POST /api/user/passkey/verify/finish" => return finish_passkey_proof(user, req)?,
+        "DELETE /api/user/passkey" | "POST /api/user/passkey/remove" => return end_own_passkey(user, req)?,
         "GET /api/user/2fa/status" => return two_step_status(user)?,
         "POST /api/user/2fa/setup" => return start_two_step(user, req)?,
         "POST /api/user/2fa/enable" => return finish_two_step(user, req)?,
@@ -129,6 +162,10 @@ priv fn respond(req: http.Request, path: str, web_dir: str, started: i64, rid: s
         "POST /api/user/sessions/revoke-others" => return end_other_sessions(user, req)?,
         "GET /api/verify/methods" => return proof_methods(user, query)?,
         "POST /api/verify" => return verify_person(user, req)?,
+        "GET /api/mj/self" => return list_drawings(user, query, false)?,
+        "GET /api/mj" => return if user.role >= ROLE_ADMIN { list_drawings(user, query, true)? } else { forbidden() },
+        "GET /api/task/self" => return list_tasks(user, query, false)?,
+        "GET /api/task" => return if user.role >= ROLE_ADMIN { list_tasks(user, query, true)? } else { forbidden() },
         "GET /api/data/self" => return hourly(query, .Some(user.id), false)?,
         "GET /api/log/self/export" => return if user.role < ROLE_ADMIN && !setting_on("log_setting.user_export_enabled") { refuse("Log export is disabled") } else { export_logs(query, .Some(user.id))? },
         "GET /api/log/self/stat" => return if too_long(query) is .Some(why) { refuse(why) } else { log_stat(query, .Some(user.id))? },
@@ -144,6 +181,7 @@ priv fn respond(req: http.Request, path: str, web_dir: str, started: i64, rid: s
             return ok_data(t.json())
         }
     }
+    if parts.len() == 5 && parts[2] == "task" && route == "GET /api/task/${parts[3]}/artifacts" { return task_results(user, percent_plain(parts[3]), true)? }
     if parts.len() >= 5 && parts[2] == "user" && parts[3] == "sessions" {
         let sid = parts[4]
         if route == "DELETE /api/user/sessions/$sid" || route == "POST /api/user/sessions/$sid/revoke" { return end_session(user, sid)? }
@@ -187,6 +225,10 @@ priv fn respond(req: http.Request, path: str, web_dir: str, started: i64, rid: s
             if route == "DELETE /api/system-info/instances/$name" || route == "POST /api/system-info/instances/$name/delete" { return forget_node(percent_plain(name))? }
         }
     }
+    if parts.len() >= 4 && parts[2] == "plugin" && parts[3] == "task" {
+        if user.role != ROLE_ROOT { return forbidden() }
+        return plugin_page(req, route, parts, query)?
+    }
     let admin_only = parts.len() >= 3 && match parts[2] {
         "channel" | "log" | "group" | "user" | "redemption" | "data" | "option" | "models" | "vendors" => true,
         _ => false,
@@ -199,8 +241,10 @@ priv fn respond(req: http.Request, path: str, web_dir: str, started: i64, rid: s
             return ok_data(names(list))
         },
         "GET /api/option" => return if user.role == ROLE_ROOT { list_settings(query)? } else { forbidden() },
+        "PUT /api/option/passkey/domains" => return if user.role == ROLE_ROOT { save_domains(req)? } else { forbidden() },
         "PUT /api/option" => return if user.role == ROLE_ROOT { save_settings(req, false)? } else { forbidden() },
         "PUT /api/option/batch" => return if user.role == ROLE_ROOT { save_settings(req, true)? } else { forbidden() },
+        "POST /api/option/waffo-pancake/save" => return if user.role == ROLE_ROOT { save_pancake(req)? } else { forbidden() },
         "DELETE /api/log" => return if user.role == ROLE_ROOT { clean_logs(query)? } else { forbidden() },
         "GET /api/log" => return list_logs(query, .None)?,
         "GET /api/channel/test" => return test_all()?,
@@ -247,6 +291,7 @@ priv fn respond(req: http.Request, path: str, web_dir: str, started: i64, rid: s
     if parts.len() >= 4 && (parts[2] == "user" || parts[2] == "redemption") {
         let id = id_of(parts[3])
         if route == "GET /api/user/$id" { return show_user(user, id) }
+        if route == "DELETE /api/user/$id/reset_passkey" || route == "POST /api/user/$id/reset_passkey" { return reset_passkey(user, id, req)? }
         if route == "DELETE /api/user/$id/2fa" || route == "POST /api/user/$id/2fa/disable" { return reset_two_step(user, id, req)? }
         if route == "DELETE /api/user/$id" || route == "POST /api/user/$id/delete" { return delete_user(user, id, req)? }
         if route == "DELETE /api/redemption/$id" || route == "POST /api/redemption/$id/delete" { return delete_code(id)? }
@@ -294,7 +339,7 @@ priv fn chats_of(presets: str) -> str {
 }
 
 /// Settings this version cannot change yet, at New API's defaults.
-priv const STATUS_DEFAULTS: str = "\"enable_batch_update\":false,\"enable_drawing\":true,\"enable_task\":true,\"mj_notify_enabled\":false,\"passkey_allow_insecure\":false,\"passkey_attachment\":\"\",\"passkey_display_name\":\"New API\",\"passkey_rp_id\":\"localhost\",\"passkey_rp_ids\":[\"localhost\"],\"passkey_user_verification\":\"preferred\",\"telegram_bot_name\":\"\",\"telegram_oauth_configured\":false,\"wechat_qrcode\":\"\""
+priv const STATUS_DEFAULTS: str = "\"enable_batch_update\":false,\"enable_drawing\":true,\"enable_task\":true,\"telegram_bot_name\":\"\",\"telegram_oauth_configured\":false,\"wechat_qrcode\":\"\""
 
 /// A list setting as JSON, or an empty list while its switch is off.
 priv fn shown_list(key: str, on: str) -> str needs { sql.Db } { if setting_on(on) { setting(key) } else { "[]" } }
@@ -312,7 +357,7 @@ priv fn status(started: i64) -> http.Response needs { sql.Db } {
     out.push("\"register_enabled\":${setting_on("RegisterEnabled")},\"password_login_enabled\":${setting_on("PasswordLoginEnabled")},")
     out.push("\"password_register_enabled\":${setting_on("PasswordRegisterEnabled")},\"password_login_encryption_enabled\":false,")
     out.push("\"email_verification\":${setting_on("EmailVerificationEnabled")},\"turnstile_check\":${setting_on("TurnstileCheckEnabled")},\"turnstile_site_key\":${jstr(setting("TurnstileSiteKey"))},\"github_oauth\":${setting_on("GitHubOAuthEnabled")},\"github_client_id\":${jstr(setting("GitHubClientId"))},\"discord_oauth\":${setting_on("discord.enabled")},\"discord_client_id\":${jstr(setting("discord.client_id"))},")
-    out.push("\"linuxdo_oauth\":${setting_on("LinuxDOOAuthEnabled")},\"linuxdo_client_id\":${jstr(setting("LinuxDOClientId"))},\"linuxdo_minimum_trust_level\":${setting_int("LinuxDOMinimumTrustLevel")},\"oidc_enabled\":${setting_on("oidc.enabled")},\"oidc_client_id\":${jstr(setting("oidc.client_id"))},\"oidc_authorization_endpoint\":${jstr(setting("oidc.authorization_endpoint"))},\"oidc_display_name\":${jstr(oidc_name())},\"telegram_oauth\":false,\"wechat_login\":false,\"passkey_login\":false,")
+    out.push("\"linuxdo_oauth\":${setting_on("LinuxDOOAuthEnabled")},\"linuxdo_client_id\":${jstr(setting("LinuxDOClientId"))},\"linuxdo_minimum_trust_level\":${setting_int("LinuxDOMinimumTrustLevel")},\"oidc_enabled\":${setting_on("oidc.enabled")},\"oidc_client_id\":${jstr(setting("oidc.client_id"))},\"oidc_authorization_endpoint\":${jstr(setting("oidc.authorization_endpoint"))},\"oidc_display_name\":${jstr(oidc_name())},\"telegram_oauth\":false,\"wechat_login\":false,${passkey_status()}")
     out.push("\"quota_remind_enabled\":${setting_on("QuotaRemindEnabled")},\"quota_remind_threshold\":${setting_int("QuotaRemindThreshold")},")
     out.push("\"checkin_enabled\":${setting_on("checkin_setting.enabled")},\"default_collapse_sidebar\":${setting_on("DefaultCollapseSidebar")},")
     out.push("\"user_agreement_enabled\":${!setting("legal.user_agreement").trim().is_empty()},\"privacy_policy_enabled\":${!setting("legal.privacy_policy").trim().is_empty()},\"HeaderNavModules\":\"\",\"SidebarModulesAdmin\":\"\",")
@@ -325,6 +370,7 @@ priv fn status(started: i64) -> http.Response needs { sql.Db } {
     let presets = setting("list.chats")
     out.push("\"chat_presets\":$presets,\"chats\":${chats_of(presets)},")
     out.push("\"default_use_auto_group\":${setting_on("DefaultUseAutoGroup")},")
+    out.push("\"mj_notify_enabled\":${setting_on("MjNotifyEnabled")},")
     out.push(STATUS_DEFAULTS)
     out.push("}")
     ok_data(out)

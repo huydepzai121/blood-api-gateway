@@ -57,9 +57,6 @@ pub fn draw_plans(s: State, mut v: web.View<Msg>) {
                             box(mut v, "flex flex-col h-full min-h-0") { v =>
                                 box(mut v, TABLE_SCROLL) { v =>
                                     plan_table(s, rows, mut v)
-                                    if rows.is_empty() {
-                                        list_note(s, "No subscription plans yet", "Click \"Create Plan\" to create your first subscription plan", mut v)
-                                    }
                                 }
                             }
                         }
@@ -124,6 +121,9 @@ priv fn plan_table(s: State, rows: [PlanRow], mut v: web.View<Msg>) {
         v.tbody { v =>
             v.class("[&>tr]:h-15 [&_tr:last-child]:border-0")
             v.attr("data-slot", "table-body")
+            if rows.is_empty() {
+                table_note(s, "No subscription plans yet", "Click \"Create Plan\" to create your first subscription plan", mut v)
+            }
             for p in rows {
                 plan_row(s, p, mut v)
             }
@@ -395,7 +395,7 @@ priv fn plan_number(s: State, field: Field, name: str, label: str, least: str, s
 }
 
 /// A box that opens a list of choices.
-priv fn combo_box(id: str, label: str, value: str, hint: str, menu: Menu, off: bool, mut v: web.View<Msg>) {
+pub fn combo_box(id: str, label: str, value: str, hint: str, menu: Menu, off: bool, mut v: web.View<Msg>) {
     v.div { v =>
         v.class(PICK_BOX)
         v.attr("id", id)
@@ -588,15 +588,23 @@ pub fn draw_plan_sheet(s: State, id: i64, mut v: web.View<Msg>) {
                     }
                     box(mut v, "flex gap-2") { v =>
                         box(mut v, "min-w-0 w-full flex-1") { v =>
-                            combo_box("menu-plan-waffo", "Waffo Pancake Product ID", f.waffo, "Select a product", .None, true, mut v)
+                            combo_box("menu-plan-item", "Waffo Pancake Product ID", item_label(s.plans.items, f.waffo), "Select a product", .PlanItem, s.plans.items.is_empty(), mut v)
                         }
+                        let unready = s.plans.making || f.title.trim().is_empty() || (std.num.parse_f64(f.price.trim()) ?? 0.0) <= 0.0
                         v.button { v =>
                             v.class(VIEW_BUTTON)
+                            v.attr("id", "make-item")
                             v.attr("type", "button")
                             v.attr("data-slot", "button")
-                            v.on_click(.Unavailable)
-                            v.text("+ Create")
+                            v.disabled(unready)
+                            v.on_click(.MakePlanItem)
+                            v.text(if s.plans.making { s.tr("Creating...") } else { "+ ${s.tr("Create")}" })
                         }
+                    }
+                    v.p { v =>
+                        v.class("text-muted-foreground text-sm")
+                        v.attr("data-slot", "form-description")
+                        v.text("Creates a Pancake product in the saved store using this plan’s title and price. Requires Waffo Pancake to be fully configured in Payment settings first.")
                     }
                     help_text("Creates a Pancake product in the saved store using this plan’s title and price. Requires Waffo Pancake to be fully configured in Payment settings first.", mut v)
                 }
@@ -711,6 +719,10 @@ pub fn draw_plan_menu(s: State, mut v: web.View<Msg>) {
                         for i in 0..s.plans.rows.len() {
                             let p = s.plans.rows[i]
                             combo_row(i, "${p.title} ($$${two_decimals(p.price_amount)})", s.plans.picked == p.id, mut v)
+                        }
+                    } else if menu == Menu.PlanItem {
+                        for i in 0..s.plans.items.len() {
+                            combo_row(i, item_label(s.plans.items, s.plans.items[i].id), f.waffo == s.plans.items[i].id, mut v)
                         }
                     } else if menu == Menu.BuyWay {
                         for i in s.wallet.shop_ways() {
@@ -1314,6 +1326,9 @@ pub fn draw_buy_plan(s: State, id: i64, mut v: web.View<Msg>) {
     let no_balance = still || short || !p.allow_balance_pay
     let ways = s.wallet.shop_ways()
     let card = s.wallet.info.enable_stripe_topup && !p.stripe_price_id.is_empty()
+    let creem = s.wallet.info.enable_creem_topup && !p.creem_product_id.is_empty()
+    let pancake = s.wallet.info.enable_waffo_pancake_topup && !p.waffo_pancake_product_id.is_empty()
+    let direct = card || creem || pancake
     v.div { v =>
         v.class(OVERLAY_DIALOG)
         if true { v.attr("data-open", "") }
@@ -1443,19 +1458,43 @@ pub fn draw_buy_plan(s: State, id: i64, mut v: web.View<Msg>) {
                             v.text("Pay with Balance")
                         }
                     }
-                    if card || !ways.is_empty() {
+                    if direct || !ways.is_empty() {
                         box(mut v, "space-y-3") { v =>
                             leaf(mut v, "p", "text-muted-foreground text-xs", "Select payment method")
-                            if card {
+                            if direct {
                                 box(mut v, "grid grid-cols-2 gap-2 sm:flex") { v =>
-                                    v.button { v =>
-                                        v.class(STEP_CODES)
-                                        v.attr("type", "button")
-                                        v.attr("id", "buy-card")
-                                        v.attr("data-slot", "button")
-                                        v.disabled(still)
-                                        v.on_click(.BuyPlan(1))
-                                        v.text("Stripe")
+                                    if card {
+                                        v.button { v =>
+                                            v.class(STEP_CODES)
+                                            v.attr("type", "button")
+                                            v.attr("id", "buy-card")
+                                            v.attr("data-slot", "button")
+                                            v.disabled(still)
+                                            v.on_click(.BuyPlan(1))
+                                            v.text("Stripe")
+                                        }
+                                    }
+                                    if creem {
+                                        v.button { v =>
+                                            v.class(STEP_CODES)
+                                            v.attr("type", "button")
+                                            v.attr("id", "buy-creem")
+                                            v.attr("data-slot", "button")
+                                            v.disabled(still)
+                                            v.on_click(.BuyPlan(3))
+                                            v.text("Creem")
+                                        }
+                                    }
+                                    if pancake {
+                                        v.button { v =>
+                                            v.class(STEP_CODES)
+                                            v.attr("type", "button")
+                                            v.attr("id", "buy-pancake")
+                                            v.attr("data-slot", "button")
+                                            v.disabled(still)
+                                            v.on_click(.BuyPlan(4))
+                                            v.text("Waffo Pancake")
+                                        }
                                     }
                                 }
                             }

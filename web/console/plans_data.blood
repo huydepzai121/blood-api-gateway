@@ -195,6 +195,10 @@ pub struct PlanDesk {
     pub subs_busy: bool = false
     pub picked: i64 = 0
 
+    /// Products in Waffo Pancake that a plan can be sold as, and whether one is being made.
+    pub items: Vec<ShopItem> = []
+    pub making: bool = false
+
     pub offers: Vec<PlanRow> = []
     pub offers_ready: bool = false
     pub own: OwnSubs = OwnSubs {}
@@ -269,9 +273,15 @@ pub fn Wallet.shop_ways(w: Wallet) -> Vec<u64> {
     if !w.info.enable_online_topup { return out }
     for i in 0..w.info.pay_methods.len() {
         let kind = w.way_part(i, "type")
-        if !kind.is_empty() && kind != "stripe" && kind != "creem" { out.push(i) }
+        if !kind.is_empty() && kind != "stripe" && kind != "creem" && !kind.starts_with("waffo") { out.push(i) }
     }
     out
+}
+
+/// A product in Waffo Pancake by its name, or by its number while the list doesn't know it.
+pub fn item_label(items: [ShopItem], id: str) -> str {
+    for p in items { if p.id == id { return "${p.name} (${p.id})" } }
+    id.clone()
 }
 
 /// The colour of a group's name: the same name always has the same one.
