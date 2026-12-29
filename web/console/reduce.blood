@@ -47,6 +47,7 @@ priv const STORE_FOLD: u32 = 32
 /// One for each of `DRESS_KEYS` from here on.
 priv const STORE_DRESS: u32 = 40
 priv const STORE_COLUMNS: u32 = 33
+priv const STORE_GEARS: u32 = 34
 priv const COLUMNS_KEY: str = "blood:columns-off"
 priv const FOLD_KEY: str = "sidebar_state"
 priv const MEDIA_DARK: u32 = 16
@@ -188,6 +189,7 @@ pub enum Ask {
     NewPlanItem
     /// About deployments.
     Rig(RigAsk)
+    Gear(GearAsk)
     /// The shops in Waffo Pancake, and a new shop with a product.
     Shops
     NewShop
@@ -250,6 +252,7 @@ priv fn is_list(ask: Ask) -> bool {
     match ask {
         .CleanTask | .Nodes | .ActiveTasks | .TaskHistory | .LinkModels | .Catalog | .HealthAll | .Ranks | .HealthOne | .Keys | .Channels | .Logs | .Audit | .Drawings | .Works | .Found | .Person | .Stat | .Users | .Groups | .Codes | .Plans | .Subs | .Offers | .OwnSubs | .Me | .Sessions | .Orders | .Quote(_) | .Usage | .Models | .Vendors | .Options | .Uptime | .PageText => true,
         .Rig(a) => a != RigAsk.Save && a != RigAsk.Drop,
+        .Gear(a) => match a { .Option | .List | .Detail | .Versions | .Other | .Markets | .Offers | .Code | .Offer => true, _ => false },
         _ => false,
     }
 }
@@ -272,7 +275,8 @@ priv fn start_call(mut s: State, move c: Call, mut cmds: web.Cmds<Msg>) {
     c.id = CALL_BASE + s.last_call
     let req = web.FetchReq.new(c.method, c.url)
     if !c.body.is_empty() { req.header("Content-Type", "application/json") }
-    if !s.token.is_empty() && c.ask != Ask.Refresh {
+    // The key of this session stays with this gateway.
+    if !s.token.is_empty() && c.ask != Ask.Refresh && c.url.starts_with("/") {
         req.header("Authorization", "Bearer ${s.token}")
         req.header("New-Api-User", "${s.user.id}")
     }
@@ -322,6 +326,7 @@ pub fn init(mut s: State, mut cmds: web.Cmds<Msg>) {
     for i in 0..DRESS_KEYS.len() { cmds.storage_get(STORE_DRESS + i.to_u32(), DRESS_KEYS[i]) }
     cmds.storage_get(STORE_FOLD, FOLD_KEY)
     cmds.storage_get(STORE_COLUMNS, COLUMNS_KEY)
+    cmds.storage_get(STORE_GEARS, "task-plugins-view-mode")
     cmds.clock(CLOCK_ID)
     cmds.storage_get(STORE_PREFS, PREFS_KEY)
     cmds.storage_get(STORE_LANG, LANG_KEY)
@@ -361,6 +366,7 @@ priv fn visit(mut s: State, to: Route, mut cmds: web.Cmds<Msg>) {
         if to_works || (from_works && next == Route.Logs) { s.log = LogFilter { mine: s.log.mine && (from_works || s.route == Route.Logs) } }
         if to_works { s.works = WorkBook {} }
         s.rigs = RigDesk { trusted: s.rigs.trusted }
+        s.gears = GearDesk { table: s.gears.table }
     }
     s.route = next
     s.menu = .None
@@ -765,6 +771,7 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
             send(mut s, .Vendors, "GET", "/api/vendors/search?$page&keyword=${web.percent_encode(s.vendor_word.trim())}", "", mut cmds)
         }
         .Deployments => load_rigs(mut s, mut cmds),
+        .Plugins => load_gears(mut s, mut cmds),
         .DashUsers => load_usage(mut s, "/api/data/users", s.now - s.dash.rank_days * DAY, s.now, "", mut cmds),
         .Profile => {
             send(mut s, .Me, "GET", "/api/user/self", "", mut cmds)
@@ -1017,6 +1024,9 @@ priv fn chat_news(mut s: State, name: str, data: str, mut cmds: web.Cmds<Msg>) -
             // Whether something in a preview could be loaded: "1\n<name>" or "0\n<name>".
             if ms == 1 { s.works.good.push(rest) } else { s.works.bad.push(rest) }
         }
+        "gear-file" => gear_file(mut s, data),
+        "gear-icon" => gear_icon_file(mut s, data),
+        "gear-more" => gear_act(mut s, .MoreLines, mut cmds),
         // An icon chosen from the computer, as `data:`; "" when the file is too big.
         "picture" => if data.is_empty() { toast(mut s, false, "Icon file must be 100 KB or smaller", mut cmds) } else if data.starts_with("data:image/") { s.gates.parts[1] = data.clone() },
         "copied" => toast(mut s, true, if data.is_empty() { "Copied to clipboard" } else { data.clone() }, mut cmds),
@@ -1291,6 +1301,7 @@ pub fn State.field_text(s: State, field: Field) -> str {
         .Option(i) => s.option_text(i),
         .GateFind => s.gates.find.clone(),
         .RigWord => s.rigs.word.clone(),
+        .Gear(f) => s.gears.typed(f),
         .RigPart(n) => s.rigs.part(n.to_u64()),
         .GatePart(n) => s.gates.part(n.to_u64()),
         .OptionCell(row, col) => s.option_rows[row][col].clone(),
@@ -1441,6 +1452,7 @@ priv fn typed(mut s: State, field: Field, move text: str, mut cmds: web.Cmds<Msg
             s.rigs.word = text
             cmds.timeout(TIMER_SEARCH, 500)
         }
+        .Gear(f) => gear_typed(mut s, f, text),
         .RigPart(n) => rig_typed(mut s, n.to_u64(), text, mut cmds),
         .GatePart(n) => if n.to_u64() < s.gates.parts.len() { s.gates.parts[n.to_u64()] = text },
         .KeyName => {
@@ -3089,6 +3101,12 @@ priv fn menu_selector(m: Menu, s_mobile: bool) -> str {
         .RigMoney => "#menu-rig-money",
         .RigBox => "#menu-rig-box",
         .RigStream => "#menu-rig-stream",
+        .GearRow(i) => "#menu-gear-$i",
+        .GearHelp => "#menu-gear-help",
+        .GearOrder(n) => "#menu-gear-order-$n",
+        .GearAgainst => "#menu-gear-against",
+        .GearHook => "#menu-gear-hook",
+        .GearSite => "#menu-gear-site",
     }
 }
 
@@ -3582,6 +3600,7 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
         .GateBare => s.gates.parts[1] = "",
         .GateJson => s.gates.json = !s.gates.json,
         .Rig(act) => rig_act(mut s, act, mut cmds),
+        .Gear(act) => gear_act(mut s, act, mut cmds),
         .PancakeMake(sure) => {
             if s.gates.making || s.gates.looking || !s.pancake_ready() { return false }
             let back = s.gate("WaffoPancakeReturnURL").trim().clone()
@@ -3897,7 +3916,10 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                     let how = "remove_from_channels=${s.drop_from_channels}&remove_pricing=${s.drop_price}"
                     send(mut s, .DropModel, "DELETE", "/api/models/$id?$how", "", mut cmds)
                 }
-                .Rig(_) => s.busy = false,
+                .Rig(_) | .GearUsed | .GearUpload | .GearSources => s.busy = false,
+                .GearsOff => turn_gears(mut s, false, mut cmds),
+                .GearSwitch => switch_gear(mut s, "", mut cmds),
+                .GearDrop => drop_gear(mut s, "", mut cmds),
                 .DeleteRig(i) => if i < s.rigs.rows.len() { send(mut s, .Rig(.Drop), "DELETE", "/api/deployments/${web.percent_encode(s.rigs.rows[i].id)}", "", mut cmds) } else { s.busy = false },
                 .DeleteVendor(id) => send(mut s, .DropVendor, "DELETE", "/api/vendors/$id", "", mut cmds),
             }
@@ -4561,7 +4583,7 @@ priv fn open_sheet(mut s: State, sheet: Sheet, mut cmds: web.Cmds<Msg>) {
             cmds.focus_sel("#name")
         }
         .Rig => open_new_rig(mut s, mut cmds),
-        .Look | .Model | .SquareFilters | .SquareModel | .GroupDetail | .GroupGuide | .None => {},
+        .Look | .Gear | .Model | .SquareFilters | .SquareModel | .GroupDetail | .GroupGuide | .None => {},
     }
     s.sheet = sheet
 }
@@ -4586,6 +4608,7 @@ pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool 
             use_theme(s, mut cmds)
             return false
         }
+        .Storage(STORE_GEARS, text) => s.gears.table = text == "table",
         .Storage(STORE_COLUMNS, text) => {
             if text.is_empty() { return false }
             let off: Vec<str> = []
@@ -4727,7 +4750,7 @@ priv fn answered(mut s: State, id: u32, status: u32, body: str, mut cmds: web.Cm
     for i in 0..s.calls.len() { if s.calls[i].id == id { at = i } }
     if at == s.calls.len() { return false }
     let call = s.calls.remove(at) catch { _ => return false }
-    if status == 401 && s.auth == Auth.In && !call.again && call.ask != Ask.Refresh {
+    if status == 401 && s.auth == Auth.In && !call.again && call.url.starts_with("/") && call.ask != Ask.Refresh {
         // The token ran out: get a new one, then send this again.
         call.again = true
         s.waiting.push(move call)
@@ -4735,7 +4758,7 @@ priv fn answered(mut s: State, id: u32, status: u32, body: str, mut cmds: web.Cm
         return false
     }
     let r = std.json.decode<Reply>(body) ?? Reply { message: if status == 0 { "Could not reach the server" } else { "The server answered $status" } }
-    finish(mut s, call.ask, r, body, mut cmds)
+    if call.ask is .Gear(what) { gear_answer(mut s, what, status.to_i64(), r, body, mut cmds) } else { finish(mut s, call.ask, r, body, mut cmds) }
     true
 }
 
@@ -5755,6 +5778,7 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
             }
         }
         .Rig(what) => rig_answer(mut s, what, r, body, mut cmds),
+        .Gear(_) => {},
         .Shops => {
             s.gates.looking = false
             if (std.json.decode<PayState>(body) ?? PayState {}).message != "success" {

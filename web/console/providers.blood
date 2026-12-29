@@ -59,10 +59,14 @@ pub fn providers() -> Vec<Provider> {
     ]
 }
 
+/// Channel types only plugins serve: the picker does not offer them.
+priv const PLUGIN_KINDS: [(i64, str); 8] = [(7, "OhMyGPT"), (16, "Zhipu"), (36, "SunoAPI"), (50, "Kling"), (51, "Jimeng"), (52, "Vidu"), (54, "Doubao"), (55, "Sora")]
+
 pub fn provider_name(kind: i64) -> str {
     for p in providers() {
         if p.kind == kind { return p.name.clone() }
     }
+    for (k, name) in PLUGIN_KINDS { if k == kind { return name.clone() } }
     "Unknown"
 }
 
@@ -70,5 +74,5 @@ pub fn provider_icon(kind: i64) -> str {
     for p in providers() {
         if p.kind == kind { return p.icon.clone() }
     }
-    "brand-openai"
+    match kind { 50 => "brand-kling", 51 => "brand-jimeng", 52 => "brand-vidu", 54 => "brand-doubao", 55 => "brand-sora", 16 => "brand-zhipu", _ => "brand-openai" }
 }

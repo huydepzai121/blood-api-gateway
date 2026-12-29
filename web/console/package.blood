@@ -3,7 +3,7 @@ Package {
     name: "console"
     src: "."
     entry: "console.root"
-    deps: [Dep { name: "web", caps: [] }]
+    deps: [Dep { name: "web", caps: [] }, Dep { name: "js", caps: [] }]
     caps: []
     test_caps: []
     ffi: Ffi { symbols: ["bw_*"] }

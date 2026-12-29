@@ -123,8 +123,6 @@
     },
   };
 
-  // Port message: the server's answer {url, data}. Posts the signed order to the payment gateway, in a new
-  // tab where the browser allows that after a request (Safari does not).
   // Shows someone's own HTML (`data-page`) in a frame that may not run scripts.
   const show = (el) => { if (el.sandbox?.length && !el.sandbox.contains("allow-scripts") && el.srcdoc !== el.dataset.page) el.srcdoc = el.dataset.page || ""; };
   hooks.page = { mounted: show, updated: show };
@@ -306,6 +304,74 @@
     },
   };
 
+  // Pictures the page may not link to: those behind the session's key, and those of other sites, whose servers call an
+  // SVG plain text. Port message to `pictures`: {token, user, urls}. An image with `data-picture` shows its address once
+  // it is here; one of another site is fetched without the key, and only shown when it matches `data-sha`.
+  const pictures = new Map();
+  const place = (el) => {
+    const url = el.dataset.picture;
+    const kept = pictures.get(url);
+    if (typeof kept === "string") { if (el.src !== kept) el.src = kept; return; }
+    if (!kept && /^https?:\/\//i.test(url)) bring(url, {}, el.dataset.sha);
+  };
+  const bring = async (url, headers, sha) => {
+    pictures.set(url, true);
+    try {
+      const got = await fetch(url, { headers });
+      if (!got.ok) throw 0;
+      const bytes = await got.arrayBuffer();
+      if (bytes.byteLength > 512 * 1024) throw 0;
+      if (sha && crypto.subtle) {
+        const sum = [...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))].map((b) => b.toString(16).padStart(2, "0")).join("");
+        if (sum !== sha) throw 0;
+      }
+      const kind = got.headers.get("content-type") || "";
+      const type = /^image\//.test(kind) ? kind : /\.png($|\?)/i.test(url) ? "image/png" : "image/svg+xml";
+      pictures.set(url, URL.createObjectURL(new Blob([bytes], { type })));
+      for (const el of document.querySelectorAll("img[data-picture]")) if (el.dataset.picture === url) place(el);
+    } catch { pictures.set(url, false); }
+  };
+  hooks.pictured = { mounted: place, updated: place };
+  hooks.pictures = {
+    onPort(_el, message) {
+      const { token, user, urls } = JSON.parse(message);
+      for (const url of urls) if (url.startsWith("/")) bring(url, { Authorization: `Bearer ${token}`, "New-Api-User": user });
+    },
+  };
+
+  // A plugin's code or picture from the computer, chosen or dropped: `data-news` "<name>\n<text or data URL>".
+  const hand = (file, news, ctx) => {
+    if (!file) return;
+    const code = news === "gear-file";
+    if (file.size > (code ? 8 : 0.5) * 1024 * 1024) return ctx.push(news, `${file.name}\n${code ? "" : "big"}`);
+    const reader = new FileReader();
+    reader.addEventListener("load", () => ctx.push(news, `${file.name}\n${reader.result}`));
+    if (code) reader.readAsText(file); else reader.readAsDataURL(file);
+  };
+  hooks.jsfile = {
+    mounted(el, ctx) {
+      el.addEventListener("change", () => { const file = el.files?.[0]; hand(file, el.dataset.news, ctx); el.value = ""; });
+    },
+  };
+  hooks.jsdrop = {
+    mounted(el, ctx) {
+      const mark = (on) => { el.classList.toggle("border-primary", on); el.classList.toggle("bg-primary/5", on); };
+      el.addEventListener("dragover", (e) => { e.preventDefault(); mark(true); });
+      el.addEventListener("dragleave", () => mark(false));
+      el.addEventListener("drop", (e) => { e.preventDefault(); mark(false); hand(e.dataTransfer.files?.[0], "gear-file", ctx); });
+    },
+  };
+
+  // Asks for more lines of a long text when its end comes into view.
+  hooks.more = {
+    mounted(el, ctx) {
+      const eye = new IntersectionObserver(([entry]) => { if (entry.isIntersecting) { eye.disconnect(); ctx.push("gear-more", ""); } }, { rootMargin: "600px" });
+      eye.observe(el);
+    },
+  };
+
+  // Port message: the server's answer {url, data}. Posts the signed order to the payment gateway, in a new
+  // tab where the browser allows that after a request (Safari does not).
   hooks.pay = {
     onPort(_el, message) {
       const { url, data } = JSON.parse(message);
