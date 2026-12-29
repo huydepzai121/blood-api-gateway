@@ -66,6 +66,9 @@ CREATE TABLE IF NOT EXISTS mail_asks(address TEXT NOT NULL, at INTEGER NOT NULL)
 CREATE TABLE IF NOT EXISTS email_flows(
   hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL, session_hash TEXT NOT NULL, email TEXT NOT NULL, current TEXT NOT NULL,
   new_hash TEXT NOT NULL, old_hash TEXT NOT NULL, tries INTEGER NOT NULL, resend_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS oauth_flows(
+  hash TEXT PRIMARY KEY, provider TEXT NOT NULL, intent TEXT NOT NULL, user_id INTEGER NOT NULL, session_hash TEXT NOT NULL,
+  browser TEXT NOT NULL, aff TEXT NOT NULL, expires_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS model_prices(
   model_name TEXT PRIMARY KEY, per_call REAL NOT NULL, input REAL NOT NULL, completion REAL NOT NULL, cache REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS perf_metrics(
@@ -89,6 +92,13 @@ pub fn create_schema() needs { sql.Db } fails { sql.Error } {
         for name in ["aff_count", "aff_quota", "aff_history", "inviter_id"] {
             sql.exec_script("ALTER TABLE users ADD COLUMN $name INTEGER NOT NULL DEFAULT 0")?
         }
+    }
+    let linked = try sql"SELECT github_id FROM users LIMIT 1".scalar_opt<str>()
+    if linked.is_err() {
+        for name in ["github_id", "discord_id", "oidc_id", "linux_do_id"] {
+            sql.exec_script("ALTER TABLE users ADD COLUMN $name TEXT NOT NULL DEFAULT ''; CREATE UNIQUE INDEX IF NOT EXISTS idx_users_$name ON users($name) WHERE $name <> ''")?
+        }
+        sql.exec_script("ALTER TABLE auth_sessions ADD COLUMN login_method TEXT NOT NULL DEFAULT 'password'")?
     }
 }
 

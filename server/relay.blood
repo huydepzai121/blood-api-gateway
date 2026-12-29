@@ -45,6 +45,16 @@ pub struct Flight {
     session: str = "",
     /// The caller's `anthropic-beta` header.
     beta: str = "",
+    /// Set for calls that aren't about models: signing in through another service, and card payments.
+    errand: Option<Errand> = .None,
+}
+
+/// A flight that carries an errand.
+pub fn Flight.for_errand(move e: Errand, request_id: str) -> Flight needs { std.sys.Clock } {
+    Flight {
+        username: "", channel_id: 0, model: "", group: "", path: "", request_id: request_id.clone(), stream: false, started_ns: std.sys.Clock.now(),
+        token: Token {}, way: .OpenAi, heard: .OpenAi, voice: Voice { way: .OpenAi, stream: false, model: "" }, errand: .Some(move e),
+    }
 }
 
 /// The call to channel `c`, or why it cannot be made.

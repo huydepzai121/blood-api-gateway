@@ -40,6 +40,12 @@ pub fn refuse(message: str) -> http.Response {
     json_reply(200, "{\"message\":$m,\"message_key\":$m,\"success\":false}")
 }
 
+/// A refusal with a status of its own.
+pub fn refuse_status(status: u16, message: str) -> http.Response {
+    let m = jstr(message)
+    json_reply(status, "{\"message\":$m,\"message_key\":$m,\"success\":false}")
+}
+
 pub fn json_reply(status: u16, body: str) -> http.Response {
     http.Response.text(status, body.clone())
         .with_content_type("application/json; charset=utf-8")

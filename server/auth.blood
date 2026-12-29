@@ -13,7 +13,7 @@ pub const ROLE_ADMIN: i64 = 10
 pub const ROLE_ROOT: i64 = 100
 
 /// The columns of `User`, for `sql.unsafe_raw`.
-priv const USER_COLUMNS: str = "id, username, password, display_name, role, status, email, quota, used_quota, request_count, \"group\" AS grp, aff_code, setting, created_at, last_login_at, aff_count, aff_quota, aff_history, inviter_id"
+priv const USER_COLUMNS: str = "id, username, password, display_name, role, status, email, quota, used_quota, request_count, \"group\" AS grp, aff_code, setting, created_at, last_login_at, aff_count, aff_quota, aff_history, inviter_id, github_id, discord_id, oidc_id, linux_do_id"
 
 @derive(sql.Row)
 pub struct User {
@@ -21,10 +21,11 @@ pub struct User {
     pub email: str, pub quota: i64, pub used_quota: i64, pub request_count: i64, pub grp: str, pub aff_code: str,
     pub setting: str, pub created_at: i64, pub last_login_at: i64,
     pub aff_count: i64, pub aff_quota: i64, pub aff_history: i64, pub inviter_id: i64,
+    pub github_id: str, pub discord_id: str, pub oidc_id: str, pub linux_do_id: str,
 }
 
 @derive(sql.Row)
-priv struct SessionRow { sid: str, user_id: i64, created_at: i64, last_active_at: i64, expires_at: i64 }
+priv struct SessionRow { sid: str, user_id: i64, created_at: i64, last_active_at: i64, expires_at: i64, login_method: str }
 
 pub fn User.find(id: i64) -> Option<User> needs { sql.Db } {
     sql"SELECT ${sql.unsafe_raw(USER_COLUMNS)} FROM users WHERE id = $id".query_opt<User>() ?? .None
@@ -39,8 +40,8 @@ pub fn User.json(u: User) -> str {
     }
     let out = "{\"aff_code\":${jstr(u.aff_code)},\"aff_count\":${u.aff_count},\"aff_history_quota\":${u.aff_history},\"aff_quota\":${u.aff_quota},"
     out.push("\"display_name\":${jstr(u.display_name)},\"email\":${jstr(u.email)},\"group\":${jstr(u.grp)},")
-    out.push("\"discord_id\":\"\",\"github_id\":\"\",\"linux_do_id\":\"\",\"oidc_id\":\"\",\"telegram_id\":\"\",\"wechat_id\":\"\",")
-    out.push("\"has_password\":true,\"id\":${u.id},\"inviter_id\":${u.inviter_id},\"permissions\":$perms,\"quota\":${u.quota},")
+    out.push("\"discord_id\":${jstr(u.discord_id)},\"github_id\":${jstr(u.github_id)},\"linux_do_id\":${jstr(u.linux_do_id)},\"oidc_id\":${jstr(u.oidc_id)},\"telegram_id\":\"\",\"wechat_id\":\"\",")
+    out.push("\"has_password\":${!u.password.is_empty()},\"id\":${u.id},\"inviter_id\":${u.inviter_id},\"permissions\":$perms,\"quota\":${u.quota},")
     out.push("\"request_count\":${u.request_count},\"role\":${u.role},\"setting\":${jstr(u.setting)},\"sidebar_modules\":\"\",")
     out.push("\"status\":${u.status},\"stripe_customer\":\"\",\"used_quota\":${u.used_quota},\"username\":${jstr(u.username)}}")
     out
@@ -77,7 +78,7 @@ pub fn current_user(req: http.Request) -> Option<User> needs { sql.Db, std.sys.C
     if user.status == 1 { .Some(user) } else { .None }
 }
 
-priv fn cookie_value(req: http.Request, name: str) -> str {
+pub fn cookie_value(req: http.Request, name: str) -> str {
     let .Some(all) = req.header("Cookie") else { return "" }
     for part in all.split(";") {
         let item = part.trim()
@@ -95,7 +96,7 @@ priv fn with_cookies(move r: http.Response, refresh: str, max_age: i64) -> http.
 
 priv fn session_reply(user: User, access: str, refresh: str, s: SessionRow, agent: str, now: i64) -> http.Response {
     let out = "{\"access_expires_at\":${now + ACCESS_SECONDS},\"access_token\":${jstr(access)},\"session\":{\"sid\":${jstr(s.sid)},"
-    out.push("\"current\":true,\"login_method\":\"password\",\"ip\":\"\",\"user_agent\":${jstr(agent)},\"created_at\":${s.created_at},")
+    out.push("\"current\":true,\"login_method\":${jstr(s.login_method)},\"ip\":\"\",\"user_agent\":${jstr(agent)},\"created_at\":${s.created_at},")
     out.push("\"last_active_at\":$now,\"expires_at\":${s.expires_at}},\"token_type\":\"Bearer\",\"user\":${user.json()}}")
     with_cookies(ok_data(out), refresh, REFRESH_SECONDS)
 }
@@ -108,6 +109,7 @@ priv const NO_ACCOUNT: str = "argon2id$$00000000000000000000000000000000$$000000
 
 pub fn sign_in(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let body = std.json.decode_bytes<Credentials>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    if !setting_on("PasswordLoginEnabled") { return refuse("Password login has been disabled by administrator") }
     if body.username.is_empty() || body.password.is_empty() { return refuse("Invalid parameters") }
     let name = body.username.trim()
     let found = sql"SELECT ${sql.unsafe_raw(USER_COLUMNS)} FROM users WHERE username = $name OR (email <> '' AND email = $name)".query_opt<User>()?
@@ -118,16 +120,20 @@ pub fn sign_in(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock
     if !password_matches(body.password, user.password) || user.status != 1 {
         return refuse("Username or password is incorrect, or user has been banned")
     }
+    open_session(user, "password", req.header("User-Agent") ?? "")?
+}
+
+/// Signs `user` in: a new session, its access token in the answer and its refresh token in a cookie.
+pub fn open_session(user: User, method: str, agent: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let now = now_s()
     let sid = random_text(32)
     let refresh = "$sid.${random_text(48)}"
     let access = random_text(64)
-    let agent = req.header("User-Agent") ?? ""
     let expires = now + REFRESH_SECONDS
     let _ = sql"DELETE FROM auth_sessions WHERE expires_at <= $now".exec()?
-    let _ = sql"INSERT INTO auth_sessions(sid, user_id, refresh_hash, access_hash, access_expires_at, expires_at, user_agent, created_at, last_active_at) VALUES($sid, ${user.id}, ${digest(refresh)}, ${digest(access)}, ${now + ACCESS_SECONDS}, $expires, $agent, $now, $now)".exec()?
+    let _ = sql"INSERT INTO auth_sessions(sid, user_id, refresh_hash, access_hash, access_expires_at, expires_at, user_agent, login_method, created_at, last_active_at) VALUES($sid, ${user.id}, ${digest(refresh)}, ${digest(access)}, ${now + ACCESS_SECONDS}, $expires, $agent, $method, $now, $now)".exec()?
     let _ = sql"UPDATE users SET last_login_at = $now WHERE id = ${user.id}".exec()?
-    session_reply(user, access, refresh, SessionRow { sid, user_id: user.id, created_at: now, last_active_at: now, expires_at: expires }, agent, now)
+    session_reply(user, access, refresh, SessionRow { sid, user_id: user.id, created_at: now, last_active_at: now, expires_at: expires, login_method: method.clone() }, agent, now)
 }
 
 /// Trades the refresh cookie for a new access token.
@@ -136,7 +142,7 @@ pub fn refresh_session(req: http.Request) -> http.Response needs { sql.Db, std.s
     if refresh.is_empty() { return unauthorized("Unauthorized") }
     let now = now_s()
     let hash = digest(refresh)
-    let found = sql"SELECT sid, user_id, created_at, last_active_at, expires_at FROM auth_sessions WHERE refresh_hash = $hash AND expires_at > $now".query_opt<SessionRow>()?
+    let found = sql"SELECT sid, user_id, created_at, last_active_at, expires_at, login_method FROM auth_sessions WHERE refresh_hash = $hash AND expires_at > $now".query_opt<SessionRow>()?
     let .Some(s) = found else { return with_cookies(unauthorized("Unauthorized"), "", 0) }
     let .Some(user) = User.find(s.user_id) else { return with_cookies(unauthorized("Unauthorized"), "", 0) }
     if user.status != 1 { return with_cookies(unauthorized("Unauthorized"), "", 0) }

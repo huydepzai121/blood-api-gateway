@@ -187,9 +187,6 @@ priv fn setting_problem(o: Setting) -> Option<str> {
     if o.key.is_empty() || o.key.len() > 100 || o.value.len() > 1_000_000 { return .Some("Invalid parameters") }
     if o.key.starts_with("payment_setting.compliance") { return .Some("Invalid parameters") }
     if (d == "true" || d == "false") && v != "true" && v != "false" { return .Some("Invalid parameters") }
-    if o.key == "PasswordLoginEnabled" && v == "false" {
-        return .Some("Password sign-in is the only method in this version, so it can't be turned off")
-    }
     if (try std.num.parse_f64(d)).is_ok() {
         let x = std.num.parse_f64(v) ?? return .Some("${o.key} must be a number")
         if x < 0.0 { return .Some("${o.key} can't be negative") }
@@ -209,6 +206,15 @@ priv fn setting_problem(o: Setting) -> Option<str> {
     if o.key.starts_with("kept.") { return .Some("Invalid parameters") }
     if o.key == "list.groups" { return groups_problem(v) }
     .None
+}
+
+/// Whether turning `key` off would leave no way to sign in.
+priv fn locks_out(key: str) -> bool needs { sql.Db } {
+    match key {
+        "PasswordLoginEnabled" => !other_ways_in(""),
+        "GitHubOAuthEnabled" | "LinuxDOOAuthEnabled" | "discord.enabled" | "oidc.enabled" => !setting_on("PasswordLoginEnabled") && !other_ways_in(key),
+        _ => false,
+    }
 }
 
 priv fn is_json(text: str) -> bool {
@@ -231,7 +237,10 @@ pub fn save_settings(req: http.Request, many: bool) -> http.Response needs { sql
         [std.json.decode_bytes<Setting>(req.body_bytes()) ?? return refuse("Invalid parameters")]
     }
     if list.len() > 200 { return refuse("Invalid parameters") }
-    for o in list { if setting_problem(o) is .Some(why) { return refuse(why) } }
+    for o in list {
+        if setting_problem(o) is .Some(why) { return refuse(why) }
+        if o.value.trim() == "false" && locks_out(o.key) { return refuse("Turn on another way to sign in first, or nobody could sign in") }
+    }
     let _ = sql.tx_write<i64>({ mut tx: sql.Tx =>
         for o in list {
             let _ = tx.exec(sql"INSERT INTO options(key, value) VALUES(${o.key}, ${o.value}) ON CONFLICT(key) DO UPDATE SET value = excluded.value")?

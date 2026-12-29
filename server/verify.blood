@@ -38,7 +38,11 @@ pub fn proof_methods(query: str) -> http.Response {
     ok_data("{\"scope\":${jstr(scope)},\"methods\":[{\"method\":\"password\",\"available\":true}],\"oauth_providers\":[],\"password_encryption_enabled\":false}")
 }
 
-pub fn session_hash(req: http.Request) -> str { digest(req.bearer() ?? "") }
+/// Names the caller's session. Unlike the access token, it stays the same for as long as they are signed in.
+pub fn session_hash(req: http.Request) -> str needs { sql.Db } {
+    let found: Option<str> = sql"SELECT sid FROM auth_sessions WHERE access_hash = ${digest(req.bearer() ?? "")}".scalar_opt<str>() ?? .None
+    found ?? ""
+}
 
 /// `POST /api/verify`: checks the password and hands out the proof.
 pub fn verify_person(user: User, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {

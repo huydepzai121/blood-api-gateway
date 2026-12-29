@@ -53,6 +53,7 @@ pub fn answer(req: http.Request, path: str, web_dir: str, started: i64, rid: str
         "POST /api/user/epay/notify" => return payment_news(std.text.from_utf8_lossy(req.body_bytes()))?,
         "POST /api/user/login" => return sign_in(req)?,
         "POST /api/user/register" => return register(req)?,
+        "POST /api/oauth/state" => return start_flow(req)?,
         "GET /api/verification" => return send_sign_up_code(req, query)?,
         "GET /api/reset_password" => return send_reset_link(req, query)?,
         "POST /api/user/reset" => return reset_password(req)?,
@@ -203,7 +204,7 @@ priv fn chats_of(presets: str) -> str {
 }
 
 /// Settings this version cannot change yet, at New API's defaults.
-priv const STATUS_DEFAULTS: str = "\"custom_currency_exchange_rate\":1,\"custom_currency_symbol\":\"¤\",\"default_use_auto_group\":false,\"discord_client_id\":\"\",\"enable_batch_update\":false,\"enable_drawing\":true,\"enable_task\":true,\"github_client_id\":\"\",\"linuxdo_client_id\":\"\",\"linuxdo_minimum_trust_level\":0,\"log_export_enabled\":false,\"mj_notify_enabled\":false,\"oidc_authorization_endpoint\":\"\",\"oidc_client_id\":\"\",\"oidc_display_name\":\"OIDC\",\"passkey_allow_insecure\":false,\"passkey_attachment\":\"\",\"passkey_display_name\":\"New API\",\"passkey_rp_id\":\"localhost\",\"passkey_rp_ids\":[\"localhost\"],\"passkey_user_verification\":\"preferred\",\"quota_remind_enabled\":true,\"quota_remind_threshold\":1000,\"telegram_bot_name\":\"\",\"telegram_oauth_configured\":false,\"turnstile_site_key\":\"\",\"wechat_qrcode\":\"\""
+priv const STATUS_DEFAULTS: str = "\"custom_currency_exchange_rate\":1,\"custom_currency_symbol\":\"¤\",\"default_use_auto_group\":false,\"enable_batch_update\":false,\"enable_drawing\":true,\"enable_task\":true,\"log_export_enabled\":false,\"mj_notify_enabled\":false,\"passkey_allow_insecure\":false,\"passkey_attachment\":\"\",\"passkey_display_name\":\"New API\",\"passkey_rp_id\":\"localhost\",\"passkey_rp_ids\":[\"localhost\"],\"passkey_user_verification\":\"preferred\",\"quota_remind_enabled\":true,\"quota_remind_threshold\":1000,\"telegram_bot_name\":\"\",\"telegram_oauth_configured\":false,\"turnstile_site_key\":\"\",\"wechat_qrcode\":\"\""
 
 /// A list setting as JSON, or an empty list while its switch is off.
 priv fn shown_list(key: str, on: str) -> str needs { sql.Db } { if setting_on(on) { setting(key) } else { "[]" } }
@@ -220,8 +221,8 @@ priv fn status(started: i64) -> http.Response needs { sql.Db } {
     out.push("\"self_use_mode_enabled\":${setting_on("SelfUseModeEnabled")},\"demo_site_enabled\":${setting_on("DemoSiteEnabled")},")
     out.push("\"register_enabled\":${setting_on("RegisterEnabled")},\"password_login_enabled\":${setting_on("PasswordLoginEnabled")},")
     out.push("\"password_register_enabled\":${setting_on("PasswordRegisterEnabled")},\"password_login_encryption_enabled\":false,")
-    out.push("\"email_verification\":${setting_on("EmailVerificationEnabled")},\"turnstile_check\":false,\"github_oauth\":false,\"discord_oauth\":false,")
-    out.push("\"linuxdo_oauth\":false,\"oidc_enabled\":false,\"telegram_oauth\":false,\"wechat_login\":false,\"passkey_login\":false,")
+    out.push("\"email_verification\":${setting_on("EmailVerificationEnabled")},\"turnstile_check\":false,\"github_oauth\":${setting_on("GitHubOAuthEnabled")},\"github_client_id\":${jstr(setting("GitHubClientId"))},\"discord_oauth\":${setting_on("discord.enabled")},\"discord_client_id\":${jstr(setting("discord.client_id"))},")
+    out.push("\"linuxdo_oauth\":${setting_on("LinuxDOOAuthEnabled")},\"linuxdo_client_id\":${jstr(setting("LinuxDOClientId"))},\"linuxdo_minimum_trust_level\":${setting_int("LinuxDOMinimumTrustLevel")},\"oidc_enabled\":${setting_on("oidc.enabled")},\"oidc_client_id\":${jstr(setting("oidc.client_id"))},\"oidc_authorization_endpoint\":${jstr(setting("oidc.authorization_endpoint"))},\"oidc_display_name\":${jstr(oidc_name())},\"telegram_oauth\":false,\"wechat_login\":false,\"passkey_login\":false,")
     out.push("\"checkin_enabled\":false,\"default_collapse_sidebar\":${setting_on("DefaultCollapseSidebar")},")
     out.push("\"user_agreement_enabled\":${!setting("legal.user_agreement").trim().is_empty()},\"privacy_policy_enabled\":${!setting("legal.privacy_policy").trim().is_empty()},\"HeaderNavModules\":\"\",\"SidebarModulesAdmin\":\"\",")
     out.push("\"announcements_enabled\":${setting_on("console_setting.announcements_enabled")},\"announcements\":${shown_list("list.announcements", "console_setting.announcements_enabled")},")

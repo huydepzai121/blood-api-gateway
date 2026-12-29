@@ -103,7 +103,7 @@ priv fn keeps_back(flights: std.sync.Shared<std.sync.Mutex<Map<u64, Flight>>>, i
     std.sync.Shared.with_mutex(flights, { mut all =>
         let back = false
         let _ = all.modify(id, { mut f =>
-            back = f.is_test || (f.tries > 0 && !f.rest.is_empty() && code_in(f.retry_on, status))
+            back = f.is_test || f.errand.is_some() || (f.tries > 0 && !f.rest.is_empty() && code_in(f.retry_on, status))
             if !back {
                 // This reply is final, so the request is not needed again.
                 f.body = []
@@ -132,7 +132,33 @@ priv fn decide(flights: std.sync.Shared<std.sync.Mutex<Map<u64, Flight>>>, react
     let body = move h.body
     if move flight is .Some(f) {
         let text = std.text.from_utf8_lossy(body)
-        if f.is_test {
+        if f.errand is .Some(_) {
+            let let_go = std.mem.replace(mut f.errand, .None)
+            let .Some(e) = move let_go else { return }
+            let next = e.go_on(status, text) catch { why => {
+                std.sys.Stdio.eprintln("request ${f.request_id} failed: $why")
+                Next.Done(json_reply(500, "{\"message\":\"Please try again later.\",\"message_key\":\"Please try again later.\",\"success\":false}"))
+            } }
+            f.errand = .Some(move e)
+            match move next {
+                .Call(upstream) => {
+                    std.sync.Shared.with_mutex(flights, { mut all => all.insert(id, move f) })
+                    if http.PipeLane.enqueue(reactor_id, h.conn, h.meta, move upstream, http.FlightId.new(id), h.head_only, h.minor) { return }
+                    out.push(.Abort { conn: h.conn })
+                    return
+                },
+                .Done(r) => {
+                    status = r.status
+                    body = std.bytes.of_str(std.text.from_utf8_lossy(r.body.as_bytes())).clone()
+                    headers = http.ClientHeaders.new()
+                    let _ = try headers.set("Content-Type", r.content_type)
+                    for one in r.headers.split("\r\n") {
+                        let line = one.clone()
+                        if (try line.find(":")).ok() is .Some(at) { let _ = try headers.append(line[0..at].clone(), line[at + 1..line.len()].trim().clone()) }
+                    }
+                },
+            }
+        } else if f.is_test {
             let ms = std.num.max(((std.sys.Clock.now() - f.started_ns) / 1_000_000).to_i64(), 1)
             body = std.bytes.of_str(judge(f, status, text, ms)).clone()
             f.heard = f.way

@@ -26,6 +26,16 @@ pub layer Exchange.Gateway(web_dir: str, started: i64, flights: std.sync.Shared<
                     },
                 }
             }
+            let provider = asked_provider(path)
+            if !provider.is_empty() && req.method() is .Get {
+                return match plan_oauth(req, provider, rid)? {
+                    .Refuse(r) => .Reply(r),
+                    .Send { flight, upstream } => {
+                        std.sync.Shared.with_mutex(flights, { mut all => all.insert(meta.request_id, move flight) })
+                        .Pipe { upstream, flight: http.FlightId.new(meta.request_id) }
+                    },
+                }
+            }
             .Reply(answer(req, path, web_dir, started, rid)?.with_header("X-Oneapi-Request-Id", rid))
         } catch {
             sql.Error.Busy => .Reply(json_reply(503, "{\"message\":\"The database is busy, try again\",\"success\":false}")),
@@ -62,10 +72,18 @@ pub layer Exchange.Gateway(web_dir: str, started: i64, flights: std.sync.Shared<
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
         let ended = std.sync.Shared.with_mutex(flights, { mut all => all.remove(meta.request_id) })
         if ended is .Some(f) {
-            if f.is_test { return }
+            if f.is_test || f.errand.is_some() { return }
             settle(f) catch { e => std.sys.Stdio.eprintln("usage of request ${f.request_id} was not recorded: $e") }
         }
     }
+}
+
+/// The name in `/api/oauth/:provider`, or "" for any other path.
+priv fn asked_provider(path: str) -> str {
+    let head = "/api/oauth/"
+    if !path.starts_with(head) { return "" }
+    let name = path[head.len()..path.len()].clone()
+    if name.contains("/") { "" } else { name }
 }
 
 /// The id in `/api/channel/test/:id`, or 0 for any other path.

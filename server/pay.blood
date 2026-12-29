@@ -116,7 +116,7 @@ pub fn start_payment(me: User, req: http.Request) -> http.Response needs { sql.D
     json_reply(200, "{\"message\":\"success\",\"data\":{${data[1..data.len() - 1]}},\"url\":${jstr("${trimmed_base(g.address)}/submit.php")}}")
 }
 
-priv fn trimmed_base(address: str) -> str {
+pub fn trimmed_base(address: str) -> str {
     let a = address.trim()
     let n = a.len()
     while a[0..n].ends_with("/") { n -= 1 }
@@ -251,3 +251,5 @@ pub fn list_orders(query: str, owner: Option<i64>) -> http.Response needs { sql.
     for o in rows { items.push(o.json()) }
     ok_data(page.json(total, items, ""))
 }
+
+pub fn checkout_made(_e: Errand, _status: u16, _reply: str) -> http.Response needs { sql.Db } fails { sql.Error } { refuse("Failed to start payment") }
