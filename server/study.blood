@@ -1,0 +1,332 @@
+/// Model metadata from New API's public catalogue: what differs from the entries here, and taking it over.
+///
+/// The catalogue is two files, one of models and one of vendors, in Chinese, English or Japanese. Both are read
+/// for the preview and again before anything is written, so nothing is applied that wasn't seen.
+namespace server
+
+priv const CATALOGUE: str = "https://basellm.github.io/llm-metadata"
+priv const STUDY_LIMIT: http.ClientTimeout = http.ClientTimeout { connect_ms: 10_000, headers_ms: 15_000, total_ms: 15_000, idle_ms: 15_000 }
+/// The order in which fields are compared.
+priv const FACTS: [str; 7] = ["description", "icon", "tags", "vendor", "endpoints", "name_rule", "status"]
+
+/// What can be synced of a model, each as JSON, in the order of `FACTS`.
+priv struct Card { name: str, facts: Vec<str>, vendor: str }
+
+priv struct FarMaker { name: str, description: str, icon: str }
+
+@derive(std.Json)
+priv struct FarModel {
+    model_name: str = "", description: Option<str> = .None, icon: Option<str> = .None, tags: Option<str> = .None, vendor_name: Option<str> = .None,
+    endpoints: Option<std.json.Value> = .None, name_rule: i64 = 0, status: i64 = 0,
+}
+@derive(std.Json)
+priv struct FarVendor { name: str = "", description: Option<str> = .None, icon: Option<str> = .None }
+@derive(std.Json)
+priv struct FarModels { success: bool = false, message: str = "", data: Option<Vec<FarModel>> = .None }
+@derive(std.Json)
+priv struct FarVendors { success: bool = false, message: str = "", data: Option<Vec<FarVendor>> = .None }
+
+@derive(std.Json)
+priv struct StudyPick { model_name: str = "", record_version: str = "", create: bool = false, fields: Option<Vec<str>> = .None }
+@derive(std.Json)
+priv struct StudyForm { locale: str = "", source_version: str = "", selections: Option<Vec<StudyPick>> = .None }
+
+/// A look at the catalogue, or a change that waits for it.
+pub struct Study {
+    locale: str,
+    models_url: str,
+    vendors_url: str,
+    models: str = "",
+    /// What to take over, or `None` for a preview.
+    form: Option<StudyForm> = .None,
+    audit: Option<Audit> = .None,
+    rid: str = "",
+}
+
+pub fn studies(method: http.Method, path: str) -> bool {
+    (path == "/api/models/sync_upstream/preview" && method is .Get) || (path == "/api/models/sync_upstream" && method is .Post)
+}
+
+priv fn locale_of(text: str) -> Option<str> {
+    match std.text.ascii_lower_str(text.trim()) { "" | "zh" | "zh-cn" => .Some("zh"), "en" => .Some("en"), "ja" => .Some("ja"), _ => .None }
+}
+
+pub fn plan_study(req: http.Request, path: str, rid: str) -> Planned needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if keep_out(req) is .Some(no) { return .Refuse(no) }
+    let form: Option<StudyForm> = .None
+    let asked = query_value(std.text.from_utf8_lossy(req.query()), "locale")
+    if req.method() is .Post {
+        let f = std.json.decode_bytes<StudyForm>(req.body_bytes()) ?? StudyForm {}
+        if (f.selections ?? []).is_empty() || f.source_version.is_empty() { return .Refuse(refuse_status(400, "Preview and select metadata changes before applying")) }
+        asked = f.locale.clone()
+        form = .Some(f)
+    }
+    let .Some(locale) = locale_of(asked) else { return .Refuse(refuse("unsupported metadata language")) }
+    let given = trimmed_base(option_value("kept.sync_base", ""))
+    let base = "${if given.is_empty() { CATALOGUE.clone() } else { given }}/api/i18n/$locale/newapi"
+    let s = Study { locale, models_url: "$base/models.json", vendors_url: "$base/vendors.json", form, audit: Audit.of(req, path), rid: rid.clone() }
+    let call = http.ClientRequest.get(s.models_url).with_timeout(STUDY_LIMIT)
+    .Send { flight: Flight.for_errand(Errand { step: .Study, study: .Some(move s) }, rid), upstream: call }
+}
+
+pub fn study_step(mut e: Errand, status: u16, reply: str) -> Next needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let taken = std.mem.replace(mut e.study, .None)
+    let .Some(s) = move taken else { return .Done(refuse("The order was lost")) }
+    let first = s.models.is_empty()
+    if status != 200 {
+        let why = if status == 502 { "the source could not be reached" } else if status == 504 { "the source did not answer in time" } else { "status code: $status" }
+        return .Done(s.done(refuse("fetch ${if first { "models" } else { "vendors" }} (${s.locale}, ${if first { s.models_url } else { s.vendors_url }}): $why"))?)
+    }
+    if first {
+        s.models = reply.clone()
+        let call = http.ClientRequest.get(s.vendors_url).with_timeout(STUDY_LIMIT)
+        e.study = .Some(move s)
+        return .Call(call)
+    }
+    let told = match read_catalogue(s.models, reply) {
+        .Err(why) => refuse(why),
+        .Ok((cards, makers)) => {
+            let version = digest("${s.locale}|${s.models}|$reply")
+            if s.form is .Some(f) { if f.source_version != version { refuse_status(409, "Upstream metadata changed; preview again") } else { apply_study(f.selections ?? [], cards, makers)? } } else { s.preview(version, cards, makers)? }
+        },
+    }
+    .Done(s.done(move told)?)
+}
+
+/// Notes a change in the audit log.
+priv fn Study.done(mut s: Study, move r: http.Response) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let audit = std.mem.replace(mut s.audit, .None)
+    if move audit is .Some(a) { a.end(r, s.rid)? }
+    r
+}
+
+/// Accepts paths by type and lists of types, but no other JSON.
+priv fn endpoints_problem(text: str) -> str {
+    if text.trim().is_empty() { return "" }
+    let v = std.json.Value.parse(text) ?? return "invalid endpoints"
+    if v.is_array() {
+        for i in 0..v.len() { if v.at_view(i) is .Some(x) { if (x.as_str() ?? "").trim().is_empty() { return "endpoint types must be non-empty strings" } } }
+        return ""
+    }
+    let .Object { keys, values } = v else { return "endpoints must be a JSON object or array" }
+    for i in 0..keys.len() {
+        if keys[i].trim().is_empty() { return "endpoint type is required" }
+        let path = values[i].as_str() ?? ""
+        if values[i].is_object() {
+            if values[i].get_view("path") is .Some(p) { path = p.as_str() ?? "" }
+            if values[i].get_view("method") is .Some(m) {
+                if !" GET POST PUT PATCH DELETE HEAD OPTIONS ".contains(" ${m.as_str() ?? "?"} ") { return "invalid endpoint HTTP method" }
+            }
+        } else if !values[i].is_str() { return "endpoint configuration must be a path or object" }
+        if !path.starts_with("/") { return "endpoint paths must start with /" }
+    }
+    ""
+}
+
+/// Both files, or what is wrong with them. Each may also be a bare list.
+priv fn read_catalogue(models: str, vendors: str) -> Result<(Vec<Card>, Vec<FarMaker>), str> {
+    let failed = "upstream metadata source reported failure"
+    let far: Vec<FarModel> = if models.trim().starts_with("[") { std.json.decode<Vec<FarModel>>(models) ?? return .Err("the list of models cannot be read") } else {
+        let r = std.json.decode<FarModels>(models) ?? return .Err("the list of models cannot be read")
+        if !r.success { return .Err(if r.message.is_empty() { failed } else { r.message }) }
+        r.data ?? []
+    }
+    let far_makers: Vec<FarVendor> = if vendors.trim().starts_with("[") { std.json.decode<Vec<FarVendor>>(vendors) ?? return .Err("the list of vendors cannot be read") } else {
+        let r = std.json.decode<FarVendors>(vendors) ?? return .Err("the list of vendors cannot be read")
+        if !r.success { return .Err(if r.message.is_empty() { failed } else { r.message }) }
+        r.data ?? []
+    }
+    let makers: Vec<FarMaker> = []
+    for v in far_makers {
+        if !v.name.trim().is_empty() { makers.push(FarMaker { name: v.name.trim().clone(), description: (v.description ?? "").clone(), icon: (v.icon ?? "").clone() }) }
+    }
+    let cards: Vec<Card> = []
+    let seen: Map<str, bool> = Map.new()
+    for m in far {
+        if m.model_name.trim().is_empty() { continue }
+        let ends = match m.endpoints { .Some(v) => if v.is_null() { "" } else { v.as_str() ?? v.encode() }, .None => "" }
+        let why = if m.name_rule < 0 || m.name_rule > 3 { "invalid metadata matching rule" } else if m.status != 0 && m.status != 1 { "invalid catalog visibility" } else { endpoints_problem(ends) }
+        if !why.is_empty() { return .Err("model ${m.model_name}: $why") }
+        if !first_time(mut seen, m.model_name) { return .Err("duplicate upstream model: ${m.model_name}") }
+        let vendor = (m.vendor_name ?? "").trim().clone()
+        cards.push(Card { name: m.model_name.clone(), facts: [jstr(m.description ?? ""), jstr(m.icon ?? ""), jstr(m.tags ?? ""), jstr(vendor), jstr(ends), "${m.name_rule}", "${m.status}"], vendor })
+    }
+    .Ok((cards, makers))
+}
+
+priv fn vendor_named(all: [Vendor], name: str) -> Option<Vendor> {
+    let want = std.text.ascii_lower_str(name.trim())
+    for v in all { if std.text.ascii_lower_str(v.name.trim()) == want { return .Some(v.clone()) } }
+    .None
+}
+
+priv fn vendor_by_id(all: [Vendor], id: i64) -> Option<Vendor> {
+    for v in all { if v.id == id { return .Some(v.clone()) } }
+    .None
+}
+
+priv fn Model.facts(m: Model, vendors: [Vendor]) -> Vec<str> {
+    let vendor = if vendor_by_id(vendors, m.vendor_id) is .Some(v) { v.name.clone() } else { "" }
+    [jstr(m.description), jstr(m.icon), jstr(m.tags), jstr(vendor), jstr(m.endpoints), "${m.name_rule}", "${m.status}"]
+}
+
+/// Changes whenever the entry here, its vendor or the vendor it would get does.
+priv fn entry_version(local: Option<Model>, vendors: [Vendor], card: Card) -> str {
+    let text = ""
+    if local is .Some(m) {
+        text = "${m.id}|${m.updated_time}|${m.sync_official}|${m.vendor_id}|${std.text.join(m.facts(vendors), "|")}"
+        if vendor_by_id(vendors, m.vendor_id) is .Some(v) { text.push("|${v.id}|${v.updated_time}") }
+    }
+    if vendor_named(vendors, card.vendor) is .Some(v) { text.push("|${v.id}|${v.updated_time}|${v.name}") }
+    digest(text)
+}
+
+/// Names that working channels serve and that have no entry.
+pub fn missing_models() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let known: Map<str, bool> = Map.new()
+    for m in all_models()? { known.insert(m.model_name.clone(), true) }
+    let out: Vec<str> = []
+    for c in served()?.channels {
+        if c.status == CHANNEL_ENABLED { for n in split_names(c.models) { if first_time(mut known, n) { out.push(n.clone()) } } }
+    }
+    out.sort()
+    out
+}
+
+priv fn Study.preview(s: Study, version: str, cards: [Card], makers: [FarMaker]) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let locals: Map<str, Model> = Map.new()
+    let far: Map<str, Card> = Map.new()
+    let site: Map<str, bool> = Map.new()
+    let every: Vec<str> = []
+    for m in all_models()? {
+        every.push(m.model_name.clone())
+        site.insert(m.model_name.clone(), true)
+        locals.insert(m.model_name.clone(), m.clone())
+    }
+    for n in missing_models()? { every.push(n.clone()); site.insert(n.clone(), true) }
+    for c in cards {
+        if site.get_view(c.name).is_none() { every.push(c.name.clone()) }
+        far.insert(c.name.clone(), c.clone())
+    }
+    every.sort()
+    let vendors = all_vendors()?
+    let out: Vec<str> = []
+    for name in every {
+        let scope = if site.get_view(name).is_some() { "site" } else { "catalog" }
+        let head = "\"model_name\":${jstr(name)},\"scope\":\"$scope\""
+        let .Some(card) = (try far.get(name)).ok() else {
+            out.push("{$head,\"kind\":\"missing_upstream\",\"record_version\":\"\",\"fields\":[]}")
+            continue
+        }
+        let local = (try locals.get(name)).ok()
+        let pairs: Vec<str> = []
+        for i in 0..FACTS.len() { pairs.push("\"${FACTS[i]}\":${card.facts[i]}") }
+        head.push(",\"record_version\":\"${entry_version(local, vendors, card)}\",\"upstream\":{${std.text.join(pairs, ",")}}")
+        if local is .Some(m) { if m.sync_official == 0 {
+            out.push("{$head,\"kind\":\"blocked\",\"fields\":[]}")
+            continue
+        } }
+        if !card.vendor.is_empty() && vendor_named(vendors, card.vendor).is_none() {
+            let known = false
+            for v in makers { if v.name == card.vendor { known = true } }
+            if !known {
+                out.push("{$head,\"kind\":\"missing_vendor\",\"fields\":[]}")
+                continue
+            }
+            head.push(",\"vendor_to_create\":${jstr(card.vendor)}")
+        }
+        let mine: Vec<str> = if local is .Some(m) { m.facts(vendors) } else { ["\"\"", "\"\"", "\"\"", "\"\"", "\"\"", "0", "0"] }
+        let fields: Vec<str> = []
+        for i in 0..FACTS.len() {
+            if local.is_none() || mine[i] != card.facts[i] { fields.push("{\"field\":\"${FACTS[i]}\",\"local\":${mine[i]},\"upstream\":${card.facts[i]}}") }
+        }
+        let kind = if local.is_none() { "create" } else if fields.is_empty() { "unchanged" } else { "update" }
+        out.push("{$head,\"kind\":\"$kind\",\"fields\":${jlist(fields)}}")
+    }
+    ok_data("{\"source\":{\"locale\":${jstr(s.locale)},\"models_url\":${jstr(s.models_url)},\"vendors_url\":${jstr(s.vendors_url)},\"version\":\"$version\"},\"candidates\":${jlist(out)}}")
+}
+
+/// One entry to write: every field, whether new or as it was, and the vendor by name.
+priv struct Written { id: i64, name: str, text: Vec<str>, rule: i64, status: i64, vendor: Option<str> }
+
+priv fn plain_text(json: str) -> str { std.json.decode<str>(json) ?? "" }
+
+/// Writes the chosen changes: all of them, or none when an entry has changed since the preview.
+priv fn apply_study(picks: [StudyPick], cards: [Card], makers: [FarMaker]) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let vendors = all_vendors()?
+    let locals = all_models()?
+    let rows: Vec<Written> = []
+    let new_makers: Vec<FarMaker> = []
+    let made: Vec<str> = []
+    let changed: Vec<str> = []
+    let seen: Vec<str> = []
+    for p in picks {
+        if seen.contains(p.model_name) || p.model_name.trim().is_empty() { return refuse_status(400, "invalid or duplicate model selection") }
+        seen.push(p.model_name.clone())
+        let card: Option<Card> = .None
+        for c in cards { if c.name == p.model_name { card = .Some(c.clone()) } }
+        let .Some(c) = card else { return refuse_status(409, "Selected upstream model is no longer available") }
+        let local: Option<Model> = .None
+        for m in locals { if m.model_name == p.model_name { local = .Some(m.clone()) } }
+        if local is .Some(m) { if m.sync_official == 0 { return refuse_status(400, "metadata sync is disabled for ${p.model_name}") } }
+        if entry_version(local, vendors, c) != p.record_version || p.create != local.is_none() {
+            return refuse_status(409, "metadata changed; preview again before applying: ${p.model_name}")
+        }
+        let fields = p.fields ?? []
+        if !p.create && fields.is_empty() { return refuse_status(400, "select fields to update") }
+        for f in fields { if !FACTS.to_vec().contains(f) { return refuse_status(400, "unsupported metadata field: $f") } }
+        let facts: Vec<str> = if local is .Some(m) { m.facts(vendors) } else { c.facts.clone() }
+        for i in 0..FACTS.len() { if p.create || fields.contains(FACTS[i]) { facts[i] = c.facts[i].clone() } }
+        let vendor: Option<str> = .None
+        if p.create || fields.contains("vendor") {
+            let known = vendor_named(vendors, c.vendor)
+            if c.vendor.is_empty() { vendor = .Some("") } else if known is .Some(v) { vendor = .Some(v.name.clone()) } else {
+                let found = false
+                for v in makers { if v.name == c.vendor {
+                    found = true
+                    let twice = false
+                    for n in new_makers { if n.name == v.name { twice = true } }
+                    if !twice { new_makers.push(v.clone()) }
+                } }
+                if !found { return refuse_status(400, "upstream vendor not found: ${c.vendor}") }
+                vendor = .Some(c.vendor.clone())
+            }
+        }
+        if p.create { made.push(p.model_name.clone()) } else { changed.push("{\"model_name\":${jstr(p.model_name)},\"record_version\":\"${p.record_version}\",\"create\":false,\"fields\":${names(fields)}}") }
+        rows.push(Written {
+            id: if local is .Some(m) { m.id } else { 0 }, name: p.model_name.clone(), text: [plain_text(facts[0]), plain_text(facts[1]), plain_text(facts[2]), plain_text(facts[4])],
+            rule: std.num.parse_i64(facts[5]) ?? 0, status: std.num.parse_i64(facts[6]) ?? 0, vendor,
+        })
+    }
+    let now = now_s()
+    sql.tx_write<()>({ mut tx: sql.Tx =>
+        for v in new_makers {
+            let _ = tx.exec(sql"INSERT INTO vendors(name, description, icon, status, created_time, updated_time) VALUES(${v.name}, ${v.description}, ${v.icon}, 1, $now, $now)")?
+        }
+        for r in rows {
+            if r.id == 0 {
+                let _ = tx.exec(sql"INSERT INTO models(model_name, description, icon, tags, vendor_id, endpoints, status, sync_official, created_time, updated_time, name_rule) VALUES(${r.name}, ${r.text[0]}, ${r.text[1]}, ${r.text[2]}, 0, ${r.text[3]}, ${r.status}, 1, $now, $now, ${r.rule})")?
+            } else {
+                let _ = tx.exec(sql"UPDATE models SET description = ${r.text[0]}, icon = ${r.text[1]}, tags = ${r.text[2]}, endpoints = ${r.text[3]}, status = ${r.status}, name_rule = ${r.rule}, updated_time = $now WHERE id = ${r.id}")?
+            }
+            if r.vendor is .Some(name) {
+                let _ = tx.exec(sql"UPDATE models SET vendor_id = coalesce((SELECT id FROM vendors WHERE name = $name), 0) WHERE model_name = ${r.name}")?
+            }
+        }
+    })?
+    let new_names: Vec<str> = []
+    for v in new_makers { new_names.push(v.name.clone()) }
+    ok_data("{\"created_models\":${names(made)},\"updated_models\":${jlist(changed)},\"created_vendors\":${names(new_names)}}")
+}
+
+test "the catalogue of model metadata" {
+    let models = "{\"success\":true,\"data\":[{\"model_name\":\"a\",\"vendor_name\":\" V \",\"endpoints\":{\"openai\":\"/v1/chat/completions\"},\"status\":1},{\"model_name\":\"b\",\"endpoints\":null}]}"
+    let .Ok((cards, makers)) = read_catalogue(models, "[{\"name\":\"V\"}]") else { assert false; return }
+    assert cards.len() == 2 && makers.len() == 1
+    assert cards[0].vendor == "V" && cards[0].facts[4] == "\"{\\\"openai\\\":\\\"/v1/chat/completions\\\"}\"" && cards[1].facts[4] == "\"\""
+    assert read_catalogue("[{\"model_name\":\"a\"},{\"model_name\":\"a\"}]", "[]") is .Err(_)
+    assert read_catalogue("[{\"model_name\":\"a\",\"status\":4}]", "[]") is .Err(_)
+    assert read_catalogue("{\"success\":false}", "[]") is .Err(_)
+    assert endpoints_problem("[\"openai\"]").is_empty() && endpoints_problem("{\"x\":{\"path\":\"/a\",\"method\":\"POST\"}}").is_empty()
+    assert !endpoints_problem("{\"x\":\"a\"}").is_empty() && !endpoints_problem("5").is_empty() && !endpoints_problem("[\"\"]").is_empty()
+}

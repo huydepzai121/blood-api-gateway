@@ -192,6 +192,7 @@ pub enum Ask {
     Gear(GearAsk)
     Flock(FlockAsk)
     Watch(WatchAsk)
+    Sync(SyncAsk)
     /// The shops in Waffo Pancake, and a new shop with a product.
     Shops
     NewShop
@@ -253,6 +254,7 @@ pub struct Call {
 priv fn is_list(ask: Ask) -> bool {
     match ask {
         .CleanTask | .Nodes | .ActiveTasks | .TaskHistory | .LinkModels | .Catalog | .HealthAll | .Ranks | .HealthOne | .Keys | .Channels | .Logs | .Audit | .Drawings | .Works | .Found | .Person | .Stat | .Users | .Groups | .Codes | .Plans | .Subs | .Offers | .OwnSubs | .Me | .Sessions | .Orders | .Quote(_) | .Usage | .Models | .Vendors | .Options | .Uptime | .PageText => true,
+        .Sync(a) => a == SyncAsk.Prices || a == SyncAsk.Facts || a == SyncAsk.Sources,
         .Flock(a) => a == FlockAsk.Models || a == FlockAsk.Known,
         .Rig(a) => a != RigAsk.Save && a != RigAsk.Drop,
         .Gear(a) => match a { .Option | .List | .Detail | .Versions | .Other | .Markets | .Offers | .Code | .Offer => true, _ => false },
@@ -1308,6 +1310,7 @@ pub fn State.field_text(s: State, field: Field) -> str {
         .RigWord => s.rigs.word.clone(),
         .Gear(f) => s.gears.typed(f),
         .Flock(f) => s.flock.typed(f),
+        .Sync(f) => s.sync_text(f),
         .RigPart(n) => s.rigs.part(n.to_u64()),
         .GatePart(n) => s.gates.part(n.to_u64()),
         .OptionCell(row, col) => s.option_rows[row][col].clone(),
@@ -1460,6 +1463,7 @@ priv fn typed(mut s: State, field: Field, move text: str, mut cmds: web.Cmds<Msg
         }
         .Gear(f) => gear_typed(mut s, f, text),
         .Flock(f) => flock_typed(mut s, f, text, mut cmds),
+        .Sync(f) => sync_typed(mut s, f, text),
         .RigPart(n) => rig_typed(mut s, n.to_u64(), text, mut cmds),
         .GatePart(n) => if n.to_u64() < s.gates.parts.len() { s.gates.parts[n.to_u64()] = text },
         .KeyName => {
@@ -3045,6 +3049,7 @@ priv fn menu_selector(m: Menu, s_mobile: bool) -> str {
         .SquareSort => "#menu-square-sort",
         .SquareHead => "#menu-square-head",
         .PageSize => "#menu-page-size",
+        .Sync(m) => sync_selector(m),
         .KeyRow(id) => "#menu-key-$id",
         .SideChat => "#menu-side-chat",
         .CcModel(i) => "#menu-cc-$i",
@@ -3629,6 +3634,7 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
         .Gear(act) => gear_act(mut s, act, mut cmds),
         .Flock(act) => flock_act(mut s, act, mut cmds),
         .Watch(act) => watch_act(mut s, act, mut cmds),
+        .Sync(act) => sync_act(mut s, act, mut cmds),
         .PancakeMake(sure) => {
             if s.gates.making || s.gates.looking || !s.pancake_ready() { return false }
             let back = s.gate("WaffoPancakeReturnURL").trim().clone()
@@ -3823,6 +3829,7 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             cmds.focus_sel("#confirm-delete, #confirm-ask, #buy-balance")
         }
         .CloseDialog => {
+            if sync_step_back(mut s) { return true }
             if s.dialog == Dialog.Watch {
                 if s.busy { return true }
                 if s.watch.asking { s.watch.asking = false; return true }
@@ -3940,7 +3947,7 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                     let how = "remove_from_channels=${s.drop_from_channels}&remove_pricing=${s.drop_price}"
                     send(mut s, .DropModel, "DELETE", "/api/models/$id?$how", "", mut cmds)
                 }
-                .Rig(_) | .GearUsed | .GearUpload | .GearSources | .FlockTag | .FlockEdit | .FlockMany | .MapAdd | .MapMissing | .Watch => s.busy = false,
+                .Rig(_) | .GearUsed | .GearUpload | .GearSources | .FlockTag | .FlockEdit | .FlockMany | .MapAdd | .MapMissing | .Watch | .SyncPrices | .SyncFacts | .Missing => s.busy = false,
                 .FlockDrop => send(mut s, .Flock(.Drop), "POST", "/api/channel/batch", "{\"ids\":${picked_json(s)}}", mut cmds),
                 .FlockStep => send(mut s, .Flock(.Step), "PUT", "/api/channel/tag", "{\"tag\":${json_text(s.flock.tag)},\"${if s.flock.first { "priority" } else { "weight" }}\":${s.flock.value}}", mut cmds),
                 .GearsOff => turn_gears(mut s, false, mut cmds),
@@ -5822,6 +5829,7 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
         .Gear(_) => {},
         .Flock(what) => flock_answer(mut s, what, r, body, mut cmds),
         .Watch(what) => watch_answer(mut s, what, r, body, mut cmds),
+        .Sync(what) => sync_answer(mut s, what, r, body, mut cmds),
         .Shops => {
             s.gates.looking = false
             if (std.json.decode<PayState>(body) ?? PayState {}).message != "success" {

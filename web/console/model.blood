@@ -187,6 +187,7 @@ pub enum Menu {
     PrefChart
     PrefCalls
     ModelMore
+    Sync(SyncMenu)
     ModelRow(i64)
     ModelPolicy
     ModelState
@@ -291,6 +292,10 @@ pub enum Dialog {
     MapMissing
     /// Channels: new and lost models of a provider.
     Watch
+    /// Models: prices and descriptions from elsewhere, and models without an entry.
+    SyncPrices
+    SyncFacts
+    Missing
     /// Plugins: all off, one on or off, a version away, what still uses it, a new version, and the lists to install from.
     GearsOff
     GearSwitch
@@ -604,6 +609,7 @@ pub enum Field {
     RigPart(u32)
     Gear(GearField)
     Flock(FlockField)
+    Sync(SyncField)
     Group(GroupField)
 }
 
@@ -853,6 +859,7 @@ pub enum Msg {
     Gear(GearAct)
     Flock(FlockAct)
     Watch(WatchAct)
+    Sync(SyncAct)
     /// Makes a shop and a product in Waffo Pancake; `true` also without a return address.
     PancakeMake(bool)
     /// Makes a product in Waffo Pancake for the plan being edited.
@@ -1279,6 +1286,9 @@ pub struct State {
     pub gears: GearDesk = GearDesk {}
     pub flock: FlockDesk = FlockDesk {}
     pub watch: WatchDesk = WatchDesk {}
+    pub sync: SyncDesk = SyncDesk {}
+    pub facts: FactsDesk = FactsDesk {}
+    pub missing: MissingDesk = MissingDesk {}
     /// Interface language, and its texts by their English wording (empty for English).
     pub lang: str = "en"
     pub texts: Map<str, str> = Map.new()

@@ -18,6 +18,7 @@ It is a modified version, started in December 2026, and not an official New API 
 - Many channels at once: batch mode, tag mode with settings for a whole tag, and a helper for model redirects with rules for many names.
 - Models of the providers: a preview of new and lost models before anything changes, scheduled checks of the watched channels, and automatic additions where wanted.
 - Notices of a low balance and of channels that were turned off or on, by e-mail, webhook, Bark or Gotify, with a filter (SSRF protection) on the addresses people may enter.
+- Prices and descriptions of models taken over from elsewhere: a comparison of several sources (another New API, OpenRouter, models.dev, any address with a price list), a preview before anything is saved, and an adjustment by the exchange rate. Models in use without an entry are listed.
 - Models, their prices, and vendors. Model Square with filters, price table and a page for each model.
 - Users: list, create, edit, enable, disable, promote, delete, adjust quota.
 - Deployments at io.net: the list, starting one, its details, containers and logs, changing, renaming, extending and ending it.
@@ -40,7 +41,8 @@ It is a modified version, started in December 2026, and not an official New API 
 - Payment methods named by a react-icons name show no picture; a picture address works.
 - Passkey attestation is not checked, and domains are not compared with the public suffix list. Tested with Chromium's virtual authenticator, not with a real device.
 - E-mail needs a server with TLS 1.3 and a valid certificate; there is no way to skip the check, and no NTLM sign-in.
-- Exports of tables other than the usage logs, model and price sync.
+- Exports of tables other than the usage logs.
+- Price sync takes no prices for images and audio, and shows prices by formula without being able to take them. The sources are asked one after another. The order of the Model Square and the prefill groups are missing.
 - Channel options of the tabs "Request & Response" and "Channel Extra Settings" (overrides, proxy, HTTP version), and the floating panel that sets up redirects from a list of fetched models. On a phone the bar for marked channels is shown here, while New API hides it.
 - Plugins: those that relay chats or change requests on their way (they are listed, but do not run), the `openai_image` and `openai_responses` protocols, streamed submissions, Vertex AI's signed sign-in, `utils.fetch`, and prices by formula. Channel types that only exist through a plugin of your own can't be picked in the channel form.
 - The marketplace fills in the upload window instead of having its own install window; it shows no readme or change log, has no button to update everything, and does not check a list of withdrawn plugins.
@@ -70,7 +72,7 @@ Then open http://localhost:3000. The server listens on this computer only, unles
 
 `PLUGINS_DIR` is the folder of the built-in plugins, `plugins` by default. `NODE_NAME` is the name of this server on System Info.
 
-Only for tests, `STRIPE_URL`, `TURNSTILE_URL`, `RESEND_URL`, `OAUTH_STAND_IN`, `PAY_STAND_IN` and `IONET_URL` name stand-ins for Stripe, Turnstile, Resend, the sign-in services, Creem with both Waffos, and io.net.
+Only for tests, `STRIPE_URL`, `TURNSTILE_URL`, `RESEND_URL`, `OAUTH_STAND_IN`, `PAY_STAND_IN`, `IONET_URL` and `SYNC_UPSTREAM_BASE` name stand-ins for Stripe, Turnstile, Resend, the sign-in services, Creem with both Waffos, io.net, and the catalogue of model descriptions.
 For Stripe, let it call `https://your-address/api/stripe/webhook` with the events `checkout.session.completed`, `checkout.session.expired`,
 `checkout.session.async_payment_succeeded` and `checkout.session.async_payment_failed`.
 Creem calls `/api/creem/webhook`, Waffo `/api/waffo/webhook`, and Waffo Pancake `/api/waffo-pancake/webhook/test` and `/api/waffo-pancake/webhook/prod`.
@@ -91,7 +93,7 @@ python3 tools/billing.py                           # see its first lines
 RUN=folder node tools/settings-flow.cjs             # own database
 RUN=folder node tools/formats.mjs                   # official OpenAI, Claude and Gemini clients
 node tools/flow.cjs http://localhost:3000 shots     # empty database
-node tools/{account,auth,chat,playground,square,pay,stripe,twofa,passkey,checkin,audit,logs,system,plans,channels,flocks,notices,groups,cache,currency,look,tasks,gates,rigs,plugins}-flow.cjs # a test server; the first lines of each say what it needs
+node tools/{account,auth,chat,playground,square,pay,stripe,twofa,passkey,checkin,audit,logs,system,plans,channels,flocks,sync,notices,groups,cache,currency,look,tasks,gates,rigs,plugins}-flow.cjs # a test server; the first lines of each say what it needs
 ```
 
 The browser tests need Playwright. Browsers allow passkeys on localhost only, so `tools/passkey-flow.cjs` wants `http://localhost:PORT`. They change settings and balances, so never run them against a real server.

@@ -90,14 +90,14 @@ pub fn draw_models(s: State, mut v: web.View<Msg>) {
             v.class(BTN_SMALL)
             v.attr("type", "button")
             v.attr("data-slot", "button")
-            v.on_click(.Unavailable)
+            v.on_click(.Sync(.Facts))
             v.text("Sync metadata")
         }
         v.button { v =>
             v.class(BTN_SMALL)
             v.attr("type", "button")
             v.attr("data-slot", "button")
-            v.on_click(.Unavailable)
+            v.on_click(.Sync(.Prices))
             v.text("Sync pricing")
         }
         v.button { v =>
@@ -632,7 +632,7 @@ pub fn draw_model_more(s: State, mut v: web.View<Msg>) {
             if true { v.attr("data-open", "") }
             v.attr("data-side", "bottom")
             v.attr("data-slot", "dropdown-menu-content")
-            menu_item(.Unavailable, "Missing Models", "circle-alert", MENU_ITEM, mut v)
+            menu_item(.Sync(.Missing), "Missing Models", "circle-alert", MENU_ITEM, mut v)
             menu_line(mut v)
             menu_item(.Unavailable, "Prefill Groups", "list", MENU_ITEM, mut v)
         }

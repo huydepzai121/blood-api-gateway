@@ -37,8 +37,10 @@ pub layer Exchange.Gateway(web_dir: str, started: i64, flights: std.sync.Shared<
                     },
                 }
             }
-            if path == "/api/channel/upstream_updates/detect" && req.method() is .Post {
-                return match plan_detect(req, rid)? {
+            let detects = path == "/api/channel/upstream_updates/detect" && req.method() is .Post
+            let quotes = path == "/api/ratio_sync/fetch" && req.method() is .Post
+            if detects || quotes || studies(req.method(), path) {
+                return match if detects { plan_detect(req, rid)? } else if quotes { plan_quest(req, rid)? } else { plan_study(req, path, rid)? } {
                     .Refuse(r) => .Reply(r),
                     .Send { flight, upstream } => {
                         std.sync.Shared.with_mutex(flights, { mut all => all.insert(meta.request_id, move flight) })
