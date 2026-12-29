@@ -32,6 +32,10 @@ pub fn default_of(key: str) -> str {
         "StripeMinTopUp" => "1",
         "StripePromotionCodesEnabled" => "false",
         "StripeUnitPrice" => "8",
+        "CreemProducts" => "[]",
+        "CreemTestMode" | "WaffoEnabled" | "WaffoSandbox" => "false",
+        "WaffoMinTopUp" | "WaffoPancakeMinTopUp" | "WaffoUnitPrice" | "WaffoPancakeUnitPrice" => "1",
+        "WaffoPayMethods" => "[{\"name\":\"Card\",\"icon\":\"/pay-card.png\",\"payMethodType\":\"CREDITCARD,DEBITCARD\",\"payMethodName\":\"\"},{\"name\":\"Apple Pay\",\"icon\":\"/pay-apple.png\",\"payMethodType\":\"APPLEPAY\",\"payMethodName\":\"APPLEPAY\"},{\"name\":\"Google Pay\",\"icon\":\"/pay-google.png\",\"payMethodType\":\"GOOGLEPAY\",\"payMethodName\":\"GOOGLEPAY\"}]",
         "MjAccountFilterEnabled" => "false",
         "MjActionCheckSuccessEnabled" => "true",
         "MjForwardUrlEnabled" => "true",
@@ -165,7 +169,9 @@ pub fn setting_int(key: str) -> i64 needs { sql.Db } { std.num.parse_i64(setting
 priv fn is_secret(key: str) -> bool {
     match key {
         "EpayKey" | "StripeApiSecret" | "StripeWebhookSecret" | "SMTPToken" | "ResendApiKey" | "WorkerValidKey" | "TurnstileSecretKey" | "GitHubClientSecret" | "discord.client_secret"
-        | "oidc.client_secret" | "TelegramBotToken" | "telegram.client_secret" | "LinuxDOClientSecret" | "WeChatServerToken" => true,
+        | "oidc.client_secret" | "TelegramBotToken" | "telegram.client_secret" | "LinuxDOClientSecret" | "WeChatServerToken"
+        | "CreemApiKey" | "CreemWebhookSecret" | "WaffoApiKey" | "WaffoPrivateKey" | "WaffoSandboxApiKey" | "WaffoSandboxPrivateKey" | "WaffoPancakePrivateKey"
+        | "payment_setting.epay_merchant_private_key" => true,
         _ => false,
     }
 }
@@ -207,7 +213,9 @@ priv fn setting_problem(o: Setting) -> Option<str> {
         return .Some("${o.key} is not valid JSON")
     }
     if o.key == "payment_setting.amount_options" && (try std.json.decode<Vec<i64>>(v)).is_err() { return .Some("${o.key} is not valid JSON") }
-    if o.key == "payment_setting.epay_sign_type" && v != "MD5" { return .Some("Only MD5 signatures work in this version") }
+    if o.key == "payment_setting.epay_sign_type" && v != "MD5" && v != "RSA" { return .Some("Epay signature type must be MD5 or RSA") }
+    if o.key == "CreemProducts" && (try std.json.decode<Vec<CreemProduct>>(v)).is_err() { return .Some("${o.key} is not valid JSON") }
+    if o.key == "WaffoPayMethods" && (try std.json.decode<Vec<WaffoWay>>(v)).is_err() { return .Some("${o.key} is not valid JSON") }
     if o.key == "PayAddress" && !v.is_empty() && !v.starts_with("https://") && !v.starts_with("http://") { return .Some("Invalid parameters") }
     if o.key == "monitor_setting.channel_test_mode" && v != "scheduled_all" && v != "auto_ban_only" && v != "passive_recovery" { return .Some("Invalid parameters") }
     if o.key == "general_setting.ping_interval_seconds" && (std.num.parse_i64(v) ?? 0) < 1 { return .Some("Invalid parameters") }
@@ -274,6 +282,7 @@ pub fn save_settings(req: http.Request, many: bool) -> http.Response needs { sql
         if o.key == "TurnstileCheckEnabled" { guards = o.value.trim() == "true" }
     }
     if guards && site_key.trim().is_empty() { return refuse("Cannot enable Turnstile verification. Enter the Turnstile settings first.") }
+    if epay_key_problem(list) is .Some(why) { return refuse(why) }
     if keep_domains(mut list)? is .Some(why) { return refuse(why) }
     let _ = sql.tx_write<i64>({ mut tx: sql.Tx =>
         for o in list {

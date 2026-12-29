@@ -23,6 +23,10 @@ pub fn main() -> u8 {
                 // A stand-in for GitHub, Discord and Linux DO, and one for Stripe, while testing.
                 set_option("kept.oauth_stand_in", std.os.env("OAUTH_STAND_IN") ?? "")?
                 set_option("kept.stripe_url", std.os.env("STRIPE_URL") ?? "")?
+                // One for Creem and Waffo, and the names that Waffo's own SDK reads for other keys to check with.
+                set_option("kept.pay_stand_in", std.os.env("PAY_STAND_IN") ?? "")?
+                set_option("kept.waffo_test_key", std.os.env("WAFFO_WEBHOOK_TEST_PUBLIC_KEY") ?? "")?
+                set_option("kept.waffo_live_key", std.os.env("WAFFO_WEBHOOK_PROD_PUBLIC_KEY") ?? "")?
                 set_option("kept.everywhere", if everywhere { "1" } else { "" })?
                 set_option("kept.turnstile_url", std.os.env("TURNSTILE_URL") ?? "")?
                 return_holds()?

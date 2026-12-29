@@ -49,6 +49,15 @@ pub layer Exchange.Gateway(web_dir: str, started: i64, flights: std.sync.Shared<
                     },
                 }
             }
+            if is_gate(req.method(), path) {
+                return match plan_gate(req, path, rid)? {
+                    .Refuse(r) => .Reply(r),
+                    .Send { flight, upstream } => {
+                        std.sync.Shared.with_mutex(flights, { mut all => all.insert(meta.request_id, move flight) })
+                        .Pipe { upstream, flight: http.FlightId.new(meta.request_id) }
+                    },
+                }
+            }
             if plan_order(req, path, rid)? is .Some(plan) {
                 return match move plan {
                     .Refuse(r) => .Reply(r.with_header("X-Oneapi-Request-Id", rid)),

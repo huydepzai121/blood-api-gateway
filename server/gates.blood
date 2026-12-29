@@ -1,0 +1,745 @@
+/// Three more ways to pay: Creem (fixed products), Waffo (amounts, many methods) and Waffo Pancake (amounts and plans).
+/// Each opens a checkout page of its own, and only the service's signed call to the gateway credits anything.
+namespace server
+
+pub const CREEM: str = "creem"
+pub const WAFFO: str = "waffo"
+pub const PANCAKE: str = "waffo_pancake"
+priv const PAY_FAILED: str = "Failed to start payment"
+priv const BAD_ASK: str = "Invalid parameters"
+/// How old a signed call of Waffo Pancake may be, in milliseconds.
+priv const PANCAKE_AGE_MS: i64 = 300_000
+
+/// The keys that Waffo Pancake signs with, as published in its SDK (github.com/waffo-com/waffo-pancake-sdk-go).
+priv const PANCAKE_TEST_KEY: str = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxnmRY6yMMA3lVqmAU6ZGb1sjL/+r/z6E+ZjkXaDAKiqOhk9rpazni0bNsGXwmftTPk9jy2wn+j6JHODD/WH/SCnSfvKkLIjy4Hk7BuCgB174C0ydan7J+KgXLkOwgCAxxB68t2tezldwo74ZpXgnF49opzMvQ9prEwIAWOE+kV9iK6gx/AckSMtHIHpUesoPDkldpmFHlB2qpf1vsFTZ5kD6DmGl+2GIVK01aChy2lk8pLv0yUMu18v44sLkO5M44TkGPJD9qG09wrvVG2wpOTVCn1n5pP8P+HRLcgzbUB3OlZVfdFurn6EZwtyL4ZD9kdkQ4EZE/9inKcp3c1h4xwIDAQAB"
+priv const PANCAKE_LIVE_KEY: str = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAz+xApdTIb4ua+DgZKQ54iBsD82ybyhGCLRETONW4Jgbb3A8DUM1LqBk6r/CmTOCHqLalTQHNigvP3R5zkDNXiRJz6gA4MJ/+8K0+mnEE2RISQzN+Qu65TNd6svb+INm/kMaftY4uIXr6y6kchtTJdwnQhcKdAL2v7h7IFnkVelQsKxDdb2PqX8xX/qwd01iXvMcpCCaXovUwZsxH2QN5ZKBTseJivbhUeyJCco4fdUyxOMHe2ybCVhyvim2uxAl1nkvL5L8RCWMCAV55LLo09OhmLahz/DYNu13YLVP6dvIT09ZFBYU6Owj1NxdinTynlJCFS9VYwBgmftosSE1UdwIDAQAB"
+
+@derive(std.Json)
+priv struct CreemProduct { productId: str = "", name: str = "", price: f64 = 0.0, currency: str = "", quota: i64 = 0 }
+
+@derive(std.Json)
+priv struct WaffoWay { name: str = "", icon: str = "", payMethodType: str = "", payMethodName: str = "" }
+
+/// Where a call to one of the services stands.
+pub enum GateStage { CreemPage, WaffoPage, BuyerToken, PancakePage, Shops, ShopItems, NewShop, NewItem, OpenItem }
+
+/// A checkout page being made, or a question of an administrator to Waffo Pancake.
+pub struct GateCall {
+    stage: GateStage,
+    trade_no: str = "",
+    /// Pancake's product and what the buyer pays, as text.
+    product: str = "",
+    price: str = "",
+    token: str = "",
+    token_ends: str = "",
+    merchant: str = "",
+    key: str = "",
+    shop: str = "",
+    name: str = "",
+    back: str = "",
+    /// The new product is for the wallet, made together with its shop.
+    paired: bool = false,
+}
+
+// ── What is set up ───────────────────────────────────────────────────────────
+
+priv fn filled(key: str) -> bool needs { sql.Db } { !setting(key).trim().is_empty() }
+
+priv fn creem_products() -> Vec<CreemProduct> needs { sql.Db } { std.json.decode<Vec<CreemProduct>>(setting("CreemProducts")) ?? [] }
+
+pub fn creem_on() -> bool needs { sql.Db } { agreed() && filled("CreemApiKey") && !creem_products().is_empty() }
+
+/// The name of a Waffo setting in the environment that is on: test or real money.
+priv fn waffo_key(name: str) -> str needs { sql.Db } { if setting_on("WaffoSandbox") { "WaffoSandbox$name" } else { "Waffo$name" } }
+
+pub fn waffo_on() -> bool needs { sql.Db } {
+    agreed() && setting_on("WaffoEnabled") && filled(waffo_key("ApiKey")) && filled(waffo_key("PrivateKey")) && filled(waffo_key("PublicCert"))
+}
+
+pub fn pancake_on() -> bool needs { sql.Db } { agreed() && filled("WaffoPancakeMerchantID") && filled("WaffoPancakePrivateKey") && filled("WaffoPancakeProductID") }
+
+/// Where a service's API is. `PAY_STAND_IN` names a stand-in while testing.
+priv fn gate_api(real: str) -> str needs { sql.Db } {
+    let other = option_value("kept.pay_stand_in", "")
+    if other.is_empty() { real.clone() } else { other }
+}
+
+priv fn gate_post(url: str, body: str, headers: [(str, str)]) -> Option<http.ClientRequest> {
+    let call = http.ClientRequest.post(url).with_json_body(body)
+    for (name, value) in headers { call = (try call.with_header(name, value)).ok() ?? return .None }
+    .Some(call.with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 30_000, total_ms: 30_000, idle_ms: 30_000 }))
+}
+
+// ── Prices ───────────────────────────────────────────────────────────────────
+
+/// A purchase of balance: what it costs before rounding, and the quota it brings.
+priv struct GateSale { dollars: f64, credit: i64, cost: f64 }
+
+priv fn gate_sale(me: User, amount: i64, unit: str, least: str) -> Result<GateSale, str> needs { sql.Db } {
+    // These two keep their smallest amount in the unit people ask for, tokens too.
+    let low = setting_int(least)
+    if amount < low { return .Err("Top-up amount cannot be less than $low") }
+    if amount <= 0 { return .Err("Invalid top-up amount") }
+    let one = asked_unit()
+    if amount > MAX_WALLET / one { return .Err("Top-up amount cannot exceed ${MAX_WALLET / one}") }
+    if me.quota > MAX_WALLET - amount * one { return .Err(WALLET_FULL) }
+    let cost = asked_dollars(amount) * (std.num.parse_f64(setting(unit).trim()) ?? 0.0) * group_ratio(me) * amount_discount(amount)
+    if cost < 0.01 { return .Err("Payment amount is too low") }
+    .Ok(GateSale { dollars: asked_dollars(amount), credit: amount * one, cost })
+}
+
+priv fn waffo_currency() -> str needs { sql.Db } {
+    let c = setting("WaffoCurrency").trim().upper()
+    if c.is_empty() { "USD" } else { c }
+}
+
+/// The total as Waffo wants it: some currencies have no cents.
+priv fn waffo_total(cost: f64, currency: str) -> str {
+    match currency {
+        "IDR" | "JPY" | "KRW" | "VND" => "${std.f64.round(cost).to_i64()}",
+        _ => cents_text(cents_of(cost)),
+    }
+}
+
+test "totals for Waffo" {
+    assert waffo_total(12.345, "USD") == "12.35"
+    assert waffo_total(12.5, "EUR") == "12.50"
+    assert waffo_total(250000.4, "VND") == "250000"
+    assert waffo_total(0.2, "JPY") == "0"
+}
+
+/// `POST /api/user/waffo/amount` and `/api/user/waffo-pancake/amount`: what the amount costs there.
+pub fn gate_quote(me: User, req: http.Request, pancake: bool) -> http.Response needs { sql.Db } {
+    if !agreed() { return pay_error(NOT_AGREED) }
+    let f = std.json.decode_bytes<PayForm>(req.body_bytes()) ?? return pay_error(BAD_ASK)
+    let kind = if pancake { "WaffoPancake" } else { "Waffo" }
+    let sale = match gate_sale(me, f.amount, "${kind}UnitPrice", "${kind}MinTopUp") { .Ok(s) => s, .Err(why) => return pay_error(why) }
+    let total = if pancake { cents_text(cents_of(sale.cost)) } else { waffo_total(sale.cost, waffo_currency()) }
+    if (std.num.parse_f64(total) ?? 0.0) <= 0.0 { return pay_error("Payment amount is too low") }
+    json_reply(200, "{\"message\":\"success\",\"data\":\"$total\"}")
+}
+
+// ── Checkout pages ───────────────────────────────────────────────────────────
+
+/// Whether a path belongs to this file and needs a call to a service.
+pub fn is_gate(method: http.Method, path: str) -> bool {
+    match "${method.name()} $path" {
+        "POST /api/user/creem/pay" | "POST /api/user/waffo/pay" | "POST /api/user/waffo-pancake/pay" | "POST /api/subscription/creem/pay" | "POST /api/subscription/waffo-pancake/pay"
+        | "GET /api/option/waffo-pancake/catalog" | "POST /api/option/waffo-pancake/pair" | "POST /api/option/waffo-pancake/subscription-product"
+        | "GET /api/option/waffo-pancake/subscription-product-options" => true,
+        _ => false,
+    }
+}
+
+priv fn file_order(me: User, amount: i64, credit: i64, money: f64, trade_no: str, service: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = sql"INSERT INTO top_ups(user_id, amount, credit_quota, money, trade_no, payment_method, payment_provider, create_time, status) VALUES(${me.id}, $amount, $credit, $money, $trade_no, $service, $service, ${now_s()}, $UNPAID)".exec()?
+}
+
+priv fn file_plan_order(me: User, p: Plan, trade_no: str, service: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = sql"INSERT INTO subscription_orders(user_id, plan_id, money, trade_no, payment_method, payment_provider, status, create_time) VALUES(${me.id}, ${p.id}, ${p.price_amount}, $trade_no, $service, $service, $UNPAID, ${now_s()})".exec()?
+}
+
+priv fn drop_order(trade_no: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE top_ups SET status = 'failed' WHERE trade_no = $trade_no AND status = $UNPAID".exec()?
+    let _ = sql"UPDATE subscription_orders SET status = 'failed' WHERE trade_no = $trade_no AND status = $UNPAID".exec()?
+}
+
+priv fn send_gate(me: User, g: GateCall, move call: Option<http.ClientRequest>, rid: str) -> Planned needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(upstream) = move call else {
+        if !g.trade_no.is_empty() { drop_order(g.trade_no)? }
+        return .Refuse(pay_error(PAY_FAILED))
+    }
+    .Send { flight: Flight.for_errand(Errand { step: .Gate, user_id: me.id, gate: .Some(g.clone()) }, rid), upstream }
+}
+
+@derive(std.Json)
+priv struct GateForm { amount: i64 = 0, product_id: str = "", payment_method: str = "", pay_method_index: Option<i64> = .None, pay_method_type: str = "", pay_method_name: str = "" }
+
+pub fn plan_gate(req: http.Request, path: str, rid: str) -> Planned needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let .Some(me) = current_user(req) else { return .Refuse(unauthorized("Sign in to continue")) }
+    if path.starts_with("/api/option/") { return plan_shop(me, req, path, rid)? }
+    if path.starts_with("/api/subscription/") { return plan_gate_sub(me, req, path == "/api/subscription/creem/pay", rid)? }
+    if !agreed() { return .Refuse(pay_error(NOT_AGREED)) }
+    let f = std.json.decode_bytes<GateForm>(req.body_bytes()) ?? return .Refuse(pay_error(BAD_ASK))
+    match path {
+        "/api/user/creem/pay" => plan_creem(me, f, rid)?,
+        "/api/user/waffo/pay" => plan_waffo(me, f, rid)?,
+        _ => {
+            if !pancake_on() { return .Refuse(pay_error("Waffo Pancake configuration is incomplete")) }
+            let sale = match gate_sale(me, f.amount, "WaffoPancakeUnitPrice", "WaffoPancakeMinTopUp") { .Ok(s) => s, .Err(why) => return .Refuse(pay_error(why)) }
+            let cents = cents_of(sale.cost)
+            let g = GateCall { stage: .BuyerToken, trade_no: "WAFFO_PANCAKE-${me.id}-${std.time.wall_ns() / 1_000_000}-${random_text(6)}", product: setting("WaffoPancakeProductID").trim().clone(), price: cents_text(cents) }
+            file_order(me, sale.dollars.to_i64(), sale.credit, cents.to_f64() / 100.0, g.trade_no, PANCAKE)?
+            let call = token_ask(me, g)
+            send_gate(me, g, move call, rid)?
+        },
+    }
+}
+
+priv fn plan_creem(me: User, f: GateForm, rid: str) -> Planned needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if f.payment_method != CREEM { return .Refuse(pay_error("Unsupported payment channel")) }
+    if f.product_id.is_empty() { return .Refuse(pay_error("Please select a product")) }
+    let picked: Option<CreemProduct> = .None
+    for p in creem_products() { if p.productId == f.product_id && picked is .None { picked = .Some(p.clone()) } }
+    let .Some(p) = picked else { return .Refuse(pay_error("Product does not exist")) }
+    if p.quota <= 0 { return .Refuse(pay_error("Top-up quota must be greater than 0")) }
+    if p.quota > MAX_WALLET || me.quota > MAX_WALLET - p.quota { return .Refuse(pay_error(WALLET_FULL)) }
+    if !filled("CreemApiKey") { return .Refuse(pay_error(PAY_FAILED)) }
+    let trade_no = "ref_${digest("creem-${me.id}-${random_text(24)}")[0..40]}"
+    file_order(me, p.quota / QUOTA_PER_UNIT.to_i64(), p.quota, p.price, trade_no, CREEM)?
+    let call = creem_ask(me, trade_no, p.productId, p.name, p.quota)
+    send_gate(me, GateCall { stage: .CreemPage, trade_no }, move call, rid)?
+}
+
+priv fn creem_ask(me: User, trade_no: str, product: str, name: str, quota: i64) -> Option<http.ClientRequest> needs { sql.Db } {
+    let base = gate_api(if setting_on("CreemTestMode") { "https://test-api.creem.io" } else { "https://api.creem.io" })
+    let about = "{\"username\":${jstr(me.username)},\"reference_id\":${jstr(trade_no)},\"product_name\":${jstr(name)},\"quota\":\"$quota\"}"
+    let body = "{\"product_id\":${jstr(product)},\"request_id\":${jstr(trade_no)},\"customer\":{\"email\":${jstr(me.email)}},\"metadata\":$about}"
+    gate_post("$base/v1/checkouts", body, [("x-api-key", setting("CreemApiKey").trim().clone())])
+}
+
+/// The way to pay that the buyer picked, by its place in the list or, as older consoles ask, by its two names.
+/// Empty names let Waffo offer all.
+priv fn waffo_way(f: GateForm) -> Option<WaffoWay> needs { sql.Db } {
+    let ways = std.json.decode<Vec<WaffoWay>>(setting("WaffoPayMethods")) ?? []
+    if f.pay_method_index is .Some(i) { return if i < 0 || i >= ways.len().to_i64() { .None } else { .Some(ways[i.to_u64()].clone()) } }
+    if f.pay_method_type.is_empty() { return .Some(WaffoWay {}) }
+    for w in ways { if w.payMethodType == f.pay_method_type && w.payMethodName == f.pay_method_name { return .Some(w.clone()) } }
+    .None
+}
+
+priv fn plan_waffo(me: User, f: GateForm, rid: str) -> Planned needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if !setting_on("WaffoEnabled") { return .Refuse(pay_error("Waffo payment is not enabled")) }
+    let sale = match gate_sale(me, f.amount, "WaffoUnitPrice", "WaffoMinTopUp") { .Ok(s) => s, .Err(why) => return .Refuse(pay_error(why)) }
+    let .Some(way) = waffo_way(f) else { return .Refuse(pay_error("Unsupported payment method")) }
+    let currency = waffo_currency()
+    let total = waffo_total(sale.cost, currency)
+    let money = std.num.parse_f64(total) ?? 0.0
+    if money <= 0.0 { return .Refuse(pay_error("Payment amount is too low")) }
+    if !waffo_on() { return .Refuse(pay_error("Payment configuration error")) }
+    let .Some(key) = RsaKey.for_signing(setting(waffo_key("PrivateKey"))) else { return .Refuse(pay_error("Payment configuration error")) }
+    if RsaKey.for_checking(setting(waffo_key("PublicCert"))) is .None { return .Refuse(pay_error("Payment configuration error")) }
+    let trade_no = "WAFFO-${me.id}-${std.time.wall_ns() / 1_000_000}-${random_text(6)}"
+    let home = trimmed_base(setting("ServerAddress"))
+    let own = trimmed_base(setting("CustomCallbackAddress"))
+    let told = setting("WaffoNotifyUrl").trim().clone()
+    let notify = if told.is_empty() { "${if own.is_empty() { home.clone() } else { own }}/api/waffo/webhook" } else { told }
+    let back = setting("WaffoReturnUrl").trim().clone()
+    if back.is_empty() { back = "$home/wallet?show_history=true" }
+    let site = setting("SystemName").trim().clone()
+    if site.is_empty() { site = "New API" }
+    let goods = "Recharge ${f.amount} credits"
+    let merchant = setting("WaffoMerchantId").trim().clone()
+    let way_part = if way.payMethodType.is_empty() { "" } else { ",\"payMethodType\":${jstr(way.payMethodType)}" }
+    let name_part = if way.payMethodName.is_empty() { "" } else { ",\"payMethodName\":${jstr(way.payMethodName)}" }
+    let body = "{\"paymentRequestId\":${jstr(trade_no)},\"merchantOrderId\":${jstr(trade_no)},\"orderCurrency\":${jstr(currency)},\"orderAmount\":${jstr(total)},"
+    body.push("\"orderDescription\":${jstr(goods)},\"orderRequestedAt\":${jstr(iso_ms(std.time.wall_ns() / 1_000_000))},\"successRedirectUrl\":${jstr(back)},\"failedRedirectUrl\":${jstr(back)},")
+    body.push("\"notifyUrl\":${jstr(notify)},\"merchantInfo\":{\"merchantId\":${jstr(merchant)}},\"userInfo\":{\"userId\":\"${me.id}\",\"userEmail\":\"${me.id}@examples.com\",\"userTerminal\":\"WEB\"},")
+    body.push("\"goodsInfo\":{\"goodsName\":${jstr(goods)},\"appName\":${jstr(site)}},\"paymentInfo\":{\"productName\":\"ONE_TIME_PAYMENT\"$way_part$name_part}}")
+    let .Some(mark) = key.sign(body) else { return .Refuse(pay_error("Payment configuration error")) }
+    file_order(me, sale.dollars.to_i64(), sale.credit, money, trade_no, WAFFO)?
+    let base = gate_api(if setting_on("WaffoSandbox") { "https://api-sandbox.waffo.com" } else { "https://api.waffo.com" })
+    let call = gate_post("$base/api/v1/order/create", body, [("X-API-KEY", setting(waffo_key("ApiKey")).trim().clone()), ("X-SIGNATURE", mark), ("X-API-VERSION", "1.0.0")])
+    send_gate(me, GateCall { stage: .WaffoPage, trade_no }, move call, rid)?
+}
+
+/// `2026-12-29T08:00:00.000Z`.
+priv fn iso_ms(ms: i64) -> str {
+    let day = std.time.civil_from_days(ms / 86_400_000)
+    let left = ms % 86_400_000
+    let rest = left % 1000
+    let three = if rest < 10 { "00$rest" } else if rest < 100 { "0$rest" } else { "$rest" }
+    "${day.year}-${two_digits(day.month.to_i64())}-${two_digits(day.day.to_i64())}T${two_digits(left / 3_600_000)}:${two_digits(left / 60_000 % 60)}:${two_digits(left / 1000 % 60)}.${three}Z"
+}
+
+priv fn two_digits(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+test "a time as Waffo reads it" { assert iso_ms(1_767_225_605_007) == "2026-01-01T00:00:05.007Z" }
+
+/// `POST /api/subscription/creem/pay` and `/api/subscription/waffo-pancake/pay`.
+priv fn plan_gate_sub(me: User, req: http.Request, creem: bool, rid: str) -> Planned needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if !agreed() { return .Refuse(refuse(NOT_AGREED)) }
+    let f = std.json.decode_bytes<PlanPay>(req.body_bytes()) ?? return .Refuse(refuse(BAD_ASK))
+    if f.plan_id <= 0 { return .Refuse(refuse(BAD_ASK)) }
+    let p = match plan_on_sale(me, f.plan_id)? { .Ok(p) => p, .Err(why) => return .Refuse(refuse(why)) }
+    if creem {
+        if p.creem_product_id.is_empty() { return .Refuse(refuse("CreemProductId is not configured for this plan")) }
+        // The original skips this check in test mode, but its orders can't be paid without the secret either.
+        if !filled("CreemWebhookSecret") { return .Refuse(refuse("Creem webhook is not configured")) }
+        if !filled("CreemApiKey") { return .Refuse(pay_error(PAY_FAILED)) }
+        let trade_no = "sub_ref_${digest("sub-creem-${me.id}-${random_text(24)}")[0..40]}"
+        file_plan_order(me, p, trade_no, CREEM)?
+        let call = creem_ask(me, trade_no, p.creem_product_id, p.title, 0)
+        return send_gate(me, GateCall { stage: .CreemPage, trade_no }, move call, rid)?
+    }
+    if p.waffo_pancake_product_id.trim().is_empty() { return .Refuse(refuse("WaffoPancakeProductId is not configured for this plan")) }
+    if !filled("WaffoPancakeMerchantID") || !filled("WaffoPancakePrivateKey") { return .Refuse(refuse("Waffo Pancake is not configured or key is invalid")) }
+    let g = GateCall { stage: .BuyerToken, trade_no: "WAFFO_PANCAKE_SUB-${me.id}-${std.time.wall_ns() / 1_000_000}-${random_text(6)}", product: p.waffo_pancake_product_id.trim().clone(), price: std.text.fmt_f64_fixed(p.price_amount, 2) }
+    file_plan_order(me, p, g.trade_no, PANCAKE)?
+    let call = token_ask(me, g)
+    send_gate(me, g, move call, rid)?
+}
+
+/// A signed call to Waffo Pancake. A repeated call with the same `once` key does nothing twice there;
+/// with a `window` the key changes after so many seconds, and with -1 there is none.
+priv fn pancake_ask(merchant: str, key: str, path: str, body: str, window: i64) -> Option<http.ClientRequest> needs { sql.Db, std.sys.Clock } {
+    let .Some(k) = RsaKey.for_signing(key) else { return .None }
+    let at = now_s()
+    let sum = std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(body)), .Standard)
+    let .Some(mark) = k.sign("POST\n$path\n$at\n$sum") else { return .None }
+    let headers: Vec<(str, str)> = [("X-Merchant-Id", merchant.clone()), ("X-Timestamp", "$at"), ("X-Signature", mark)]
+    if window >= 0 { headers.push(("X-Idempotency-Key", digest("$merchant:$path:$body${if window > 0 { ":${at / window}" } else { "" }}"))) }
+    gate_post("${gate_api("https://api.waffo.ai")}$path", body, headers)
+}
+
+priv fn own_pancake_ask(path: str, body: str, window: i64) -> Option<http.ClientRequest> needs { sql.Db, std.sys.Clock } {
+    pancake_ask(setting("WaffoPancakeMerchantID").trim(), setting("WaffoPancakePrivateKey"), path, body, window)
+}
+
+priv fn buyer_name(id: i64) -> str { "new-api-user-$id" }
+
+priv fn token_ask(me: User, g: GateCall) -> Option<http.ClientRequest> needs { sql.Db, std.sys.Clock } {
+    if !filled("WaffoPancakeStoreID") { return .None }
+    own_pancake_ask("/v1/actions/auth/issue-session-token", "{\"productId\":${jstr(g.product)},\"buyerIdentity\":${jstr(buyer_name(me.id))}}", 60)
+}
+
+// ── Replies ──────────────────────────────────────────────────────────────────
+
+@derive(std.Json)
+priv struct CreemPage { checkout_url: Option<str> = .None }
+
+@derive(std.Json)
+priv struct WaffoReply { code: str = "", data: Option<WaffoOrder> = .None }
+
+@derive(std.Json)
+priv struct WaffoOrder { orderAction: Option<str> = .None }
+
+@derive(std.Json)
+priv struct WaffoAction { actionType: Option<str> = .None, webUrl: Option<str> = .None, deeplinkUrl: Option<str> = .None }
+
+@derive(std.Json)
+priv struct PancakeReply { data: Option<PancakeData> = .None, errors: Option<Vec<PancakeFault>> = .None }
+
+@derive(std.Json)
+priv struct PancakeFault { message: str = "" }
+
+@derive(std.Json)
+priv struct PancakeData {
+    token: Option<str> = .None, expiresAt: Option<str> = .None, sessionId: Option<str> = .None, checkoutUrl: Option<str> = .None,
+    store: Option<PancakeThing> = .None, product: Option<PancakeThing> = .None, stores: Option<Vec<PancakeShop>> = .None,
+}
+
+@derive(std.Json)
+priv struct PancakeThing { id: str = "" }
+
+@derive(std.Json)
+priv struct PancakeShop { id: str = "", name: str = "", status: str = "", prodEnabled: bool = false, onetimeProducts: Option<Vec<PancakeItem>> = .None }
+
+@derive(std.Json)
+priv struct PancakeItem { id: str = "", name: str = "", status: str = "" }
+
+priv fn is_link(url: str) -> bool { url.starts_with("https://") || url.starts_with("http://") }
+
+/// Pancake's data, or why there is none.
+priv fn pancake_data(status: u16, reply: str) -> Result<PancakeData, str> {
+    let r = std.json.decode<PancakeReply>(reply) ?? return .Err("status $status")
+    let faults = r.errors ?? []
+    if !faults.is_empty() { return .Err(faults[0].message.clone()) }
+    if status >= 300 { return .Err("status $status") }
+    .Ok(r.data ?? PancakeData {})
+}
+
+/// Carries a call to one of the services on with its reply. `mark` is the reply's signature, if it has one.
+pub fn gate_step(mut e: Errand, status: u16, reply: str, mark: str) -> Next needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(g) = e.gate else { return .Done(pay_error(PAY_FAILED)) }
+    match g.stage {
+        .CreemPage => {
+            // The order stays open when Creem fails, as in the original: its page may exist all the same.
+            let link = (std.json.decode<CreemPage>(reply) ?? CreemPage {}).checkout_url ?? ""
+            if status >= 300 || !is_link(link) { return .Done(pay_error(PAY_FAILED)) }
+            .Done(json_reply(200, "{\"data\":{\"checkout_url\":${jstr(link)},\"order_id\":${jstr(g.trade_no)}},\"message\":\"success\"}"))
+        },
+        .WaffoPage => {
+            let link = waffo_link(status, reply, mark)
+            if link.is_empty() {
+                drop_order(g.trade_no)?
+                return .Done(pay_error(PAY_FAILED))
+            }
+            .Done(json_reply(200, "{\"data\":{\"order_id\":${jstr(g.trade_no)},\"payment_url\":${jstr(link)}},\"message\":\"success\"}"))
+        },
+        .BuyerToken => {
+            let got = match pancake_data(status, reply) { .Ok(d) => d, .Err(_) => PancakeData {} }
+            let token = got.token ?? ""
+            let call: Option<http.ClientRequest> = .None
+            if !token.is_empty() {
+                let mail = if User.find(e.user_id) is .Some(u) { u.email.trim().clone() } else { "" }
+                let to = if mail.is_empty() { "" } else { "\"buyerEmail\":${jstr(mail)}," }
+                let body = "{\"productId\":${jstr(g.product)},\"currency\":\"USD\",\"priceSnapshot\":{\"amount\":${jstr(g.price)},\"taxCategory\":\"saas\"},$to\"expiresInSeconds\":2700,\"orderMerchantExternalId\":${jstr(g.trade_no)}}"
+                call = own_pancake_ask("/v1/actions/checkout/create-session", body, 60)
+            }
+            let .Some(upstream) = move call else {
+                drop_order(g.trade_no)?
+                return .Done(pay_error(PAY_FAILED))
+            }
+            let next = g.clone()
+            next.stage = .PancakePage
+            next.token = token
+            next.token_ends = got.expiresAt ?? ""
+            e.gate = .Some(next)
+            .Call(upstream)
+        },
+        .PancakePage => {
+            let got = match pancake_data(status, reply) { .Ok(d) => d, .Err(_) => PancakeData {} }
+            let link = got.checkoutUrl ?? ""
+            let session = got.sessionId ?? ""
+            if !is_link(link) || session.is_empty() {
+                drop_order(g.trade_no)?
+                return .Done(pay_error(PAY_FAILED))
+            }
+            let out = "{\"data\":{\"checkout_url\":${jstr("$link#token=${g.token}")},\"expires_at\":${jstr(got.expiresAt ?? "")},\"order_id\":${jstr(g.trade_no)},"
+            out.push("\"session_id\":${jstr(session)},\"token\":${jstr(g.token)},\"token_expires_at\":${jstr(g.token_ends)}},\"message\":\"success\"}")
+            .Done(json_reply(200, out))
+        },
+        _ => shop_step(mut e, g.clone(), status, reply),
+    }
+}
+
+/// Where Waffo's reply sends the buyer, or "" when it makes no page or isn't from Waffo.
+priv fn waffo_link(status: u16, reply: str, mark: str) -> str needs { sql.Db } {
+    if status >= 300 { return "" }
+    if !mark.is_empty() {
+        let .Some(k) = RsaKey.for_checking(setting(waffo_key("PublicCert"))) else { return "" }
+        if !k.signed(reply, mark) { return "" }
+    }
+    let r = std.json.decode<WaffoReply>(reply) ?? return ""
+    if r.code != "0" { return "" }
+    let act = (r.data ?? WaffoOrder {}).orderAction ?? ""
+    let a = std.json.decode<WaffoAction>(act) ?? return if is_link(act) { act } else { "" }
+    let deep = a.deeplinkUrl ?? ""
+    let link = if (a.actionType ?? "") == "DEEPLINK" && !deep.is_empty() { deep } else { a.webUrl ?? "" }
+    // A deep link opens an app and may have any scheme but those that run or show something in the console itself.
+    let low = link.trim().lower()
+    if low.starts_with("javascript:") || low.starts_with("data:") || low.starts_with("vbscript:") { "" } else { link }
+}
+
+// ── Setting Pancake up ───────────────────────────────────────────────────────
+
+@derive(std.Json)
+priv struct ShopForm { merchant_id: str = "", private_key: str = "", return_url: str = "", store_id: str = "", product_id: str = "", name: str = "", amount: str = "" }
+
+priv const SHOPS_ASK: str = "query { stores(limit: 100) { id name status prodEnabled onetimeProducts { id name status } } }"
+
+priv fn plan_shop(me: User, req: http.Request, path: str, rid: str) -> Planned needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if me.role != ROLE_ROOT { return .Refuse(forbidden()) }
+    let f = ShopForm {}
+    if req.method() is .Post {
+        if !req.body_bytes().is_empty() { f = std.json.decode_bytes<ShopForm>(req.body_bytes()) ?? return .Refuse(pay_error(BAD_ASK)) }
+    } else {
+        let query = std.text.from_utf8_lossy(req.query())
+        f.merchant_id = query_value(query, "merchant_id")
+        f.private_key = query_value(query, "private_key")
+    }
+    let merchant = f.merchant_id.trim().clone()
+    let key = f.private_key.trim().clone()
+    let for_plan = path.contains("/subscription-product")
+    // What was typed counts before it is saved; plans always use what is saved.
+    if for_plan || (merchant.is_empty() && key.is_empty()) {
+        merchant = setting("WaffoPancakeMerchantID").trim().clone()
+        key = setting("WaffoPancakePrivateKey").trim().clone()
+    }
+    let shop = if for_plan { setting("WaffoPancakeStoreID").trim().clone() } else { "" }
+    if path == "/api/option/waffo-pancake/subscription-product" {
+        if f.name.trim().is_empty() { return .Refuse(pay_error("Plan name cannot be empty")) }
+        if f.amount.trim().is_empty() { return .Refuse(pay_error("Plan price cannot be empty")) }
+    }
+    if for_plan && (merchant.is_empty() || key.is_empty() || shop.is_empty()) { return .Refuse(pay_error("Waffo Pancake is not fully configured. Complete the gateway binding in payment settings first.")) }
+    if merchant.is_empty() || key.is_empty() { return .Refuse(pay_error("Waffo Pancake credentials are not configured")) }
+    let g = GateCall { stage: .Shops, merchant, key, shop }
+    let list = "{\"query\":${jstr(SHOPS_ASK)}}"
+    let failed = "Failed to fetch the catalog"
+    let call: Option<http.ClientRequest> = .None
+    match path {
+        "/api/option/waffo-pancake/catalog" => call = pancake_ask(g.merchant, g.key, "/v1/graphql", list, -1),
+        "/api/option/waffo-pancake/subscription-product-options" => {
+            g.stage = .ShopItems
+            failed = "Failed to fetch the product list"
+            call = pancake_ask(g.merchant, g.key, "/v1/graphql", list, -1)
+        },
+        "/api/option/waffo-pancake/pair" => {
+            g.stage = .NewShop
+            g.paired = true
+            g.back = f.return_url.trim().clone()
+            g.name = "new-api-charge-product"
+            g.price = "1.00"
+            failed = "private key could not be parsed"
+            call = pancake_ask(g.merchant, g.key, "/v1/actions/store/create-store", "{\"name\":\"new-api-store\"}", 0)
+        },
+        _ => {
+            g.stage = .NewItem
+            g.back = setting("WaffoPancakeReturnURL").trim().clone()
+            g.name = f.name.trim().clone()
+            g.price = f.amount.trim().clone()
+            failed = "Failed to create the plan product"
+            call = item_ask(g)
+        },
+    }
+    let .Some(upstream) = move call else {
+        return .Refuse(if g.paired { json_reply(200, "{\"data\":{\"error\":${jstr(failed)}},\"message\":\"error\"}") } else { pay_error(failed) })
+    }
+    .Send { flight: Flight.for_errand(Errand { step: .Gate, user_id: me.id, gate: .Some(g.clone()) }, rid), upstream }
+}
+
+/// Asks for a product with one price; `1.00` for the wallet is only a start, since each checkout names its own.
+priv fn item_ask(g: GateCall) -> Option<http.ClientRequest> needs { sql.Db, std.sys.Clock } {
+    let back = if g.back.is_empty() { "" } else { ",\"successUrl\":${jstr(g.back)}" }
+    pancake_ask(g.merchant, g.key, "/v1/actions/onetime-product/create-product", "{\"storeId\":${jstr(g.shop)},\"name\":${jstr(g.name)},\"prices\":{\"USD\":{\"amount\":${jstr(g.price)},\"taxCategory\":\"saas\"}}$back}", 0)
+}
+
+priv fn PancakeShop.items(s: PancakeShop) -> str {
+    let out: Vec<str> = []
+    for p in s.onetimeProducts ?? [] {
+        // Others would fail at the checkout.
+        if p.status.trim().lower() == "active" { out.push("{\"id\":${jstr(p.id)},\"name\":${jstr(p.name)},\"status\":${jstr(p.status)}}") }
+    }
+    jlist(out)
+}
+
+priv fn shop_step(mut e: Errand, g: GateCall, status: u16, reply: str) -> Next needs { sql.Db, std.sys.Clock } {
+    let (got, why) = match pancake_data(status, reply) { .Ok(d) => (d, ""), .Err(w) => (PancakeData {}, if w.is_empty() { "status $status" } else { w }) }
+    let good = why.is_empty()
+    match g.stage {
+        .Shops => {
+            if !good { return .Done(pay_error("Failed to fetch the catalog")) }
+            let out: Vec<str> = []
+            for s in got.stores ?? [] {
+                out.push("{\"id\":${jstr(s.id)},\"name\":${jstr(s.name)},\"status\":${jstr(s.status)},\"prodEnabled\":${s.prodEnabled},\"onetimeProducts\":${s.items()}}")
+            }
+            .Done(json_reply(200, "{\"data\":{\"stores\":${jlist(out)}},\"message\":\"success\"}"))
+        },
+        .ShopItems => {
+            if !good { return .Done(pay_error("Failed to fetch the product list")) }
+            let items = "[]"
+            for s in got.stores ?? [] { if s.id == g.shop { items = s.items() } }
+            .Done(json_reply(200, "{\"data\":{\"products\":$items,\"store_id\":${jstr(g.shop)}},\"message\":\"success\"}"))
+        },
+        _ => {
+            let next = g.clone()
+            let call: Option<http.ClientRequest> = .None
+            if good && g.stage is .NewShop {
+                next.shop = (got.store ?? PancakeThing {}).id.clone()
+                next.stage = .NewItem
+                if !next.shop.is_empty() { call = item_ask(next) }
+            } else if good && g.stage is .NewItem {
+                next.product = (got.product ?? PancakeThing {}).id.clone()
+                next.stage = .OpenItem
+                if !next.product.is_empty() { call = pancake_ask(g.merchant, g.key, "/v1/actions/onetime-product/publish-product", "{\"id\":${jstr(next.product)}}", 0) }
+            } else if good {
+                let shop = if g.paired { ",\"store_name\":\"new-api-store\"" } else { "" }
+                return .Done(json_reply(200, "{\"data\":{\"product_id\":${jstr(g.product)},\"product_name\":${jstr(g.name)},\"store_id\":${jstr(g.shop)}$shop},\"message\":\"success\"}"))
+            }
+            if move call is .Some(upstream) {
+                e.gate = .Some(next)
+                return .Call(upstream)
+            }
+            if !g.paired { return .Done(pay_error("Failed to create the plan product")) }
+            // The shop may be there without its product: say so, so that nobody makes a second one.
+            let half = if g.shop.is_empty() { "" } else { ",\"orphan_store\":true,\"store_id\":${jstr(g.shop)},\"store_name\":\"new-api-store\"" }
+            .Done(json_reply(200, "{\"data\":{\"error\":${jstr(if good { "Waffo Pancake answered without an id" } else { why })}$half},\"message\":\"error\"}"))
+        },
+    }
+}
+
+/// `POST /api/option/waffo-pancake/save`: the five settings of Pancake at once. An empty key keeps the saved one.
+pub fn save_pancake(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let f = std.json.decode_bytes<ShopForm>(req.body_bytes()) ?? return pay_error(BAD_ASK)
+    if f.merchant_id.trim().is_empty() || f.store_id.trim().is_empty() || f.product_id.trim().is_empty() { return pay_error("Failed to save configuration") }
+    let values: Vec<(str, str)> = [
+        ("WaffoPancakeMerchantID", f.merchant_id.trim().clone()), ("WaffoPancakeReturnURL", f.return_url.trim().clone()),
+        ("WaffoPancakeStoreID", f.store_id.trim().clone()), ("WaffoPancakeProductID", f.product_id.trim().clone()),
+    ]
+    if !f.private_key.trim().is_empty() { values.push(("WaffoPancakePrivateKey", f.private_key.trim().clone())) }
+    let _ = sql.tx_write<i64>({ mut tx: sql.Tx =>
+        for (key, value) in values { let _ = tx.exec(sql"INSERT INTO options(key, value) VALUES($key, $value) ON CONFLICT(key) DO UPDATE SET value = excluded.value")? }
+        0
+    })?
+    json_reply(200, "{\"data\":{\"product_id\":${jstr(f.product_id.trim())},\"store_id\":${jstr(f.store_id.trim())}},\"message\":\"success\"}")
+}
+
+// ── The services' calls ──────────────────────────────────────────────────────
+
+/// Tells the buyer's log about a purchase of balance.
+priv fn note_gate(o: Order, name: str, added: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if User.find(o.user_id) is .Some(u) { note(u, LOG_TOPUP, "$name top-up succeeded, amount added: $added, payment amount: ${std.text.fmt_f64_fixed(o.money, 2)}", "")? }
+}
+
+@derive(std.Json)
+priv struct CreemNews { eventType: str = "", object: CreemObject = CreemObject {} }
+
+@derive(std.Json)
+priv struct CreemObject { request_id: Option<str> = .None, order: Option<CreemOrder> = .None, customer: Option<CreemBuyer> = .None }
+
+@derive(std.Json)
+priv struct CreemOrder {
+    status: str = ""
+    @std.Json(rename: "type")
+    kind: str = ""
+}
+
+@derive(std.Json)
+priv struct CreemBuyer { email: Option<str> = .None }
+
+/// `POST /api/creem/webhook`. Creem repeats a call until it is answered with 200, so an order credits once.
+pub fn creem_news(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let secret = setting("CreemWebhookSecret").trim().clone()
+    if !creem_on() || secret.is_empty() { return http.Response.status(403) }
+    let body = std.text.from_utf8_lossy(req.body_bytes())
+    let want = std.enc.hex_str(std.crypto.hmac_sha256(std.bytes.of_str(secret), std.bytes.of_str(body)))
+    if !same_text(req.header("creem-signature") ?? "", want) { return http.Response.status(401) }
+    let kind = (std.json.decode<CreemKind>(body) ?? return http.Response.status(400)).eventType
+    // Events about other things may have another shape; they are not for us.
+    if kind != "checkout.completed" { return http.Response.status(200) }
+    let o = (std.json.decode<CreemNews>(body) ?? return http.Response.status(400)).object
+    let order = o.order ?? CreemOrder {}
+    if order.status != "paid" { return http.Response.status(200) }
+    let trade_no = o.request_id ?? ""
+    if trade_no.is_empty() { return http.Response.status(400) }
+    match settle_sub_order(trade_no, "", CREEM)? {
+        .NotMine => {},
+        .Given | .Already => return http.Response.status(200),
+        .Refused(_) => return http.Response.status(500),
+    }
+    if order.kind != "onetime" { return http.Response.status(200) }
+    match settle_order(trade_no, "", CREEM)? {
+        .Credited(done) => {
+            note_gate(done, "Creem", "${done.credit_quota}")?
+            // As in the original, a buyer without an address gets the one they paid with, unless it is someone's.
+            let mail = ((o.customer ?? CreemBuyer {}).email ?? "").trim().clone()
+            if !mail.is_empty() && mail.len() < 250 {
+                let taken = sql"SELECT count(*) FROM users WHERE email = $mail".scalar<i64>()?
+                if taken == 0 { let _ = sql"UPDATE users SET email = $mail WHERE id = ${done.user_id} AND email = ''".exec()? }
+            }
+            http.Response.status(200)
+        },
+        .Already => http.Response.status(200),
+        .Refused(why) => http.Response.status(if why == "Top-up order does not exist" { 400 } else if why == WALLET_FULL { 500 } else { 200 }),
+    }
+}
+
+@derive(std.Json)
+priv struct CreemKind { eventType: str = "" }
+
+@derive(std.Json)
+priv struct WaffoNews { eventType: str = "", result: Option<WaffoResult> = .None }
+
+@derive(std.Json)
+priv struct WaffoResult { merchantOrderId: Option<str> = .None, orderStatus: Option<str> = .None }
+
+/// `POST /api/waffo/webhook`. Waffo wants its answer signed as well.
+pub fn waffo_news(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if !waffo_on() { return http.Response.status(403) }
+    let .Some(own) = RsaKey.for_signing(setting(waffo_key("PrivateKey"))) else { return http.Response.status(500) }
+    let .Some(theirs) = RsaKey.for_checking(setting(waffo_key("PublicCert"))) else { return http.Response.status(500) }
+    let body = std.text.from_utf8_lossy(req.body_bytes())
+    if !theirs.signed(body, req.header("X-SIGNATURE") ?? "") { return http.Response.status(400) }
+    let good = waffo_heard(body)?
+    let answer = if good { "{\"message\":\"success\"}" } else { "{\"message\":\"failed\"}" }
+    json_reply(200, answer).with_header("X-SIGNATURE", own.sign(answer) ?? "")
+}
+
+priv fn waffo_heard(body: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let news = std.json.decode<WaffoNews>(body) ?? return false
+    if news.eventType != "PAYMENT_NOTIFICATION" { return true }
+    let r = news.result ?? WaffoResult {}
+    let trade_no = r.merchantOrderId ?? ""
+    let state = r.orderStatus ?? ""
+    if state != "PAY_SUCCESS" {
+        // The original gives an order up at any other news. A payment still under way may succeed later, so only a closed one ends here.
+        if state == "ORDER_CLOSE" { let _ = sql"UPDATE top_ups SET status = 'failed' WHERE trade_no = $trade_no AND payment_provider = $WAFFO AND status = $UNPAID".exec()? }
+        return true
+    }
+    match settle_order(trade_no, "", WAFFO)? {
+        .Credited(o) => {
+            note_gate(o, "Waffo", shown_quota(o.credit_quota))?
+            true
+        },
+        .Already => true,
+        .Refused(_) => false,
+    }
+}
+
+@derive(std.Json)
+priv struct PancakeNews { eventType: str = "", storeId: str = "", mode: str = "", data: Option<PancakeSale> = .None }
+
+@derive(std.Json)
+priv struct PancakeSale { orderMerchantExternalId: Option<str> = .None, merchantProvidedBuyerIdentity: Option<str> = .None }
+
+/// Whether `header` (`t=…,v1=…`) signs `body` with one of Pancake's keys, not long ago.
+priv fn is_pancake(header: str, body: str, keys: [str], now_ms: i64) -> bool {
+    let at = ""
+    let mark = ""
+    for part in header.split(",") {
+        let cut = (try part.find("=")).ok() ?? continue
+        let value = part[cut + 1..part.len()].trim().clone()
+        match part[0..cut].trim().clone() {
+            "t" => at = value,
+            "v1" => mark = value,
+            _ => {},
+        }
+    }
+    let sent = std.num.parse_i64(at) ?? return false
+    if sent > now_ms + PANCAKE_AGE_MS || sent < now_ms - PANCAKE_AGE_MS { return false }
+    for text in keys {
+        let .Some(k) = RsaKey.for_checking(text) else { continue }
+        if k.signed("$at.$body", mark) { return true }
+    }
+    false
+}
+
+test "Pancake's own keys can be read" {
+    assert RsaKey.for_checking(PANCAKE_TEST_KEY) is .Some(_)
+    assert RsaKey.for_checking(PANCAKE_LIVE_KEY) is .Some(_)
+    assert !is_pancake("t=1700000000000,v1=AAAA", "{}", [PANCAKE_TEST_KEY], 1_700_000_000_000)
+    assert !is_pancake("", "{}", [PANCAKE_TEST_KEY], 0)
+}
+
+priv fn pancake_key(live: bool) -> str needs { sql.Db } {
+    let other = option_value(if live { "kept.waffo_live_key" } else { "kept.waffo_test_key" }, "")
+    if !other.is_empty() { other } else if live { PANCAKE_LIVE_KEY } else { PANCAKE_TEST_KEY }
+}
+
+/// `POST /api/waffo-pancake/webhook/test` or `…/prod`: each of Pancake's environments has its own address.
+pub fn pancake_news(req: http.Request, place: str) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if !pancake_on() { return http.Response.text(403, "webhook disabled") }
+    if place != "test" && place != "prod" { return http.Response.text(404, "unknown env") }
+    let body = std.text.from_utf8_lossy(req.body_bytes())
+    // The original takes either key in both places and then compares the mode; a test key must never vouch for real money.
+    if !is_pancake(req.header("X-Waffo-Signature") ?? "", body, [pancake_key(place == "prod")], std.time.wall_ns() / 1_000_000) { return http.Response.text(401, "invalid signature") }
+    let news = std.json.decode<PancakeNews>(body) ?? return http.Response.text(401, "invalid signature")
+    let shop = setting("WaffoPancakeStoreID").trim().clone()
+    if shop.is_empty() || news.storeId != shop { return http.Response.text(401, "invalid signature") }
+    let done = http.Response.text(200, "OK")
+    if news.mode.trim().lower() != place || news.eventType != "order.completed" { return done }
+    let sale = news.data ?? PancakeSale {}
+    let trade_no = (sale.orderMerchantExternalId ?? "").trim().clone()
+    let buyer = (sale.merchantProvidedBuyerIdentity ?? "").trim().clone()
+    let plan = trade_no.starts_with("WAFFO_PANCAKE_SUB-")
+    let owner = if plan {
+        sql"SELECT user_id FROM subscription_orders WHERE trade_no = $trade_no AND payment_provider = $PANCAKE".scalar_opt<i64>()?
+    } else {
+        sql"SELECT user_id FROM top_ups WHERE trade_no = $trade_no AND payment_provider = $PANCAKE".scalar_opt<i64>()?
+    }
+    // Another try can't mend an order that isn't here or belongs to someone else.
+    let .Some(id) = owner else { return done }
+    if buyer != buyer_name(id) { return done }
+    if plan {
+        return match settle_sub_order(trade_no, "", PANCAKE)? { .Given | .Already => done, .NotMine | .Refused(_) => http.Response.text(500, "retry") }
+    }
+    match settle_order(trade_no, "", PANCAKE)? {
+        .Credited(o) => {
+            note_gate(o, "Waffo Pancake", shown_quota(o.credit_quota))?
+            done
+        },
+        .Already => done,
+        .Refused(_) => http.Response.text(500, "retry"),
+    }
+}

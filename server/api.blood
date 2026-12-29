@@ -85,6 +85,8 @@ priv fn respond(req: http.Request, path: str, web_dir: str, started: i64, rid: s
         "GET /api/subscription/epay/return" => return sub_return(query)?,
         "POST /api/subscription/epay/return" => return sub_return(std.text.from_utf8_lossy(req.body_bytes()))?,
         "POST /api/stripe/webhook" => return stripe_news(req)?,
+        "POST /api/creem/webhook" => return creem_news(req)?,
+        "POST /api/waffo/webhook" => return waffo_news(req)?,
         "POST /api/user/login" => return sign_in(req)?,
         "POST /api/user/register" => return register(req)?,
         "POST /api/oauth/state" => return start_flow(req)?,
@@ -100,6 +102,7 @@ priv fn respond(req: http.Request, path: str, web_dir: str, started: i64, rid: s
         "POST /api/user/auth/logout" => return sign_out(req)?,
         _ => {},
     }
+    if route.starts_with("POST /api/waffo-pancake/webhook/") { return pancake_news(req, route[32..route.len()])? }
     let .Some(user) = current_user(req) else { return unauthorized("Unauthorized, invalid access token") }
     match route {
         "GET /api/audit/self" => return list_audit(query, user, true)?,
@@ -141,6 +144,8 @@ priv fn respond(req: http.Request, path: str, web_dir: str, started: i64, rid: s
         "GET /api/user/topup/self" => return list_orders(query, .Some(user.id))?,
         "POST /api/user/amount" => return quote(user, req),
         "POST /api/user/stripe/amount" => return stripe_quote(user, req),
+        "POST /api/user/waffo/amount" => return gate_quote(user, req, false),
+        "POST /api/user/waffo-pancake/amount" => return gate_quote(user, req, true),
         "POST /api/user/pay" => return start_payment(user, req)?,
         "GET /api/user/passkey" => return show_passkey(user)?,
         "POST /api/user/passkey/register/begin" => return begin_passkey(user, req)?,
@@ -235,6 +240,7 @@ priv fn respond(req: http.Request, path: str, web_dir: str, started: i64, rid: s
         "PUT /api/option/passkey/domains" => return if user.role == ROLE_ROOT { save_domains(req)? } else { forbidden() },
         "PUT /api/option" => return if user.role == ROLE_ROOT { save_settings(req, false)? } else { forbidden() },
         "PUT /api/option/batch" => return if user.role == ROLE_ROOT { save_settings(req, true)? } else { forbidden() },
+        "POST /api/option/waffo-pancake/save" => return if user.role == ROLE_ROOT { save_pancake(req)? } else { forbidden() },
         "DELETE /api/log" => return if user.role == ROLE_ROOT { clean_logs(query)? } else { forbidden() },
         "GET /api/log" => return list_logs(query, .None)?,
         "GET /api/channel/test" => return test_all()?,

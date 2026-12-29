@@ -17,7 +17,8 @@ priv struct Order {
 
 priv fn Order.json(o: Order) -> str {
     // The ratio of a group raises what a card payment buys, and tokens can be a part of a dollar, so the amount follows from the quota.
-    let amount = jnum(o.credit_quota.to_f64() / QUOTA_PER_UNIT.to_f64())
+    // Creem's products are counted in quota.
+    let amount = if o.payment_provider == CREEM { "${o.credit_quota}" } else { jnum(o.credit_quota.to_f64() / QUOTA_PER_UNIT.to_f64()) }
     let out = "{\"id\":${o.id},\"user_id\":${o.user_id},\"amount\":$amount,\"credit_quota\":${o.credit_quota},\"money\":${jnum(o.money)},"
     out.push("\"trade_no\":${jstr(o.trade_no)},\"payment_method\":${jstr(o.payment_method)},\"payment_provider\":${jstr(o.payment_provider)},")
     out.push("\"create_time\":${o.create_time},\"complete_time\":${o.complete_time},\"status\":${jstr(o.status)}}")
@@ -45,36 +46,45 @@ priv fn asked_dollars(amount: i64) -> f64 needs { sql.Db } { amount.to_f64() * a
 pub fn topup_info() -> http.Response needs { sql.Db } {
     let on = agreed()
     let ways = if on { offered_ways() } else { "[]" }
-    let out = "{\"amount_options\":${setting("payment_setting.amount_options")},\"creem_products\":\"[]\",\"discount\":${setting("payment_setting.amount_discount")},"
-    out.push("\"enable_creem_topup\":false,\"enable_online_topup\":${on && gateway() is .Some(_) && !ways_to_pay().is_empty()},\"enable_redemption\":$on,")
-    out.push("\"enable_stripe_topup\":${stripe_on()},\"enable_waffo_pancake_topup\":false,\"enable_waffo_topup\":false,\"min_topup\":${least_amount("MinTopUp")},")
+    let out = "{\"amount_options\":${setting("payment_setting.amount_options")},\"creem_products\":${jstr(setting("CreemProducts"))},\"discount\":${setting("payment_setting.amount_discount")},"
+    out.push("\"enable_creem_topup\":${creem_on()},\"enable_online_topup\":${on && gateway() is .Some(_) && !ways_to_pay().is_empty()},\"enable_redemption\":$on,")
+    out.push("\"enable_stripe_topup\":${stripe_on()},\"enable_waffo_pancake_topup\":${pancake_on()},\"enable_waffo_topup\":${waffo_on()},\"min_topup\":${least_amount("MinTopUp")},")
     out.push("\"pay_methods\":$ways,\"payment_compliance_confirmed\":$on,\"payment_compliance_terms_version\":\"v1\",\"stripe_min_topup\":${least_amount("StripeMinTopUp")},")
-    out.push("\"topup_link\":${jstr(setting("TopUpLink"))},\"waffo_min_topup\":1,\"waffo_pancake_min_topup\":1,\"waffo_pay_methods\":null}")
+    out.push("\"topup_link\":${jstr(setting("TopUpLink"))},\"waffo_min_topup\":${setting_int("WaffoMinTopUp")},\"waffo_pancake_min_topup\":${setting_int("WaffoPancakeMinTopUp")},")
+    out.push("\"waffo_pay_methods\":${if waffo_on() { setting("WaffoPayMethods") } else { "null" }}}")
     ok_data(out)
 }
 
-/// The ways to pay, with Stripe among them while it is set up.
+/// The ways to pay, with Stripe and Waffo among them while they are set up.
 priv fn offered_ways() -> str needs { sql.Db } {
-    if !stripe_on() { return setting("PayMethods") }
     let least = least_amount("StripeMinTopUp")
     let out: Vec<str> = []
-    let listed = false
+    let listed: Vec<str> = []
     for way in std.json.decode<Vec<std.Map<str, str>>>(setting("PayMethods")) ?? [] {
         let one = way.clone()
-        if (one.get("type") ?? "") == STRIPE && !listed {
-            listed = true
+        let kind = one.get_cloned_str("type") ?? ""
+        if kind == STRIPE && stripe_on() && !listed.contains(STRIPE) {
             if (std.num.parse_i64(one.get("min_topup") ?? "") ?? -1) < least { let _ = one.insert("min_topup", "$least") }
         }
+        listed.push(kind)
         out.push(std.json.encode(one))
     }
-    if !listed { out.push("{\"color\":\"#635BFF\",\"min_topup\":\"$least\",\"name\":\"Stripe\",\"type\":\"stripe\"}") }
+    if stripe_on() && !listed.contains(STRIPE) { out.push("{\"color\":\"#635BFF\",\"min_topup\":\"$least\",\"name\":\"Stripe\",\"type\":\"stripe\"}") }
+    if pancake_on() && !listed.contains(PANCAKE) { out.push("{\"color\":\"#F97316\",\"min_topup\":\"${setting_int("WaffoPancakeMinTopUp")}\",\"name\":\"Waffo Pancake\",\"type\":\"waffo_pancake\"}") }
+    if waffo_on() && !listed.contains(WAFFO) { out.push("{\"color\":\"#3B82F6\",\"min_topup\":\"${setting_int("WaffoMinTopUp")}\",\"name\":\"Waffo (Global Payment)\",\"type\":\"waffo\"}") }
     jlist(out)
 }
 
-priv struct Gateway { address: str, id: str, key: str }
+priv struct Gateway { address: str, id: str, key: str, rsa: bool = false, private_key: str = "", public_key: str = "" }
 
 priv fn gateway() -> Option<Gateway> needs { sql.Db } {
     let g = Gateway { address: setting("PayAddress").trim().clone(), id: setting("EpayId").trim().clone(), key: setting("EpayKey").trim().clone() }
+    if setting("payment_setting.epay_sign_type") == "RSA" {
+        g.rsa = true
+        g.private_key = setting("payment_setting.epay_merchant_private_key")
+        g.public_key = setting("payment_setting.epay_platform_public_key")
+        return if g.address.is_empty() || g.id.is_empty() || g.private_key.trim().is_empty() || g.public_key.trim().is_empty() { .None } else { .Some(g) }
+    }
     if g.address.is_empty() || g.id.is_empty() || g.key.is_empty() { .None } else { .Some(g) }
 }
 
@@ -148,18 +158,27 @@ pub fn start_payment(me: User, req: http.Request) -> http.Response needs { sql.D
 }
 
 /// The signed form that the buyer's browser posts to the gateway, as the console gets it.
-pub fn epay_form(g: Gateway, name: str, money: str, trade_no: str, method: str, notify: str, back: str) -> Option<str> {
+pub fn epay_form(g: Gateway, name: str, money: str, trade_no: str, method: str, notify: str, back: str) -> Option<str> needs { std.sys.Clock } {
     let params: Vec<(str, str)> = [
         ("device", "pc"), ("money", money.clone()), ("name", name.clone()), ("notify_url", notify.clone()),
         ("out_trade_no", trade_no.clone()), ("pid", g.id.clone()), ("return_url", back.clone()), ("type", method.clone()),
     ]
-    let .Some(sign) = signature(params, g.key) else { return .None }
-    params.push(("sign", sign))
-    params.push(("sign_type", "MD5"))
+    if g.rsa {
+        params.push(("timestamp", "${now_s()}"))
+        let .Some(line) = sign_line(params) else { return .None }
+        let .Some(key) = RsaKey.for_signing(g.private_key) else { return .None }
+        let .Some(sign) = key.sign(line) else { return .None }
+        params.push(("sign", sign))
+        params.push(("sign_type", "RSA"))
+    } else {
+        let .Some(sign) = signature(params, g.key) else { return .None }
+        params.push(("sign", sign))
+        params.push(("sign_type", "MD5"))
+    }
     let fields: Vec<str> = []
     for (name, value) in params { fields.push("${jstr(name)}:${jstr(value)}") }
     let data = jlist(fields)
-    .Some("{\"message\":\"success\",\"data\":{${data[1..data.len() - 1]}},\"url\":${jstr("${trimmed_base(g.address)}/submit.php")}}")
+    .Some("{\"message\":\"success\",\"data\":{${data[1..data.len() - 1]}},\"url\":${jstr("${trimmed_base(g.address)}/${if g.rsa { "api/pay/submit" } else { "submit.php" }}")}}")
 }
 
 pub fn trimmed_base(address: str) -> str {
@@ -169,9 +188,15 @@ pub fn trimmed_base(address: str) -> str {
     a[0..n].clone()
 }
 
-/// Epay's MD5 signature: the filled parameters sorted by name, then the merchant's key. A value with `&`
-/// could be read as two parameters, so it has no signature.
+/// Epay's MD5 signature: the line of parameters, then the merchant's key.
 priv fn signature(params: [(str, str)], key: str) -> Option<str> {
+    let .Some(line) = sign_line(params) else { return .None }
+    .Some(std.enc.hex_str(std.crypto.md5(std.bytes.of_str("$line$key"))))
+}
+
+/// What Epay signs: the filled parameters sorted by name. A value with `&` could be read as two parameters,
+/// so it has no signature.
+priv fn sign_line(params: [(str, str)]) -> Option<str> {
     let parts: Vec<(str, str)> = []
     for (name, value) in params {
         if name == "sign" || name == "sign_type" || value.is_empty() { continue }
@@ -184,8 +209,7 @@ priv fn signature(params: [(str, str)], key: str) -> Option<str> {
         if i > 0 { line.push("&") }
         line.push("${parts[i].0}=${parts[i].1}")
     }
-    line.push(key)
-    .Some(std.enc.hex_str(std.crypto.md5(std.bytes.of_str(line))))
+    .Some(line)
 }
 
 test "Epay signature" {
@@ -197,6 +221,27 @@ test "Epay signature" {
     assert (signature(params, "epay-test-key") ?? "") == "86f58e2ec365952c627e899800afd173"
     params.push(("extra", "a&b=c"))
     assert signature(params, "epay-test-key") is .None
+}
+
+/// Why the settings in `list` would leave Epay unable to sign or check with RSA. With MD5, only a new key is looked at.
+pub fn epay_key_problem(list: [Setting]) -> Option<str> needs { sql.Db } {
+    let way = setting("payment_setting.epay_sign_type")
+    let own = setting("payment_setting.epay_merchant_private_key")
+    let theirs = setting("payment_setting.epay_platform_public_key")
+    let about = false
+    for o in list {
+        match o.key {
+            "payment_setting.epay_sign_type" => way = o.value.trim().clone(),
+            "payment_setting.epay_merchant_private_key" => own = o.value.clone(),
+            "payment_setting.epay_platform_public_key" => theirs = o.value.clone(),
+            _ => continue,
+        }
+        about = true
+    }
+    if !about { return .None }
+    if (way == "RSA" || !own.trim().is_empty()) && RsaKey.for_signing(own) is .None { return .Some("The Epay merchant private key is missing or invalid") }
+    if (way == "RSA" || !theirs.trim().is_empty()) && RsaKey.for_checking(theirs) is .None { return .Some("The Epay platform public key is missing or invalid") }
+    .None
 }
 
 /// Compares in the same time however much of `b` is right.
@@ -225,7 +270,7 @@ priv fn payment_accepted(query: str) -> bool needs { sql.Db, std.sys.Clock } fai
 }
 
 /// Whether the gateway signed these parameters.
-pub fn is_epay_call(query: str) -> bool needs { sql.Db } {
+pub fn is_epay_call(query: str) -> bool needs { sql.Db, std.sys.Clock } {
     if query.len() > 8192 { return false }
     let .Some(g) = gateway() else { return false }
     let params: Vec<(str, str)> = []
@@ -235,6 +280,13 @@ pub fn is_epay_call(query: str) -> bool needs { sql.Db } {
         for p in params { if p.0 == name { return false } }
         let value = query_value(query, name)
         params.push((name, value))
+    }
+    if g.rsa {
+        let .Some(line) = sign_line(params) else { return false }
+        let .Some(key) = RsaKey.for_checking(g.public_key) else { return false }
+        if !key.signed(line, query_value(query, "sign")) || query_value(query, "pid") != g.id { return false }
+        let sent = std.num.parse_i64(query_value(query, "timestamp")) ?? return false
+        return sent <= now_s() + HOOK_AGE_S && sent >= now_s() - HOOK_AGE_S
     }
     let .Some(sign) = signature(params, g.key) else { return false }
     same_text(sign, query_value(query, "sign"))

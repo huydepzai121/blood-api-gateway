@@ -181,6 +181,7 @@ priv fn decide(flights: std.sync.Shared<std.sync.Mutex<Map<u64, Flight>>>, react
         if f.errand is .Some(_) {
             let let_go = std.mem.replace(mut f.errand, .None)
             let .Some(e) = move let_go else { return }
+            e.mark = headers.get("x-signature") ?? ""
             let next = e.go_on(status, text) catch { why => {
                 std.sys.Stdio.eprintln("request ${f.request_id} failed: $why")
                 Next.Done(json_reply(500, "{\"message\":\"Please try again later.\",\"message_key\":\"Please try again later.\",\"success\":false}"))
