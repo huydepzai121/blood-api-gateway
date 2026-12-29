@@ -127,7 +127,7 @@ pub fn Machine.run_native(mut m: Machine, p: Program, family: Family, name: str,
         },
         .OfDate => .Num((m.now * 1000).to_f64()),
         .Console => { let parts: Vec<str> = []; for i in 0..args.len() { parts.push(m.arg_text(args, i)?) }; if m.log.len() < 100 { m.log.push(std.text.join(parts, " ")) }; .Undef }
-        .Utils | .UtilsJson => m.host_tool(name, args)?,
+        .Utils | .UtilsJson => m.host_tool(p, name, args)?,
         .Bytes => .Undef,
     }
 }

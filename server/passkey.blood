@@ -621,7 +621,7 @@ pub fn finish_passkey_proof(me: User, req: http.Request) -> http.Response needs 
     let .Some(p) = Passkey.of(me.id)? else { return refuse(NO_PASSKEY) }
     let .Some(begun) = take_ceremony("proof", f.flow_token, me.id, session_hash(req))? else { return flow_over() }
     if !signature_counts(p, c, begun, req)? { return proof_failed() }
-    hand_out_proof(req, "passkey", begun.scope, begun.context)?
+    proof_for(session_hash(req), "passkey", begun.scope, begun.context)?
 }
 
 // ── Changing the domains ─────────────────────────────────────────────────────

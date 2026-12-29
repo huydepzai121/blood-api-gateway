@@ -1,0 +1,186 @@
+/// The state of a self-hosted engine (vLLM or SGLang) behind a channel: is it up, what does it serve, how busy is it.
+namespace server
+
+priv const VLLM: i64 = 62
+priv const SGLANG: i64 = 63
+priv const ENGINE_LIMIT: http.ClientTimeout = http.ClientTimeout { connect_ms: 5_000, headers_ms: 5_000, total_ms: 5_000, idle_ms: 5_000 }
+priv const MOST_ENGINE_BYTES: u64 = 4_194_304
+
+/// One of the four fixed places and what it answered.
+struct EnginePart { path: str, status: u16 = 0, problem: str = "" }
+
+pub struct EngineLook {
+    sglang: bool,
+    base: str,
+    key: str,
+    at: u64 = 0,
+    parts: Vec<EnginePart> = [],
+    version: str = "",
+    models: Vec<str> = [],
+    metrics: Vec<str> = [],
+    raw: str = "",
+    sampled: i64 = 0,
+}
+
+@derive(std.Json)
+priv struct EngineVersion { version: str = "" }
+@derive(std.Json)
+priv struct EngineModel { id: str = "", root: Option<str> = .None, max_model_len: Option<i64> = .None }
+@derive(std.Json)
+priv struct EngineModels { data: Option<Vec<EngineModel>> = .None }
+
+/// The channel and the engine asked for by `/api/channel/:id/vllm/status` or `/api/channel/:id/sglang/status`.
+pub fn engine_asked(path: str) -> Option<(i64, bool)> {
+    let parts = path.split("/")
+    if parts.len() != 6 || !path.starts_with("/api/channel/") || parts[5] != "status" { return .None }
+    let sglang = parts[4] == "sglang"
+    if !sglang && parts[4] != "vllm" { return .None }
+    .Some((std.num.parse_i64(parts[3]) ?? 0, sglang))
+}
+
+priv fn EngineLook.place(e: EngineLook) -> str {
+    match e.at { 0 => "/health", 1 => if e.sglang { "/server_info" } else { "/version" }, 2 => "/v1/models", _ => "/metrics" }
+}
+
+/// The next call; a place whose call cannot be made is noted as failed.
+priv fn EngineLook.next(mut e: EngineLook) -> Option<http.ClientRequest> {
+    while e.at < 4 {
+        let call = http.ClientRequest.get("${e.base}${e.place()}")
+        let keyed: Option<http.ClientRequest> = if e.key.is_empty() || e.key == "EMPTY" { .Some(call) } else { (try call.with_bearer(e.key)).ok() }
+        if keyed is .Some(c) { return .Some(c.with_timeout(ENGINE_LIMIT)) }
+        e.parts.push(EnginePart { path: e.place(), problem: "request_failed" })
+        e.at += 1
+    }
+    .None
+}
+
+pub fn plan_engine(req: http.Request, id: i64, sglang: bool, rid: str) -> Planned needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if keep_out(req) is .Some(no) { return .Refuse(no) }
+    if id <= 0 { return .Refuse(refuse_status(400, "Invalid channel id")) }
+    let .Some(c) = Channel.find(id) else { return .Refuse(refuse_status(404, "Channel not found")) }
+    if c.kind != (if sglang { SGLANG } else { VLLM }) { return .Refuse(refuse("Channel type does not match the status endpoint")) }
+    let base = trimmed_base(c.origin())
+    let host = if base.starts_with("https://") { base[8..base.len()].clone() } else if base.starts_with("http://") { base[7..base.len()].clone() } else { "" }
+    if host.is_empty() || host.contains("@") || host.contains("?") || host.contains("#") { return .Refuse(refuse("Invalid inference server address")) }
+    let e = EngineLook { sglang, base, key: (c.key.trim().split("\n")[0]).trim().clone() }
+    match e.next() {
+        .Some(upstream) => .Send { flight: Flight.for_errand(Errand { step: .Engine, engine: .Some(e) }, rid), upstream },
+        .None => .Refuse(ok_data(e.told())),
+    }
+}
+
+pub fn engine_step(mut e: Errand, status: u16, reply: str) -> Next needs { std.sys.Clock } {
+    let taken = std.mem.replace(mut e.engine, .None)
+    let .Some(look) = move taken else { return .Done(refuse("The order was lost")) }
+    look.hear(status, reply)
+    look.at += 1
+    match look.next() {
+        .Some(call) => {
+            e.engine = .Some(move look)
+            .Call(call)
+        },
+        .None => {
+            if look.sampled == 0 { look.sampled = std.time.wall_ns() / 1_000_000 }
+            .Done(ok_data(look.told()).with_header("Cache-Control", "no-store"))
+        },
+    }
+}
+
+/// Reads one answer. SGLang tells its whole start command with the version, keys included: only the version is kept.
+priv fn EngineLook.hear(mut e: EngineLook, status: u16, reply: str) needs { std.sys.Clock } {
+    let lost = status == 502 || status == 504
+    let part = EnginePart { path: e.place(), status: if lost { 0 } else { status } }
+    if status != 200 {
+        part.problem = if lost { "request_failed" } else { "http_error" }
+    } else if reply.len() > MOST_ENGINE_BYTES {
+        part.problem = "response_too_large"
+    } else if e.at == 1 {
+        e.version = (std.json.decode<EngineVersion>(reply) ?? EngineVersion {}).version
+        if e.version.is_empty() { part.problem = "invalid_response" }
+    } else if e.at == 2 {
+        let got = std.json.decode<EngineModels>(reply) ?? EngineModels {}
+        if got.data is .Some(list) {
+            for m in list {
+                let most = if m.max_model_len is .Some(n) { "$n" } else { "null" }
+                e.models.push("{\"id\":${jstr(m.id)},\"root\":${jstr(m.root ?? "")},\"max_model_len\":$most}")
+            }
+        } else { part.problem = "invalid_response" }
+    } else if e.at == 3 {
+        if read_samples(reply, if e.sglang { "sglang:" } else { "vllm:" }) is .Some(found) {
+            e.metrics = found
+            e.raw = reply.clone()
+            e.sampled = std.time.wall_ns() / 1_000_000
+        } else { part.problem = "invalid_response" }
+    }
+    e.parts.push(part)
+}
+
+priv fn EngineLook.told(e: EngineLook) -> str {
+    let places: Vec<str> = []
+    for p in e.parts {
+        let why = if p.problem.is_empty() { "" } else { ",\"error\":${jstr(p.problem)}" }
+        places.push("${jstr(p.path)}:{\"status\":${p.status}$why}")
+    }
+    places.sort()
+    "{\"sampled_at\":${e.sampled},\"endpoints\":{${std.text.join(places, ",")}},\"version\":${jstr(e.version)},\"models\":${jlist(e.models)},\"metrics\":${jlist(e.metrics)},\"raw_metrics\":${jstr(e.raw)}}"
+}
+
+/// The samples of Prometheus' text format that belong to the engine, as JSON; `None` when a line makes no sense.
+/// Histogram buckets are left out, like values that are no number or below zero.
+priv fn read_samples(text: str, head: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let b = std.bytes.of_str(line)
+        let i = 0u64
+        while i < b.len() && b[i] != 0x7b && b[i] != 0x20 && b[i] != 0x09 { i += 1 }
+        let name = line[0..i].clone()
+        if name.is_empty() { return .None }
+        let labels: Vec<str> = []
+        while i < b.len() && (b[i] == 0x20 || b[i] == 0x09) { i += 1 }
+        if i < b.len() && b[i] == 0x7b {
+            i += 1
+            while true {
+                while i < b.len() && (b[i] == 0x20 || b[i] == 0x2c) { i += 1 }
+                if i >= b.len() { return .None }
+                if b[i] == 0x7d { i += 1; break }
+                let from = i
+                while i < b.len() && b[i] != 0x3d { i += 1 }
+                if i + 1 >= b.len() || b[i + 1] != 0x22 { return .None }
+                let label = line[from..i].trim().clone()
+                i += 2
+                let start = i
+                while i < b.len() && b[i] != 0x22 { i += if b[i] == 0x5c { 2 } else { 1 } }
+                if i >= b.len() { return .None }
+                // The escapes of this format, \\, \" and \n, are JSON's too.
+                labels.push("${jstr(label)}:\"${line[start..i]}\"")
+                i += 1
+            }
+        }
+        let rest = line[std.num.min(i, line.len())..line.len()].trim()
+        let word = rest.split(" ")[0]
+        if word.is_empty() { return .None }
+        if std.text.ascii_lower_str(word).ends_with("nan") || std.text.ascii_lower_str(word).ends_with("inf") { continue }
+        let value = std.num.parse_f64(word) ?? return .None
+        if value < 0.0 || name.ends_with("_bucket") { continue }
+        if !name.starts_with(head) && name != "process_start_time_seconds" { continue }
+        labels.sort()
+        out.push("{\"name\":${jstr(name)},\"labels\":{${std.text.join(labels, ",")}},\"value\":${jnum(value)}}")
+    }
+    .Some(out)
+}
+
+test "samples of an engine" {
+    let text = "# TYPE vllm:x gauge\nvllm:x{b=\"q \\\"1\\\" }\",a=\"1\"} 2.5 1700000000\nvllm:t_bucket{le=\"1\"} 3\nvllm:bad NaN\nother 4\nprocess_start_time_seconds 1.5e+3\n"
+    let .Some(got) = read_samples(text, "vllm:") else { return }
+    assert got.len() == 2
+    assert got[0] == "{\"name\":\"vllm:x\",\"labels\":{\"a\":\"1\",\"b\":\"q \\\"1\\\" }\"},\"value\":2.5}"
+    assert got[1].contains("1500")
+    assert read_samples("<html>nothing", "vllm:") is .None
+}
+
+test "the engine's address in the gateway" {
+    assert engine_asked("/api/channel/12/sglang/status") is .Some((12, true))
+    assert engine_asked("/api/channel/12/other/status") is .None
+}

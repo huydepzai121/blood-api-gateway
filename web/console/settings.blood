@@ -479,6 +479,11 @@ pub fn json_code(value: str, id: str, name: str, hint: str, low: bool, copied: b
             box(mut v, "text-muted-foreground flex min-w-0 items-center gap-1.5 text-xs font-medium") { v =>
                 icon(mut v, "braces", "24", "h-3.5 w-3.5")
                 leaf(mut v, "span", "", "JSON")
+                v.span { v =>
+                    v.class("text-muted-foreground/70 font-mono")
+                    v.attr("data-bw-hook", "caret")
+                    v.attr("id", "$id-caret")
+                }
             }
             box(mut v, "flex items-center gap-2") { v =>
                 if good {
@@ -512,10 +517,11 @@ pub fn json_code(value: str, id: str, name: str, hint: str, low: bool, copied: b
                 }
             }
         }
-        box(mut v, if low { CODE_AREA_LOW } else { CODE_AREA }) { v =>
+        let wide = "${std.text.count(value, "\n") + 1}".len()
+        box(mut v, if id == "sieve-pasted" { SV_PASTE_AREA } else if low { CODE_AREA_LOW } else { CODE_AREA }) { v =>
             v.div { v =>
                 v.class("json-code-editor-yace text-foreground h-full font-mono text-xs leading-5")
-                v.attr("style", "position: relative; box-sizing: border-box; overflow: auto; font-size: 0.75rem; font-family: Menlo, Consolas, 'Liberation Mono', Monaco, monospace; line-height: 1.25rem; min-height: 100%; padding: 0.5rem 0.75rem 0.5rem 2ch;")
+                v.attr("style", "position: relative; box-sizing: border-box; overflow: auto; font-size: 0.75rem; font-family: Menlo, Consolas, 'Liberation Mono', Monaco, monospace; line-height: 1.25rem; min-height: 100%; padding: 0.5rem 0.75rem 0.5rem ${wide + 1}ch;")
                 v.textarea { v =>
                     v.class("json-code-editor-textarea")
                     v.attr("id", id)
@@ -543,7 +549,7 @@ pub fn json_code(value: str, id: str, name: str, hint: str, low: bool, copied: b
                 v.pre { v =>
                     v.class("json-code-editor-lines")
                     v.attr("aria-hidden", "true")
-                    v.attr("style", "line-height: inherit; position: absolute; width: 1ch; height: 100%; padding: inherit; padding-left: 0; padding-right: 0; margin: 0; top: 0; left: 0; pointer-events: none; box-sizing: border-box; font-family: inherit; opacity: .3; text-align: right;")
+                    v.attr("style", "line-height: inherit; position: absolute; width: ${wide}ch; height: 100%; padding: inherit; padding-left: 0; padding-right: 0; margin: 0; top: 0; left: 0; pointer-events: none; box-sizing: border-box; font-family: inherit; opacity: .3; text-align: right;")
                     v.text(line_numbers(value))
                 }
             }
@@ -858,16 +864,15 @@ priv fn special_part(s: State, name: str, mut v: web.View<Msg>) {
                 v.attr("data-slot", "tabs")
                 v.attr("data-settings-form-span", "full")
                 v.div { v =>
-                    v.class(TABS_WIDE)
+                    v.class(TABS_SIX)
                     v.attr("role", "tablist")
                     v.attr("data-orientation", "horizontal")
                     v.attr("data-slot", "tabs-list")
                     v.attr("data-variant", "default")
-                    v.attr("style", "width: 100%;")
                     for i in 0u32..6u32 {
                         let label = ["GitHub", "Discord", "OIDC", "Telegram", "LinuxDO", "WeChat"][i.to_u64()]
                         v.button { v =>
-                            v.class(TAB_WIDE)
+                            v.class(TAB)
                             v.attr("type", "button")
                             v.attr("role", "tab")
                             v.attr("aria-selected", if i == s.option_tab { "true" } else { "false" })
@@ -1069,41 +1074,7 @@ priv fn special_part(s: State, name: str, mut v: web.View<Msg>) {
             }
         }
         "custom-oauth" => {
-            box(mut v, "overflow-hidden rounded-md border") { v =>
-                v.table { v =>
-                    v.class(TABLE)
-                    v.attr("data-slot", "table")
-                    v.thead { v =>
-                        v.class("[&_tr]:border-b")
-                        v.attr("data-slot", "table-header")
-                        v.tr { v =>
-                            v.class(HEAD_ROW)
-                            v.attr("data-slot", "table-row")
-                            for label in ["Icon", "Name", "Slug", "Status", "Client ID", "Actions"] {
-                                v.th { v =>
-                                    v.class(HEAD_CELL)
-                                    v.attr("data-slot", "table-head")
-                                    v.text(label)
-                                }
-                            }
-                        }
-                    }
-                    v.tbody { v =>
-                        v.class("[&>tr]:h-15 [&_tr:last-child]:border-0")
-                        v.attr("data-slot", "table-body")
-                        v.tr { v =>
-                            v.class(HEAD_ROW)
-                            v.attr("data-slot", "table-row")
-                            v.td { v =>
-                                v.class("p-2 align-middle whitespace-nowrap h-24 text-center")
-                                v.attr("data-slot", "table-cell")
-                                v.attr("colspan", "6")
-                                v.text("Custom sign-in providers are not part of this version yet.")
-                            }
-                        }
-                    }
-                }
-            }
+            draw_realms(s, mut v)
         }
         "version" => {
             box(mut v, "grid gap-6 sm:grid-cols-2") { v =>

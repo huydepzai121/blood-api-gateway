@@ -82,6 +82,11 @@ pub fn draw_logs(s: State, mut v: web.View<Msg>) {
         v.attr("hidden", "")
         v.attr("data-bw-hook", "save")
     }
+    v.span { v =>
+        v.attr("id", GEAR_PICTURES)
+        v.attr("hidden", "")
+        v.attr("data-bw-hook", "pictures")
+    }
     box(mut v, "shrink-0 px-3 pt-3 pb-2.5 sm:px-4 sm:pt-5 sm:pb-3") { v =>
         box(mut v, TITLE_ROW) { v =>
             box(mut v, "min-w-0 flex-1") { v =>
@@ -503,6 +508,7 @@ priv fn log_row(s: State, i: u64, admin: bool, mut v: web.View<Msg>) {
                             v.attr("title", l.model_name)
                             model_name(l.model_name, "flex items-center gap-1.5 max-w-none", "whitespace-nowrap", mut v)
                         }
+                        log_worked(s, l, mut v)
                     }
                 }
             }
@@ -584,6 +590,19 @@ priv fn log_row(s: State, i: u64, admin: bool, mut v: web.View<Msg>) {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Under the model: that request processing changed the request, and what did it.
+priv fn log_worked(s: State, l: LogRow, mut v: web.View<Msg>) {
+    let names = if l.other.contains("\"request_plugins\"") { s.sv_doers(bag(l.other).raw("request_plugins")) } else { "" }
+    if !names.is_empty() {
+        v.span { v =>
+            v.class("w-fit")
+            v.attr("tabindex", "0")
+            v.attr("title", s.say("Request processing: {{names}}", [("names", names.clone())]))
+            badge(BADGE_INFO, "Processed", mut v)
         }
     }
 }

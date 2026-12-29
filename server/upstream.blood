@@ -86,7 +86,7 @@ pub fn ModelFetch.of(c: Channel) -> ModelFetch {
     ModelFetch { kind: c.kind, origin, key: first_key(c.key), url }
 }
 
-priv fn ModelFetch.call(f: ModelFetch) -> Option<http.ClientRequest> {
+pub fn ModelFetch.call(f: ModelFetch) -> Option<http.ClientRequest> {
     match f.kind {
         14 => {
             let bare = get_call(f.url, "") ?? return .None
@@ -103,14 +103,21 @@ priv fn ModelFetch.call(f: ModelFetch) -> Option<http.ClientRequest> {
 
 pub fn fetch_failed(why: str) -> http.Response { refuse("Failed to fetch models: $why") }
 
-/// Reads one reply: the next page to ask for, or the console's answer.
-pub fn ModelFetch.go_on(mut f: ModelFetch, status: u16, reply: str) -> Next {
+pub enum Listed {
+    /// The next page.
+    More(http.ClientRequest)
+    Got(Vec<str>)
+    Lost(str)
+}
+
+/// Reads one reply.
+pub fn ModelFetch.hear(mut f: ModelFetch, status: u16, reply: str) -> Listed {
     if status != 200 {
         let words = without_key(reply, f.key)
         let own = f.kind == 4 || f.kind == 24
-        return .Done(fetch_failed(if own { "server returned error $status: $words" } else { "status code: $status" }))
+        return .Lost(if own { "server returned error $status: $words" } else { "status code: $status" })
     }
-    let r = std.json.decode<ModelReply>(reply) ?? return .Done(fetch_failed("the reply is not a list of models"))
+    let r = std.json.decode<ModelReply>(reply) ?? return .Lost("the reply is not a list of models")
     let native = f.kind == 4 || f.kind == 24
     for m in if native { r.models ?? [] } else { r.data ?? [] } {
         let raw = if native { m.name ?? "" } else { m.id ?? "" }
@@ -122,13 +129,13 @@ pub fn ModelFetch.go_on(mut f: ModelFetch, status: u16, reply: str) -> Next {
     let more = r.nextPageToken ?? ""
     if f.kind == 24 && !more.is_empty() && f.pages < MOST_PAGES {
         f.url = "${f.origin}/v1beta/models?pageToken=${percent(more)}"
-        if f.call() is .Some(call) { return .Call(call) }
+        if f.call() is .Some(call) { return .More(call) }
     }
-    .Done(ok_data(names(f.got)))
+    .Got(f.got.clone())
 }
 
 /// Whether the caller may use the channel tools; the refusal when not.
-priv fn keep_out(req: http.Request) -> Option<http.Response> needs { sql.Db, std.sys.Clock } {
+pub fn keep_out(req: http.Request) -> Option<http.Response> needs { sql.Db, std.sys.Clock } {
     let .Some(user) = current_user(req) else { return .Some(unauthorized("Unauthorized, invalid access token")) }
     if user.role < ROLE_ADMIN { return .Some(json_reply(403, "{\"message\":\"Forbidden, insufficient privileges\",\"success\":false}")) }
     .None
@@ -146,7 +153,7 @@ pub fn plan_models(req: http.Request, id: i64, rid: str) -> Planned needs { sql.
         let f = std.json.decode_bytes<FetchForm>(req.body_bytes()) ?? return .Refuse(refuse_status(400, "Invalid request"))
         Channel.blank(f.kind, f.key, (f.base_url ?? "").trim())
     }
-    if c.kind == 57 || c.kind == 58 || c.kind == 61 || c.kind == 62 || c.kind == 63 { return .Refuse(fetch_failed("channels of this type cannot list their models yet")) }
+    if lists_no_models(c.kind) { return .Refuse(fetch_failed("channels of this type cannot list their models yet")) }
     let f = ModelFetch.of(c)
     let .Some(call) = f.call() else { return .Refuse(fetch_failed("the base URL or the key is not valid")) }
     .Send { flight: Flight.for_errand(Errand { step: .Models, fetch: .Some(f) }, rid), upstream: call }
@@ -363,9 +370,15 @@ pub fn upstream_step(mut e: Errand, status: u16, reply: str) -> Next needs { sql
     if e.fetch is .Some(_) {
         let taken = std.mem.replace(mut e.fetch, .None)
         let .Some(f) = move taken else { return .Done(refuse("Failed to fetch models")) }
-        let next = f.go_on(status, reply)
-        e.fetch = .Some(move f)
-        return next
+        let watched = e.watched
+        return match f.hear(status, reply) {
+            .More(call) => {
+                e.fetch = .Some(move f)
+                .Call(call)
+            },
+            .Got(list) => .Done(if watched > 0 { told_models(watched, .Ok(list))? } else { ok_data(names(list)) }),
+            .Lost(why) => .Done(if watched > 0 { told_models(watched, .Err(why))? } else { fetch_failed(why) }),
+        }
     }
     let taken = std.mem.replace(mut e.scale, .None)
     let .Some(w) = move taken else { return .Done(refuse("Failed to query balance")) }

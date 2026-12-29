@@ -58,6 +58,21 @@ pub fn price_of(model: str) -> Option<Price> {
     })
 }
 
+/// What the tables say about `model` word for word: price per call, input, output, cache reads and cache writes,
+/// with -1 for what they leave to a rule.
+pub fn table_entry(model: str) -> Option<[f64; 5]> {
+    let per_call = lookup("\n$MODEL_PRICES", model)
+    let ratio = lookup("\n$MODEL_RATIOS", model)
+    if per_call.is_none() && ratio.is_none() { return .None }
+    let out: f64 = match model { "gpt-4-gizmo-*" | "gpt-4-all" => 2.0, "gpt-4o-gizmo-*" => 3.0, "gpt-image-1" => 8.0, _ => -1.0 }
+    .Some([per_call ?? -1.0, ratio ?? -1.0, out, lookup("\n$CACHE_RATIOS", model) ?? -1.0, lookup("\n$WRITE_RATIOS", model) ?? -1.0])
+}
+
+/// The ratios a rule gives to a model without entries of its own: output, cache reads and cache writes.
+pub fn usual_ratios(model: str) -> (f64, f64, f64) {
+    (completion_ratio(table_name(model)), lookup("\n$CACHE_RATIOS", table_name(model)) ?? 1.0, CACHE_WRITE)
+}
+
 /// Output price relative to input, by model family.
 priv fn completion_ratio(m: str) -> f64 {
     if m == "gpt-4o-gizmo-*" { return 3.0 }

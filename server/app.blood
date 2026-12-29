@@ -37,6 +37,37 @@ pub layer Exchange.Gateway(web_dir: str, started: i64, flights: std.sync.Shared<
                     },
                 }
             }
+            if engine_asked(path) is .Some((engine, sglang)) && req.method() is .Get {
+                return match plan_engine(req, engine, sglang, rid)? {
+                    .Refuse(r) => .Reply(r),
+                    .Send { flight, upstream } => {
+                        std.sync.Shared.with_mutex(flights, { mut all => all.insert(meta.request_id, move flight) })
+                        .Pipe { upstream, flight: http.FlightId.new(meta.request_id) }
+                    },
+                }
+            }
+            let detects = path == "/api/channel/upstream_updates/detect" && req.method() is .Post
+            let finds = path == "/api/custom-oauth-provider/discovery" && req.method() is .Post
+            let wechats = path == "/api/oauth/wechat/bind" && req.method() is .Post
+            if finds || wechats {
+                return match if finds { plan_discovery(req, rid)? } else { plan_wechat_bind(req, rid)? } {
+                    .Refuse(r) => .Reply(r),
+                    .Send { flight, upstream } => {
+                        std.sync.Shared.with_mutex(flights, { mut all => all.insert(meta.request_id, move flight) })
+                        .Pipe { upstream, flight: http.FlightId.new(meta.request_id) }
+                    },
+                }
+            }
+            let quotes = path == "/api/ratio_sync/fetch" && req.method() is .Post
+            if detects || quotes || studies(req.method(), path) {
+                return match if detects { plan_detect(req, rid)? } else if quotes { plan_quest(req, rid)? } else { plan_study(req, path, rid)? } {
+                    .Refuse(r) => .Reply(r),
+                    .Send { flight, upstream } => {
+                        std.sync.Shared.with_mutex(flights, { mut all => all.insert(meta.request_id, move flight) })
+                        .Pipe { upstream, flight: http.FlightId.new(meta.request_id) }
+                    },
+                }
+            }
             let provider = asked_provider(path)
             let enters = !provider.is_empty() && req.method() is .Get
             let buys = path == "/api/subscription/stripe/pay" && req.method() is .Post
@@ -101,8 +132,8 @@ pub layer Exchange.Gateway(web_dir: str, started: i64, flights: std.sync.Shared<
             if all.get_view(meta.request_id) is .Some(_) {
                 let status = head.status
                 let _ = all.modify(meta.request_id, { mut f =>
-                    f.status = status
-                    if f.heard != f.way { head.headers.remove("content-length") }
+                    if !f.ready { f.status = status }
+                    if f.heard != f.way || f.sieves.ear.is_some() { head.headers.remove("content-length") }
                     if f.through is .Some(t) { if t.is_fine(status) { t.clean(mut head) } }
                     if status == 200 && !f.session.is_empty() { done = (f.session.clone(), f.tried[0], f.channel_id) }
                 })
@@ -124,6 +155,8 @@ pub layer Exchange.Gateway(web_dir: str, started: i64, flights: std.sync.Shared<
         if ended is .Some(f) {
             if f.errand is .Some(e) { e.give_up() catch { e => std.sys.Stdio.eprintln("what request ${f.request_id} had set aside was not given back: $e") } }
             if f.is_test || f.errand.is_some() || f.through.is_some() { return }
+            let f = f
+            f.sieves.close_ear()
             settle(f) catch { e => std.sys.Stdio.eprintln("usage of request ${f.request_id} was not recorded: $e") }
         }
     }

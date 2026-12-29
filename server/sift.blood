@@ -1,0 +1,557 @@
+/// Runs the plugins of request processing on a request: before it is read, before it is sent, and once more
+/// on what is about to leave.
+namespace server
+
+/// One entry of the list, ready to run.
+pub struct Worker {
+    pub sieve: Sieve, pub label: str, pub version: str, pub hooks: Vec<str>, pub optional: bool,
+    /// The scope that its plugin declares, when the entry runs where the plugin suggests.
+    pub own_scope: str,
+    pub run: Option<js.Plugin>, pub trouble: str,
+    /// The settings as the hooks read them.
+    pub view: str,
+    pub ran: bool = false,
+}
+
+/// The plugins that look at one request, and what they did.
+pub struct Sieves { pub all: Vec<Worker> = [], pub steps: Vec<str> = [], pub record: Vec<str> = [], pub ear: Option<Ear> = .None }
+
+/// What a hook is told, and the request it looks at.
+pub struct Sift {
+    pub stage: str = "", pub late: bool = false, pub format: str, pub path: str, pub model: str, pub upstream: str = "",
+    /// The model's name without what it says about thinking.
+    pub base: str, pub group: str, pub user_id: i64, pub username: str, pub token_id: i64 = 0, pub token_name: str = "",
+    pub channel_id: i64 = 0, pub channel_kind: i64 = 0, pub bound: Vec<str> = [], pub attempt: i64 = 0,
+    pub effort: str = "", pub summary: str = "", pub body: str,
+    pub heads: Vec<HeadSet> = [],
+}
+
+/// A header that a plugin set, or took away.
+pub struct HeadSet { pub name: str, pub value: str, pub gone: bool }
+
+/// Why a request went no further.
+pub struct Stopped { pub by: str, pub code: str, pub message: str, pub failed: bool, pub detail: str = "" }
+
+pub fn Stopped.status(s: Stopped) -> u16 { if s.failed { 500 } else { 400 } }
+pub fn Stopped.kind(s: Stopped, reply: bool) -> str { if s.failed { "request_plugin_failed" } else if reply { "response_rejected" } else { "request_rejected" } }
+pub fn Stopped.told(s: Stopped, reply: bool) -> str {
+    if s.failed { return "A request plugin failed" }
+    let why = if !s.message.is_empty() { s.message.clone() } else if reply { "Response stopped by policy" } else { "Request rejected by policy" }
+    "$why (code: ${s.code})"
+}
+
+/// The answer to the caller, in the original's words: only Claude's format has an error form of its own.
+pub fn Stopped.answer(s: Stopped, way: Speech, reply: bool, rid: str) -> str {
+    let m = "${s.told(reply)} (request id: $rid)"
+    if way is .Claude { return error_json(way, s.status(), s.kind(reply), m) }
+    "{\"error\":{\"message\":${jstr(m)},\"type\":\"new_api_error\",\"param\":\"\",\"code\":${jstr(s.kind(reply))}}}"
+}
+
+pub struct Sifted { pub body: str, pub heads: Vec<HeadSet> = [], pub effort: str = "", pub stop: Option<Stopped> = .None }
+
+pub fn HeadSet.same(h: HeadSet) -> HeadSet { HeadSet { name: h.name.clone(), value: h.value.clone(), gone: h.gone } }
+
+/// The plugins of these entries that can run. One that is gone or switched off is passed over; one that is
+/// there but does not load stops every request it should look at.
+pub fn sieves_of(move list: Vec<Sieve>) -> Sieves needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let out = Sieves {}
+    for s in move list {
+        if !s.enabled { continue }
+        let .Some(f) = strainer(s.plugin)? else { continue }
+        if f.hooks.is_empty() { continue }
+        let own = field_raw(f.gear.meta, "scope")
+        if !s.scope.is_empty() && !own.starts_with("{") { continue }
+        let w = Worker { label: f.label(), version: f.gear.version.clone(), hooks: f.hooks.clone(), optional: field_raw(f.gear.meta, "optional") == "true", own_scope: own, run: .None, trouble: "", view: s.config.clone(), sieve: s }
+        match f.start() {
+            .Ok(p) => { let p = p; w.view = lend_words(mut p, f.gear.meta, w.sieve.config); w.run = .Some(move p) }
+            .Err(why) => w.trouble = why,
+        }
+        out.all.push(w)
+    }
+    out
+}
+
+pub fn live_sieves() -> Sieves needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let list = all_sieves()
+    if list.is_empty() { Sieves {} } else { sieves_of(move list)? }
+}
+
+priv fn scope_covers(scope: str, model: str, base: str, kind: i64) -> bool {
+    if !model_fits(field_texts(scope, "models"), model, base) { return false }
+    let types = field_items(scope, "channel_types")
+    if types.is_empty() { types = field_items(scope, "channelTypes") }
+    types.is_empty() || (kind > 0 && types.contains("$kind"))
+}
+
+/// Which entries look at a request at this stage, in their order: those for all requests, those of its group,
+/// and those that its channel asks for.
+pub fn Sieves.in_scope(s: Sieves, ask: Sift) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let stage = ask.stage.clone()
+    for round in 0..3 {
+        let turns: Vec<u64> = []
+        if round < 2 { for i in 0..s.all.len() { turns.push(i) } } else {
+            for id in ask.bound { for i in 0..s.all.len() { if s.all[i].sieve.id == id && s.all[i].sieve.scope.is_empty() { turns.push(i) } } }
+        }
+        for i in turns {
+            let w = s.all[i]
+            if out.contains(i) || (!w.hooks.contains(stage) && !(w.run.is_none() && stage == "ingress")) { continue }
+            let here = if !w.sieve.scope.is_empty() {
+                round == 0 && scope_covers(w.sieve.scope, ask.model, ask.base, ask.channel_kind) && scope_covers(w.own_scope, ask.model, ask.base, ask.channel_kind)
+            } else { (match round { 0 => w.sieve.global, 1 => !ask.group.is_empty() && w.sieve.groups.contains(ask.group), _ => true }) && model_fits(w.sieve.models, ask.model, ask.base) }
+            if here { out.push(i) }
+        }
+    }
+    out
+}
+
+pub fn Sift.context(a: Sift, w: Worker) -> str {
+    let out = "{\"stage\":${jstr(a.stage)},\"format\":${jstr(a.format)},\"path\":${jstr(a.path)},\"model\":${jstr(a.model)},\"attempt\":${a.attempt},\"instance\":{\"id\":${jstr(w.sieve.id)},\"name\":${jstr(w.sieve.name)}},\"config\":${w.view}"
+    if !a.group.is_empty() { out.push(",\"group\":${jstr(a.group)}") }
+    if a.user_id > 0 { out.push(",\"user\":{\"id\":${a.user_id},\"username\":${jstr(a.username)}}") }
+    if a.token_id > 0 { out.push(",\"token\":{\"id\":${a.token_id},\"name\":${jstr(a.token_name)}}") }
+    if !a.upstream.is_empty() { out.push(",\"upstreamModel\":${jstr(a.upstream)}") }
+    if a.channel_id > 0 { out.push(",\"channel\":{\"id\":${a.channel_id},\"type\":${a.channel_kind}}") }
+    out.push("}")
+    out
+}
+
+/// What the rules of `utils.paramOverride` can ask about.
+priv fn Sift.about(a: Sift) -> str {
+    let model = if a.upstream.is_empty() { a.model.clone() } else { a.upstream.clone() }
+    let out = "{\"model\":${jstr(model)},\"upstream_model\":${jstr(model)},\"original_model\":${jstr(a.model)},\"using_group\":${jstr(a.group)},\"request_path\":${jstr(a.path)},\"format\":${jstr(a.format)},\"retry_index\":${a.attempt},\"is_retry\":${a.attempt > 0},\"retry\":{\"index\":${a.attempt},\"is_retry\":${a.attempt > 0}}"
+    if a.channel_id > 0 { out.push(",\"channel_id\":${a.channel_id},\"channel_type\":${a.channel_kind}") }
+    out.push("}")
+    out
+}
+
+/// What went wrong in a hook: its kind, and words for the administrator.
+pub struct Mishap { pub class: str, pub why: str }
+
+priv fn mishap(class: str, why: str) -> Mishap { Mishap { class: class.clone(), why: why.clone() } }
+
+/// Calls a hook of a worker and reads its answer.
+pub fn Worker.ask(mut w: Worker, ask: Sift, hook: str, input: str) -> js.Tree fails { Mishap } {
+    let context = ask.context(w)
+    let about = ask.about()
+    let key = w.sieve.plugin.clone()
+    let got: Result<str, js.Trouble> = .Err(js.Trouble { message: w.trouble.clone() })
+    let held = std.mem.replace(mut w.run, .None)
+    if move held is .Some(p) {
+        let p = p
+        p.machine.about = about
+        got = try p.call(hook, [context, input.clone()])
+        w.run = .Some(move p)
+    }
+    match got {
+        .Ok(t) => js.Tree.read(if t.is_empty() { "null" } else { t }) ?? fail mishap("invalid_result", "plugin $key $hook returned an invalid result: the result must be an object"),
+        .Err(e) => fail mishap(if e.thrown { "throw" } else if e.message.contains("timed out") { "timeout" } else if e.message.contains("memory") { "memory" } else { "failed" }, if e.thrown { "plugin $key $hook threw: ${e.message}" } else { "plugin $key $hook failed: ${e.message}" }),
+    }
+}
+
+/// A result that breaks the rules.
+priv fn odd(why: str) -> Mishap { mishap("invalid_result", "the plugin returned an invalid result: $why") }
+
+pub struct Spotting { pub rule: str, pub category: str, pub count: i64 }
+
+pub fn findings_in(t: js.Tree) -> Vec<Spotting> fails { Mishap } {
+    let out: Vec<Spotting> = []
+    let .Some(l) = t.member("findings") else { return out }
+    if l.is_null() { return out }
+    if l.shape != .List || l.values.len() > 64 { fail odd("findings must be an array of at most 64 entries") }
+    for one in l.values {
+        let n = match one.member("count") { .Some(c) => std.num.parse_i64(c.raw) ?? -1, .None => -1 }
+        if one.words("rule").is_empty() || n < 0 { fail odd("findings need a rule and a count") }
+        out.push(Spotting { rule: one.words("rule"), category: one.words("category"), count: n })
+    }
+    out
+}
+
+/// The findings for the administrator, and the counts by kind that the caller may see.
+pub fn findings_json(list: [Spotting], admin: bool) -> str {
+    let out: Vec<str> = []
+    for f in list { out.push(if admin { "{\"rule\":${jstr(f.rule)}${if f.category.is_empty() { "" } else { ",\"category\":${jstr(f.category)}" }},\"count\":${f.count}}" } else { "{${if f.category.is_empty() { "" } else { "\"category\":${jstr(f.category)}," }}\"count\":${f.count}}" }) }
+    jlist(out)
+}
+
+pub fn notice_in(t: js.Tree) -> str {
+    let .Some(n) = t.member("notice") else { return "" }
+    if n.is_text() { "{\"en\":${n.raw}}" } else if n.shape == .Dict { n.write() } else { "" }
+}
+
+/// Whether a refusal's code looks as it must.
+pub fn fine_code(code: str) -> bool {
+    if code.is_empty() || code.len() > 64 { return false }
+    for c in std.bytes.of_str(code) { if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-') { return false } }
+    true
+}
+
+priv const KEPT_HEADERS: [str; 19] = ["authorization", "proxy-authorization", "cookie", "host", "content-length", "content-type", "content-encoding", "connection", "keep-alive", "proxy-connection", "proxy-authenticate", "te", "trailer", "transfer-encoding", "upgrade", "x-api-key", "api-key", "x-goog-api-key", ""]
+
+priv fn head_of(name: str) -> str fails { Mishap } {
+    let n = name.trim().lower()
+    for c in std.bytes.of_str(n) { if c <= 32 || c >= 127 || c == ':' || c == '(' || c == ')' || c == ',' || c == '"' || c == '/' { fail mishap("invalid_effect", "header name ${jstr(name)} is invalid") } }
+    if KEPT_HEADERS.to_vec().contains(n) { fail mishap("invalid_effect", "header ${jstr(name)} is protected") }
+    n
+}
+
+/// Fields of a request that say what it costs.
+priv const PRICED: [str; 11] = ["model", "stream", "stream_options", "n", "generationConfig.candidateCount", "size", "quality", "resolution", "seconds", "duration", "service_tier"]
+
+priv fn same_at(a: js.Tree, b: js.Tree, path: str) -> bool {
+    match (a.dig(path), b.dig(path)) { (.Some(x), .Some(y)) => x.equals(y), (.None, .None) => true, _ => false }
+}
+
+/// A pointer as people write paths: `messages[0].content`.
+priv fn readable(pointer: str, before: js.Tree) -> str {
+    let out = ""
+    let now: Option<js.Tree> = .Some(before.twin())
+    for t in js.pointer_steps(pointer) ?? [] {
+        let list = match now { .Some(n) => n.shape == .List, .None => t == "-" || (try std.num.parse_u64(t)).ok().is_some() }
+        if list { out.push("[$t]") } else { if !out.is_empty() { out.push(".") }; out.push(t) }
+        now = match now { .Some(n) => n.seek_steps([t.clone()]), .None => .None }
+    }
+    out
+}
+
+/// What one operation changed, for the log. Long values are only counted.
+priv fn change_json(op: js.Tree, before: js.Tree) -> str {
+    let name = op.words("op")
+    let out = "{\"op\":${jstr(name)}"
+    if name == "move" || name == "copy" { out.push(",\"from\":${jstr(readable(op.words("from"), before))}") }
+    out.push(",\"path\":${jstr(readable(op.words("path"), before))}")
+    if name == "add" || name == "replace" {
+        let v = op.member("value") ?? js.Tree {}
+        let n: u64 = 0
+        if v.is_text() { for _ in v.shown().chars() { n += 1 } } else { n = v.values.len() }
+        if v.shape == .Leaf && (!v.is_text() || n <= 64) { out.push(",\"value\":${v.raw}") } else { out.push(",\"type\":\"${if v.is_text() { "string" } else if v.shape == .List { "array" } else { "object" }}\",\"length\":$n") }
+    }
+    out.push("}")
+    out
+}
+
+/// What a worker did to a request.
+priv struct Work { body: str, heads: Vec<HeadSet> = [], effort: str = "", effects: u64 = 0, finds: Vec<Spotting> = [], rule: str = "", record: str = "", refuse: Option<(str, str)> = .None }
+
+/// The input of a stage hook.
+priv fn Sift.input(a: Sift, body: str, heads: [HeadSet]) -> str {
+    let out = "{\"body\":$body"
+    if a.stage == "outbound" || a.stage == "egress" {
+        let list: Vec<str> = []
+        for h in heads { if !h.gone { list.push("${jstr(h.name)}:${jstr(h.value)}") } }
+        out.push(",\"headers\":{${std.text.join(list, ",")}}")
+    }
+    if !a.summary.is_empty() { out.push(",\"summary\":${a.summary}") }
+    out.push("}")
+    out
+}
+
+priv fn Worker.work(mut w: Worker, ask: Sift, body: str, heads: [HeadSet]) -> Work fails { Mishap } {
+    let t = w.ask(ask, ask.stage, ask.input(body, heads))?
+    if t.shape != .Dict { fail odd("the result must be an object") }
+    let out = Work { body: body.clone(), finds: findings_in(t)? }
+    if !out.finds.is_empty() { out.record.push(",\"findings\":${findings_json(out.finds, false)}") }
+    let notice = notice_in(t)
+    let action = t.words("action")
+    if action == "reject" {
+        let code = t.words("code")
+        if !fine_code(code) { fail odd("code must match ^[a-z0-9_.-]{1,64}$$") }
+        out.rule = t.words("ruleId")
+        if !notice.is_empty() { out.record.push(",\"notice\":$notice") }
+        out.record.push(",\"rejected\":{\"code\":${jstr(code)}}")
+        out.refuse = .Some((code, t.words("message")))
+        return out
+    }
+    if action != "continue" { fail odd("action must be \"continue\" or \"reject\"") }
+    let list: Vec<js.Tree> = match t.member("effects") { .Some(l) => if l.shape == .List { l.values } else if l.is_null() { [] } else { fail odd("effects must be an array") }, .None => [] }
+    let doc: Option<js.Tree> = .None
+    let before = js.Tree {}
+    let changes: Vec<str> = []
+    let more: u64 = 0
+    let set: Vec<str> = []
+    let gone: Vec<str> = []
+    for i in 0..list.len() {
+        let e = list[i]
+        let kind = e.words("type")
+        let fits = match ask.stage { "ingress" => kind == "json.patch", "request" => kind == "reasoning.set", "outbound" => kind == "json.patch" || kind == "header.patch", _ => false }
+        if !fits { fail mishap("invalid_effect", "effects[$i].type ${jstr(kind)} is not supported at ${ask.stage}") }
+        match kind {
+            "json.patch" => {
+                if doc is .None { let read = js.Tree.read(body) ?? fail mishap("invalid_effect", "json.patch needs a JSON body"); before = read.twin(); doc = .Some(read) }
+                let now = std.mem.replace(mut doc, .None) ?? js.Tree {}
+                let ops: Vec<js.Tree> = match e.member("ops") { .Some(l) => if l.shape == .List { l.values } else { [] }, .None => [] }
+                for j in 0..ops.len() {
+                    match try now.patch(ops[j]) { .Ok(_) => {}, .Err(x) => fail mishap("invalid_effect", "effects[$i]: ops[$j] ${ops[j].words("op")} ${ops[j].words("path")}: ${x.message}") }
+                    if ops[j].words("op") == "test" { continue }
+                    if changes.len() == 20 { more += 1 } else { changes.push(change_json(ops[j], before)) }
+                }
+                doc = .Some(move now)
+            }
+            "header.patch" => {
+                for name in tree_texts(e, "remove") { let n = head_of(name)?; gone.push(n.clone()); out.heads.push(HeadSet { name: n, value: "", gone: true }) }
+                if e.member("set") is .Some(s) { for k in 0..s.keys.len() {
+                    let n = head_of(s.keys[k])?
+                    let v = s.values[k].shown()
+                    if v.len() > 8192 || v.contains("\n") || v.contains("\r") { fail mishap("invalid_effect", "header ${jstr(n)} has an invalid or oversized value") }
+                    set.push(n.clone())
+                    out.heads.push(HeadSet { name: n, value: v, gone: false })
+                } }
+            }
+            _ => {
+                let effort = e.words("effort")
+                if effort.is_empty() || effort_of(effort).is_none() { fail mishap("invalid_effect", "effects[$i].effort is not a reasoning effort") }
+                if ask.effort.is_empty() || e.yes("override") { out.effort = effort }
+            }
+        }
+    }
+    out.effects = list.len()
+    if doc is .Some(now) {
+        if ask.stage == "ingress" { for f in ["model", "stream"] { if !same_at(before, now, f) { fail mishap("guard", "ingress effects must not change $f") } } }
+        if ask.stage == "outbound" || ask.late { for f in PRICED { if !same_at(before, now, f) { fail mishap("guard", "effects must not change the billing field $f") } } }
+        out.body = now.write()
+    }
+    let told = ""
+    if !changes.is_empty() { told.push(",\"changes\":${jlist(changes)}"); if more > 0 { told.push(",\"more_changes\":$more") } }
+    set.sort()
+    gone.sort()
+    if !set.is_empty() || !gone.is_empty() { told.push(",\"headers\":{${if set.is_empty() { "" } else { "\"set\":${names(set)}" }}${if set.is_empty() || gone.is_empty() { "" } else { "," }}${if gone.is_empty() { "" } else { "\"remove\":${names(gone)}" }}}") }
+    if !out.effort.is_empty() { told.push(",\"reasoning_effort\":${jstr(out.effort)}") }
+    // A notice alone is not worth an entry.
+    if (!told.is_empty() || !out.record.is_empty()) && !notice.is_empty() { out.record.push(",\"notice\":$notice") }
+    out.record = "$told${out.record}"
+    out
+}
+
+/// One line of the administrator's account of what ran.
+pub fn Worker.step(w: Worker, stage: str, action: str, rule: str, effects: u64, finds: [Spotting], ms: u64, trouble: Mishap) -> str {
+    let out = "{\"instance\":${jstr(w.sieve.id)},\"name\":${jstr(w.sieve.name)},\"plugin\":${jstr(w.sieve.plugin)},\"version\":${jstr(w.version)},\"stage\":${jstr(stage)},\"action\":\"$action\""
+    if !rule.is_empty() { out.push(",\"rule\":${jstr(rule)}") }
+    out.push(",\"effects\":$effects")
+    if !finds.is_empty() { out.push(",\"findings\":${findings_json(finds, true)}") }
+    out.push(",\"duration_ms\":$ms")
+    if !trouble.class.is_empty() { out.push(",\"error_class\":${jstr(trouble.class)},\"error\":${jstr("${trouble.class}: ${trouble.why}")}") }
+    out.push("}")
+    out
+}
+
+pub fn Worker.entry(w: Worker, stage: str, what: str) -> str { "{\"plugin\":${jstr(w.sieve.plugin)},\"name\":${w.label},\"stage\":${jstr(stage)}$what}" }
+
+pub fn no_mishap() -> Mishap { Mishap { class: "", why: "" } }
+
+/// Runs one stage. It ends at the first refusal, or at the failure of a plugin that must not be left out.
+pub fn Sieves.run(mut s: Sieves, ask: Sift) -> Sifted needs { std.sys.Clock } {
+    let out = Sifted { body: ask.body.clone() }
+    for h in ask.heads { out.heads.push(h.same()) }
+    for i in s.in_scope(ask) {
+        if ask.stage == "ingress" {
+            if ask.late && s.all[i].ran { continue }
+            if !ask.late { s.all[i].ran = true }
+        }
+        let began = std.sys.Clock.now()
+        let done = try s.all[i].work(ask, out.body, out.heads)
+        let ms = (std.sys.Clock.now() - began) / 1_000_000
+        match move done {
+            .Err(e) => {
+                s.steps.push(s.all[i].step(ask.stage, "fail", "", 0, [], ms, e))
+                if s.all[i].optional { continue }
+                s.record.push(s.all[i].entry(ask.stage, ",\"rejected\":{\"code\":\"request_plugin_failed\"}"))
+                out.stop = .Some(Stopped { by: s.all[i].sieve.id.clone(), code: "request_plugin_failed", message: "", failed: true, detail: "${e.class}: ${e.why}" })
+                return out
+            }
+            .Ok(k) => {
+                if !k.record.is_empty() { s.record.push(s.all[i].entry(ask.stage, k.record)) }
+                if k.refuse is .Some((code, message)) {
+                    s.steps.push(s.all[i].step(ask.stage, "reject", k.rule, 0, k.finds, ms, no_mishap()))
+                    out.stop = .Some(Stopped { by: s.all[i].sieve.id.clone(), code: code.clone(), message: message.clone(), failed: false })
+                    return out
+                }
+                s.steps.push(s.all[i].step(ask.stage, "continue", "", k.effects, k.finds, ms, no_mishap()))
+                out.body = k.body.clone()
+                for h in k.heads { out.heads.push(h.same()) }
+                if !k.effort.is_empty() { out.effort = k.effort.clone() }
+            }
+        }
+    }
+    out
+}
+
+/// The part of the account that the owner of a key may read, kept short.
+pub fn Sieves.public_record(s: Sieves) -> str {
+    let kept: Vec<str> = []
+    let size: u64 = 40
+    for r in s.record { if kept.len() < 32 && size + r.len() < 8192 { size += r.len() + 1; kept.push(r.clone()) } else { break } }
+    if kept.len() < s.record.len() { kept.push("{\"truncated\":${s.record.len() - kept.len()}}") }
+    jlist(kept)
+}
+
+/// The account for the administrator, without the words of what went wrong.
+pub fn Sieves.audit(s: Sieves) -> str {
+    let out: Vec<str> = []
+    for one in s.steps { out.push(if (try one.find(",\"error\":")).ok() is .Some(at) { "${one[0..at]}}" } else { one.clone() }) }
+    jlist(out)
+}
+
+/// Both accounts as fields of a log entry's details: for the administrator, and for the owner of the key.
+pub fn Sieves.log_fields(s: Sieves) -> (str, str) {
+    if s.steps.is_empty() { return ("", "") }
+    (",\"request_plugins\":${s.audit()}", if s.record.is_empty() { "" } else { "\"request_plugins\":${s.public_record()}," })
+}
+
+// ── What a request is about ──────────────────────────────────────────────────
+
+priv fn letters_of(t: js.Tree) -> u64 { let n: u64 = 0; if t.is_text() { for _ in t.shown().chars() { n += 1 } }; n }
+
+priv fn measure(c: js.Tree) -> (u64, bool) {
+    if c.is_text() { return (letters_of(c), false) }
+    let n: u64 = 0
+    let image = false
+    for p in c.values {
+        match p.words("type") { "image_url" | "input_image" | "image" => image = true, _ => {} }
+        if p.member("text") is .Some(t) { n += letters_of(t) }
+        for path in ["inlineData.mimeType", "inline_data.mime_type", "fileData.mimeType", "file_data.mime_type"] { if p.dig(path) is .Some(m) { if m.shown().starts_with("image/") { image = true } } }
+    }
+    (n, image)
+}
+
+/// The size of a request in numbers, which is all that the choice of a reasoning effort needs.
+pub fn summary_of(body: str, effort: str) -> str {
+    let t = js.Tree.read(body) ?? js.Tree.dict()
+    let messages: u64 = 0
+    let last: u64 = 0
+    let total: u64 = 0
+    let tools: u64 = 0
+    let images = false
+    let (list, inside) = match t.member("messages") { .Some(l) => (l, "content"), .None => match t.member("contents") { .Some(l) => (l, "parts"), .None => (t.member("input") ?? js.Tree {}, "content") } }
+    if list.is_text() { let (n, _) = measure(list); messages = 1; last = n; total = n }
+    if list.shape == .List {
+        for m in list.values {
+            messages += 1
+            let (n, image) = measure(m.member(inside) ?? js.Tree {})
+            total += n
+            if image { images = true }
+            if m.words("role") == "user" { last = n }
+        }
+    }
+    for path in ["system", "instructions", "systemInstruction.parts", "system_instruction.parts"] { if t.dig(path) is .Some(c) { let (n, _) = measure(c); total += n } }
+    if t.member("tools") is .Some(l) { for one in l.values {
+        let d = one.member("functionDeclarations") ?? one.member("function_declarations") ?? js.Tree {}
+        tools += if d.shape == .List { d.values.len() } else { 1 }
+    } }
+    "{\"messageCount\":$messages,\"toolCount\":$tools,\"lastUserTextLength\":$last,\"totalTextLength\":$total,\"hasImages\":$images,\"reasoningEffort\":${jstr(effort)}}"
+}
+
+priv fn by_budget(v: js.Tree) -> str {
+    if !v.is_number() { return "" }
+    let n = v.number()
+    if n == 0.0 { "none" } else if n < 0.0 { "high" } else if n <= 1024.0 { "low" } else if n <= 8192.0 { "medium" } else { "high" }
+}
+
+priv fn trimmed_at(t: js.Tree, path: str) -> str { match t.dig(path) { .Some(v) => if v.is_text() { v.shown().trim().clone() } else { "" }, .None => "" } }
+
+/// How hard a request asks the model to think, or "".
+pub fn effort_asked(format: str, body: str) -> str {
+    let t = js.Tree.read(body) ?? return ""
+    match format {
+        "openai" => {
+            let own = trimmed_at(t, "reasoning_effort")
+            if !own.is_empty() { return own }
+            if t.dig("reasoning.enabled") is .Some(on) { if on.raw == "false" { return "none" }; if on.raw != "true" { return "" } }
+            let inner = trimmed_at(t, "reasoning.effort")
+            if !inner.is_empty() { return inner }
+            if t.dig("reasoning.max_tokens") is .Some(b) { return by_budget(b) }
+            if t.dig("reasoning.enabled").is_some() { "high" } else { "" }
+        }
+        "openai_responses" => trimmed_at(t, "reasoning.effort"),
+        "claude" => {
+            let own = trimmed_at(t, "output_config.effort")
+            if !own.is_empty() { return own }
+            let kind = trimmed_at(t, "thinking.type")
+            if kind == "disabled" { return "none" }
+            if t.dig("thinking.budget_tokens") is .Some(b) { return by_budget(b) }
+            if kind == "enabled" || kind == "adaptive" { "high" } else { "" }
+        }
+        "gemini" => {
+            for (level, budget) in [("generationConfig.thinkingConfig.thinkingLevel", "generationConfig.thinkingConfig.thinkingBudget"), ("generation_config.thinking_config.thinking_level", "generation_config.thinking_config.thinking_budget")] {
+                let own = trimmed_at(t, level)
+                if !own.is_empty() { return own }
+                if t.dig(budget) is .Some(b) { return by_budget(b) }
+            }
+            ""
+        }
+        _ => "",
+    }
+}
+
+// ── The dry run ──────────────────────────────────────────────────────────────
+
+priv fn canonical(name: str) -> str { let out: Vec<str> = []; for p in name.split("-") { out.push(if p.is_empty() { "" } else { "${p[0..1].upper()}${p[1..p.len()].lower()}" }) }; std.text.join(out, "-") }
+
+/// What the entries of the list would do to a request, without sending it anywhere.
+pub fn dry_run(move list: Vec<Sieve>, move ask: Sift, channel: i64, kind: i64, bound: Vec<str>, named: str, reply: Option<str>) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let s = sieves_of(move list)?
+    let before = if named.is_empty() { effort_asked(ask.format, ask.body) } else { named.clone() }
+    let effort = ""
+    let stop: Option<Stopped> = .None
+    for (stage, late) in [("ingress", false), ("request", false), ("ingress", true), ("outbound", false), ("egress", false)] {
+        ask.stage = stage.clone()
+        ask.late = late
+        ask.summary = ""
+        ask.effort = ""
+        if stage != "ingress" || late { ask.channel_id = channel; ask.channel_kind = kind; ask.bound = bound.clone() }
+        if stage == "request" {
+            ask.effort = if named.is_empty() { effort_asked(ask.format, ask.body) } else { named.clone() }
+            ask.summary = summary_of(ask.body, ask.effort)
+        }
+        let got = s.run(ask)
+        if got.stop is .Some(x) { stop = .Some(Stopped { by: x.by.clone(), code: x.code.clone(), message: x.message.clone(), failed: x.failed, detail: x.detail.clone() }); break }
+        if !got.effort.is_empty() { effort = got.effort.clone() }
+        ask.body = got.body.clone()
+        ask.heads = got.heads
+    }
+    let answer = ""
+    if reply is .Some(text) {
+        answer = "null"
+        if stop.is_none() {
+            ask.stage = "reply"
+            let ear = s.listen(ask, false)
+            let shown = text.clone()
+            let halted = "null"
+            if ear {
+                let whole = s.hear_whole(ask, whole_answer(ask.format, ask.model, text))
+                match s.ear { .Some(e) => if e.stop is .Some(x) {
+                    if x.failed { stop = .Some(Stopped { by: x.by.clone(), code: x.code.clone(), message: "", failed: true, detail: x.detail.clone() }) } else { halted = "{\"instance\":${jstr(x.by)},\"code\":${jstr(x.code)},\"message\":${jstr(x.message)}}" }
+                    shown = e.at_stop.clone()
+                }, .None => {} }
+                if whole is .Some(body) { shown = answer_text(ask.format, body) }
+                s.close_ear()
+            }
+            answer = "{\"text\":${jstr(shown)},\"stopped\":$halted}"
+        }
+    }
+    let (refused, broken) = match stop { .Some(x) => if x.failed { ("null", "{\"instance\":${jstr(x.by)},\"error\":${jstr(x.detail)}}") } else { ("{\"instance\":${jstr(x.by)},\"code\":${jstr(x.code)},\"message\":${jstr(x.message)}}", "null") }, .None => ("null", "null") }
+    let set: Vec<HeadSet> = []
+    for h in ask.heads { let left: Vec<HeadSet> = []; for o in set { if o.name != h.name { left.push(o.same()) } }; left.push(h.same()); set = left }
+    let on: Vec<str> = []
+    let gone: Vec<str> = []
+    for h in set { if h.gone { gone.push(canonical(h.name)) } else { on.push("${jstr(canonical(h.name))}:${jstr(h.value)}") } }
+    "{\"rejected\":$refused,\"failed\":$broken,\"steps\":${jlist(s.steps)},\"record\":${s.public_record()},\"body\":${ask.body},\"headers\":{\"set\":{${std.text.join(on, ",")}},\"remove\":${names(gone)}}${if effort.is_empty() { "" } else { ",\"reasoning_effort\":${jstr(effort)}" }},\"reasoning_effort_before\":${jstr(before)}${if answer.is_empty() { "" } else { ",\"reply\":$answer" }}}"
+}
+
+/// A reply around a text, in the format of the caller.
+priv fn whole_answer(format: str, model: str, text: str) -> str {
+    let m = jstr(model)
+    let t = jstr(text)
+    match format {
+        "openai" => "{\"id\":\"chatcmpl-dry-run\",\"object\":\"chat.completion\",\"created\":0,\"model\":$m,\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":$t},\"finish_reason\":\"stop\"}]}",
+        "openai_responses" => "{\"id\":\"resp_dry_run\",\"object\":\"response\",\"status\":\"completed\",\"model\":$m,\"output\":[{\"type\":\"message\",\"id\":\"msg_dry_run\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":$t,\"annotations\":[]}]}]}",
+        "claude" => "{\"id\":\"msg_dry_run\",\"type\":\"message\",\"role\":\"assistant\",\"model\":$m,\"content\":[{\"type\":\"text\",\"text\":$t}],\"stop_reason\":\"end_turn\"}",
+        "gemini" => "{\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":$t}]},\"finishReason\":\"STOP\"}],\"modelVersion\":$m}",
+        _ => "{}",
+    }
+}
+
+priv fn answer_text(format: str, body: str) -> str {
+    let t = js.Tree.read(body) ?? return ""
+    let path = match format { "openai" => "choices.0.message.content", "openai_responses" => "output.0.content.0.text", "claude" => "content.0.text", _ => "candidates.0.content.parts.0.text" }
+    match t.dig(path) { .Some(v) => v.shown(), .None => "" }
+}

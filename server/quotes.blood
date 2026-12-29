@@ -1,0 +1,425 @@
+/// Prices of other gateways and public lists, compared with the ones here.
+///
+/// The console names the sources. They are read one after another, each in its own format, and turned into the
+/// same few numbers. Prices by expression, and ratios for pictures and sound, are not charged here: a price
+/// by expression is shown, but it can't be taken over.
+namespace server
+
+/// Two numbers closer than this are the same price.
+priv const SAME: f64 = 0.000_000_001
+priv const MOST_SOURCES: u64 = 50
+
+priv const PRESET_ID: i64 = -100
+priv const MODELS_DEV_ID: i64 = -101
+priv const FIELD_NAMES: [str; 5] = ["model_price", "model_ratio", "completion_ratio", "cache_ratio", "create_cache_ratio"]
+/// The order in which differences are told.
+priv const PRICE_KEYS: [str; 5] = ["ModelPrice", "ModelRatio", "CompletionRatio", "CacheRatio", "CreateCacheRatio"]
+
+/// What a model costs somewhere: per call, input, output, cache reads and cache writes, -1 for what isn't said.
+pub struct Quote { nums: Vec<f64> = [-1.0, -1.0, -1.0, -1.0, -1.0], mode: str = "ratio", expr: str = "" }
+
+/// Only what counts: an expression replaces the numbers, and a price per call the ratios.
+priv fn Quote.plain(q: Quote) -> Option<Quote> {
+    if q.mode == "tiered_expr" {
+        let expr = q.expr.trim().clone()
+        return if expr.is_empty() { .None } else { .Some(Quote { mode: "tiered_expr", expr }) }
+    }
+    if q.nums[0] >= 0.0 { return .Some(Quote { nums: [q.nums[0], -1.0, -1.0, -1.0, -1.0] }) }
+    if q.nums[1] >= 0.0 { .Some(Quote { nums: q.nums.clone() }) } else { .None }
+}
+
+priv fn Quote.by_rule(q: Quote) -> bool { q.mode == "tiered_expr" }
+
+/// Field `i` as JSON, or "" when it isn't set. After the numbers come the mode and the expression.
+priv fn Quote.field(q: Quote, i: u64) -> str {
+    if i < 5 { return if q.nums[i] < 0.0 { "" } else { jnum(q.nums[i]) } }
+    if i == 5 { jstr(q.mode) } else if q.expr.is_empty() { "" } else { jstr(q.expr) }
+}
+
+priv fn field_name(i: u64) -> str { if i < 5 { FIELD_NAMES[i].clone() } else if i == 5 { "billing_mode" } else { "billing_expr" } }
+
+priv fn Quote.same(a: Quote, b: Quote, i: u64) -> bool {
+    if i < 5 && a.nums[i] >= 0.0 && b.nums[i] >= 0.0 { std.f64.abs(a.nums[i] - b.nums[i]) < SAME } else { a.field(i) == b.field(i) }
+}
+
+priv fn Quote.json(q: Quote) -> str {
+    let out: Vec<str> = []
+    for i in 0..7 { if !q.field(i).is_empty() { out.push("\"${field_name(i)}\":${q.field(i)}") } }
+    "{${std.text.join(out, ",")}}"
+}
+
+/// A price nobody chose: 75 dollars in and out is what New API reports for models without one.
+priv fn Quote.doubtful(q: Quote) -> bool { std.f64.abs(q.nums[1] - 37.5) < SAME && std.f64.abs(q.nums[2] - 1.0) < SAME }
+
+priv struct PriceSheet { name: str, problem: str = "", quotes: Map<str, Quote> = Map.new() }
+
+priv struct Source { name: str, url: str, key: str = "", router: bool = false, problem: str = "" }
+
+/// The sources that are still to be asked, and what the others said.
+pub struct Quest { left: Vec<Source>, at: u64 = 0, heard: Vec<PriceSheet> = [], all: bool = false, limit: http.ClientTimeout }
+
+// ── Reading a source ─────────────────────────────────────────────────────────
+
+priv fn number_in(v: std.json.Value) -> f64 {
+    let n = v.as_f64() ?? return -1.0
+    if n >= 0.0 && n < 1_000_000_000_000.0 { n } else { -1.0 }
+}
+
+priv fn number_at(v: std.json.Value, key: str) -> f64 { if v.get_view(key) is .Some(x) { number_in(x) } else { -1.0 } }
+priv fn text_at(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" } }
+
+priv fn round_ratio(x: f64) -> f64 { std.f64.floor(x * 1_000_000.0 + 0.5) / 1_000_000.0 }
+
+priv fn plain_all(raw: Map<str, Quote>) -> Map<str, Quote> {
+    let out: Map<str, Quote> = Map.new()
+    for (name, q) in raw.entries() { if q.plain() is .Some(p) { out.insert(name.clone(), p) } }
+    out
+}
+
+/// `{"model_ratio": {"name": 1.5}, …}`, what New API answers at `/api/ratio_config`.
+priv fn read_tables(data: std.json.Value) -> Map<str, Quote> {
+    let raw: Map<str, Quote> = Map.new()
+    for i in 0..7 {
+        if data.get_view(field_name(i)) is .Some(table) {
+            if table is .Object { keys, values } {
+                for k in 0..keys.len() {
+                    let q = raw.get(keys[k]) ?? Quote {}
+                    if i < 5 { q.nums[i] = number_in(values[k]) } else if i == 5 { q.mode = values[k].as_str() ?? "" } else { q.expr = values[k].as_str() ?? "" }
+                    raw.insert(keys[k].clone(), q)
+                }
+            }
+        }
+    }
+    plain_all(raw)
+}
+
+/// A list with one entry per model, what it answers at `/api/pricing`.
+priv fn read_list(data: std.json.Value) -> Map<str, Quote> {
+    let raw: Map<str, Quote> = Map.new()
+    for i in 0..data.len() {
+        let .Some(one) = data.at_view(i) else { continue }
+        let name = text_at(one, "model_name")
+        if name.is_empty() { continue }
+        let q = Quote {}
+        if text_at(one, "billing_mode") == "tiered_expr" {
+            q.mode = "tiered_expr"
+            q.expr = text_at(one, "billing_expr")
+        } else {
+            if number_at(one, "quota_type") == 1.0 {
+                q.nums[0] = number_at(one, "model_price")
+            } else {
+                q.nums[1] = number_at(one, "model_ratio")
+                q.nums[2] = number_at(one, "completion_ratio")
+            }
+            q.nums[3] = number_at(one, "cache_ratio")
+            q.nums[4] = number_at(one, "create_cache_ratio")
+        }
+        raw.insert(name, q)
+    }
+    plain_all(raw)
+}
+
+/// OpenRouter's own list, in dollars per token.
+priv fn read_router(reply: std.json.Value) -> Map<str, Quote> {
+    let raw: Map<str, Quote> = Map.new()
+    let .Some(data) = reply.get_view("data") else { return raw }
+    for i in 0..data.len() {
+        let .Some(one) = data.at_view(i) else { continue }
+        let .Some(price) = one.get_view("pricing") else { continue }
+        let told_in = (try std.num.parse_f64(text_at(price, "prompt"))).ok()
+        let told_out = (try std.num.parse_f64(text_at(price, "completion"))).ok()
+        if told_in.is_none() && told_out.is_none() { continue }
+        let input = told_in ?? 0.0
+        let output = told_out ?? 0.0
+        // Below 0 means that the price depends on the model it picks.
+        if input < 0.0 || output < 0.0 || (input == 0.0 && output > 0.0) { continue }
+        let q = Quote {}
+        q.nums[1] = round_ratio(input * 500_000.0)
+        if input > 0.0 {
+            q.nums[2] = round_ratio(output / input)
+            let cached = std.num.parse_f64(text_at(price, "input_cache_read")) ?? -1.0
+            if cached >= 0.0 { q.nums[3] = round_ratio(cached / input) }
+        }
+        raw.insert(text_at(one, "id"), q)
+    }
+    plain_all(raw)
+}
+
+/// models.dev, in dollars per million tokens. Of several shops the cheapest that isn't free counts.
+priv fn read_models_dev(reply: std.json.Value) -> Map<str, Quote> {
+    let best: Map<str, Vec<f64>> = Map.new()
+    let .Object { keys, values } = reply else { return Map.new() }
+    let shops: Vec<(str, u64)> = []
+    for i in 0..keys.len() { shops.push((keys[i].clone(), i)) }
+    shops.sort_by_key({ s => s.0.clone() })
+    for (_, at) in shops {
+        let .Some(models) = values[at].get_view("models") else { continue }
+        let .Object { keys: names, values: cards } = models else { continue }
+        for k in 0..names.len() {
+            let .Some(cost) = cards[k].get_view("cost") else { continue }
+            let input = number_at(cost, "input")
+            let output = number_at(cost, "output")
+            if input < 0.0 || (output < 0.0 && cost.get_view("output").is_some()) || (input == 0.0 && output > 0.0) { continue }
+            let better = match best.get_view(names[k]) { .None => true, .Some(now) => (now[0] == 0.0 && input > 0.0) || (input > 0.0 && input < now[0] - SAME) }
+            if better { best.insert(names[k].clone(), [input, output, number_at(cost, "cache_read")]) }
+        }
+    }
+    let raw: Map<str, Quote> = Map.new()
+    for (name, c) in best.entries() {
+        let q = Quote {}
+        q.nums[1] = round_ratio(c[0] / 2.0)
+        if c[0] > 0.0 {
+            if c[1] >= 0.0 { q.nums[2] = round_ratio(c[1] / c[0]) }
+            if c[2] >= 0.0 { q.nums[3] = round_ratio(c[2] / c[0]) }
+        }
+        raw.insert(name.clone(), q)
+    }
+    plain_all(raw)
+}
+
+priv fn is_models_dev(url: str) -> bool { url == "https://models.dev/api.json" || url == "https://models.dev/api.json/" }
+
+priv fn Source.lost(src: Source, why: str) -> PriceSheet { PriceSheet { name: src.name.clone(), problem: why.clone() } }
+
+/// What one source says.
+priv fn Source.read(src: Source, status: u16, reply: str) -> PriceSheet {
+    if status == 502 { return src.lost("the source could not be reached") }
+    if status == 504 { return src.lost("the source did not answer in time") }
+    if status != 200 { return src.lost("status code: $status") }
+    let v = std.json.Value.parse(reply) ?? return src.lost("failed to parse the upstream response")
+    if src.router { return PriceSheet { name: src.name.clone(), quotes: read_router(v) } }
+    if is_models_dev(src.url) {
+        let quotes = read_models_dev(v)
+        return if quotes.len() == 0 { src.lost("no valid models.dev pricing entries found") } else { PriceSheet { name: src.name.clone(), quotes } }
+    }
+    let fine = if v.get_view("success") is .Some(x) { x.as_bool() ?? false } else { false }
+    if !fine {
+        let why = text_at(v, "message")
+        return src.lost(if why.is_empty() { "the source reported a failure" } else { why })
+    }
+    let .Some(data) = v.get_view("data") else { return src.lost("failed to parse the upstream response") }
+    if data.is_array() { return PriceSheet { name: src.name.clone(), quotes: read_list(data) } }
+    if !data.is_object() { return src.lost("failed to parse the upstream response") }
+    PriceSheet { name: src.name.clone(), quotes: read_tables(data) }
+}
+
+/// Whether `name` is new to `seen`, which knows it from now on.
+pub fn first_time(mut seen: Map<str, bool>, name: str) -> bool {
+    if seen.get_view(name).is_some() { return false }
+    seen.insert(name.clone(), true)
+    true
+}
+
+// ── Asking ───────────────────────────────────────────────────────────────────
+
+/// `GET /api/ratio_sync/channels`: channels with an address, and the two public lists.
+pub fn price_sources() -> http.Response needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    let shops = all_channels()?
+    shops.sort_by_key({ c => (-c.priority, -c.id) })
+    for c in shops {
+        if !c.origin().is_empty() { out.push("{\"id\":${c.id},\"name\":${jstr(c.name)},\"base_url\":${jstr(c.origin())},\"status\":${c.status},\"type\":${c.kind}}") }
+    }
+    out.push("{\"id\":$PRESET_ID,\"name\":\"官方倍率预设\",\"base_url\":\"https://basellm.github.io\",\"status\":1,\"type\":0}")
+    out.push("{\"id\":$MODELS_DEV_ID,\"name\":\"models.dev 价格预设\",\"base_url\":\"https://models.dev\",\"status\":1,\"type\":0}")
+    ok_data(jlist(out))
+}
+
+@derive(std.Json)
+priv struct SourceForm { id: i64 = 0, name: str = "", base_url: str = "", endpoint: str = "" }
+@derive(std.Json)
+priv struct QuestForm { channel_ids: Option<Vec<i64>> = .None, upstreams: Option<Vec<SourceForm>> = .None, timeout: i64 = 0, include_unchanged: bool = false }
+
+priv fn Source.of(f: SourceForm) -> Source needs { sql.Db } {
+    let name = if f.id == 0 { f.name.clone() } else { "${f.name}(${f.id})" }
+    let base = trimmed_base(f.base_url)
+    if f.endpoint == "openrouter" {
+        let .Some(c) = Channel.find(f.id) else { return Source { name, url: "", problem: "OpenRouter requires a valid channel with API key" } }
+        let key = ""
+        for line in c.key.split("\n") { if key.is_empty() { key = line.trim().clone() } }
+        return Source { name, url: "$base/v1/models", router: true, problem: if key.is_empty() { "no API key configured for this channel" } else { "" }, key }
+    }
+    let way = f.endpoint.trim().clone()
+    let url = if way.starts_with("http://") || way.starts_with("https://") { way } else if way.is_empty() { "$base/api/pricing" } else if way.starts_with("/") { "$base$way" } else { "$base/$way" }
+    Source { name, url }
+}
+
+/// The next call, or `None` when nobody is left to ask.
+priv fn Quest.next(mut q: Quest) -> Option<http.ClientRequest> {
+    while q.at < q.left.len() {
+        let src = q.left[q.at].clone()
+        if src.problem.is_empty() {
+            let call = http.ClientRequest.get(src.url)
+            let keyed: Option<http.ClientRequest> = if src.key.is_empty() { .Some(call) } else { (try call.with_bearer(src.key)).ok() }
+            if keyed is .Some(c) { return .Some(c.with_timeout(q.limit)) }
+            src.problem = "the key cannot be sent"
+        }
+        q.heard.push(PriceSheet { name: src.name, problem: src.problem })
+        q.at += 1
+    }
+    .None
+}
+
+/// `POST /api/ratio_sync/fetch`: asks the chosen sources and answers with every price next to the one here.
+pub fn plan_quest(req: http.Request, rid: str) -> Planned needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if keep_out(req) is .Some(no) { return .Refuse(no) }
+    let .Some(me) = current_user(req) else { return .Refuse(forbidden()) }
+    if me.role != ROLE_ROOT { return .Refuse(forbidden()) }
+    let f = std.json.decode_bytes<QuestForm>(req.body_bytes()) ?? return .Refuse(refuse_status(400, "Invalid request parameter format"))
+    let left: Vec<Source> = []
+    for one in f.upstreams ?? [] { if one.base_url.starts_with("http") { left.push(Source.of(one)) } }
+    if left.is_empty() {
+        for id in f.channel_ids ?? [] {
+            if Channel.find(id) is .Some(c) { if c.origin().starts_with("http") { left.push(Source.of(SourceForm { id, name: c.name.clone(), base_url: c.origin() })) } }
+        }
+    }
+    if left.is_empty() { return .Refuse(refuse("No valid upstream channel")) }
+    if left.len() > MOST_SOURCES { return .Refuse(refuse("Too many price sources")) }
+    let ms = (std.num.clamp(if f.timeout <= 0 { 10 } else { f.timeout }, 1, 60) * 1000).to_u64()
+    let q = Quest { left, all: f.include_unchanged, limit: http.ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: ms, idle_ms: ms } }
+    match q.next() {
+        .Some(upstream) => .Send { flight: Flight.for_errand(Errand { step: .Quest, quest: .Some(q) }, rid), upstream },
+        .None => .Refuse(q.answer()?),
+    }
+}
+
+pub fn quest_step(mut e: Errand, status: u16, reply: str) -> Next needs { sql.Db } fails { sql.Error } {
+    let taken = std.mem.replace(mut e.quest, .None)
+    let .Some(q) = move taken else { return .Done(refuse("The order was lost")) }
+    if q.at < q.left.len() { q.heard.push(q.left[q.at].read(status, reply)) }
+    q.at += 1
+    match q.next() {
+        .Some(call) => {
+            e.quest = .Some(move q)
+            .Call(call)
+        },
+        .None => .Done(q.answer()?),
+    }
+}
+
+/// The price here, as far as it was set or stands in the tables.
+priv fn local_quote(name: str) -> Quote needs { sql.Db } {
+    let nums: Vec<f64> = if own_price(name) is .Some(r) {
+        [r.per_call, r.input, r.completion, r.cache, r.cache_write]
+    } else if table_entry(name) is .Some(t) { [t[0], t[1], t[2], t[3], t[4]] } else { [-1.0, -1.0, -1.0, -1.0, -1.0] }
+    Quote { nums }.plain() ?? Quote { mode: "" }
+}
+
+/// Changes whenever the price does.
+priv fn price_version(name: str) -> str needs { sql.Db } {
+    match own_price(name) { .Some(r) => digest("${r.per_call}|${r.input}|${r.completion}|${r.cache}|${r.cache_write}"), .None => "none" }
+}
+
+priv fn Quest.answer(q: Quest) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let told: Vec<str> = []
+    let names: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    for h in q.heard {
+        let more = if h.problem.is_empty() { "" } else { ",\"error\":${jstr(h.problem)}" }
+        told.push("{\"name\":${jstr(h.name)},\"status\":\"${if h.problem.is_empty() { "success" } else { "error" }}\"$more}")
+        for (name, _) in h.quotes.entries() { if first_time(mut seen, name) { names.push(name.clone()) } }
+    }
+    names.sort()
+    let gaps: Vec<str> = []
+    let prices: Vec<str> = []
+    for name in names {
+        let here = local_quote(name)
+        let ruled = false
+        for h in q.heard { if h.quotes.get_view(name) is .Some(x) { if x.by_rule() { ruled = true } } }
+        let rows: Vec<str> = []
+        let differs = false
+        for h in q.heard {
+            if h.quotes.get_view(name) is .Some(x) {
+                if ruled && !x.by_rule() { continue }
+                rows.push("${jstr(h.name)}:${x.json()}")
+                for i in 0..7 { if !x.same(here, i) { differs = true } }
+            }
+        }
+        if rows.is_empty() || !(differs || q.all) { continue }
+        prices.push("${jstr(name)}:{\"current\":${if here.mode.is_empty() { "{}" } else { here.json() }},\"version\":${jstr(price_version(name))},\"upstreams\":{${std.text.join(rows, ",")}}}")
+        if differs { gaps.push("${jstr(name)}:${differences(q.heard, here, name, ruled)}") }
+    }
+    ok_data("{\"differences\":{${std.text.join(gaps, ",")}},\"prices\":{${std.text.join(prices, ",")}},\"test_results\":${jlist(told)}}")
+}
+
+/// Every field in which some source differs, with what each says: its value, "same", or null.
+priv fn differences(heard: [PriceSheet], here: Quote, name: str, ruled: bool) -> str {
+    let out: Vec<str> = []
+    for i in 0..7 {
+        if ruled && i < 5 { continue }
+        let mine = here.field(i)
+        let values: Vec<str> = []
+        let trust: Vec<str> = []
+        let differs = false
+        for h in heard {
+            if !h.problem.is_empty() { continue }
+            let x = h.quotes.get(name) ?? Quote { mode: "" }
+            if ruled && !x.by_rule() { continue }
+            let theirs = if x.mode.is_empty() { "" } else { x.field(i) }
+            let same = theirs == mine || x.same(here, i)
+            if !same && !theirs.is_empty() { differs = true }
+            values.push("${jstr(h.name)}:${if same { "\"same\"" } else if theirs.is_empty() { "null" } else { theirs }}")
+            trust.push("${jstr(h.name)}:${!x.doubtful()}")
+        }
+        if differs { out.push("\"${field_name(i)}\":{\"current\":${if mine.is_empty() || here.mode.is_empty() { "null" } else { mine }},\"upstreams\":{${std.text.join(values, ",")}},\"confidence\":{${std.text.join(trust, ",")}}}") }
+    }
+    "{${std.text.join(out, ",")}}"
+}
+
+// ── Taking prices over ───────────────────────────────────────────────────────
+
+/// `POST /api/option/model_pricing` with `{"changes": [{"model_name", "expected_version", "pricing": {"ModelRatio": 1.5}}]}`:
+/// all of them or none. A price that someone changed since it was read is left alone.
+pub fn save_prices(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let bad = refuse_status(400, "Invalid parameters")
+    let v = std.json.Value.parse_bytes(req.body_bytes()) ?? return bad
+    let .Some(list) = v.get_view("changes") else { return bad }
+    if list.len() == 0 { return refuse_status(400, "select model pricing changes before saving") }
+    let done: Vec<str> = []
+    let rows: Vec<(str, Vec<f64>)> = []
+    for i in 0..list.len() {
+        let .Some(one) = list.at_view(i) else { return bad }
+        let name = text_at(one, "model_name").trim().clone()
+        if name.is_empty() || name.len() > 256 { return refuse_status(400, "Model name cannot be empty") }
+        if done.contains(name) { return refuse_status(400, "duplicate model pricing change") }
+        if text_at(one, "expected_version") != price_version(name) { return refuse_status(409, "model pricing changed; reload before saving: $name") }
+        let .Some(price) = one.get_view("pricing") else { return bad }
+        let nums: Vec<f64> = []
+        for key in PRICE_KEYS {
+            let n = number_at(price, key)
+            if n < 0.0 && price.get_view(key).is_some() { return refuse_status(400, "$key must be a finite, non-negative number") }
+            nums.push(n)
+        }
+        if text_at(price, "billing_setting.billing_mode") == "tiered_expr" { return refuse_status(400, "Prices by expression are not supported yet") }
+        if nums[0] < 0.0 && nums[1] < 0.0 { return refuse_status(400, "Input price is required") }
+        done.push(name.clone())
+        rows.push((name, nums))
+    }
+    sql.tx_write<()>({ mut tx: sql.Tx =>
+        for (name, n) in rows {
+            let _ = tx.exec(sql"INSERT INTO model_prices(model_name, per_call, input, completion, cache, cache_write) VALUES($name, ${n[0]}, ${n[1]}, ${n[2]}, ${n[3]}, ${n[4]}) ON CONFLICT(model_name) DO UPDATE SET per_call = excluded.per_call, input = excluded.input, completion = excluded.completion, cache = excluded.cache, cache_write = excluded.cache_write")?
+        }
+    })?
+    let marks: Vec<str> = []
+    for name in done { marks.push("${jstr(name)}:${jstr(price_version(name))}") }
+    ok_data("{\"updated_models\":${names(done)},\"versions\":{${std.text.join(marks, ",")}}}")
+}
+
+test "price lists in each format" {
+    let tables = Source { name: "a", url: "http://a.test/x" }.read(200, "{\"success\":true,\"data\":{\"model_ratio\":{\"m\":1.5,\"p\":2},\"completion_ratio\":{\"m\":4},\"model_price\":{\"p\":0.2},\"image_ratio\":{\"m\":2},\"billing_mode\":{\"e\":\"tiered_expr\",\"n\":\"tiered_expr\"},\"billing_expr\":{\"e\":\"tier(1)\"}}}")
+    assert tables.problem.is_empty() && tables.quotes.len() == 3
+    assert (tables.quotes.get("m") ?? Quote {}).json() == "{\"model_ratio\":1.5,\"completion_ratio\":4.0,\"billing_mode\":\"ratio\"}"
+    assert (tables.quotes.get("p") ?? Quote {}).json() == "{\"model_price\":0.2,\"billing_mode\":\"ratio\"}"
+    assert (tables.quotes.get("e") ?? Quote {}).json() == "{\"billing_mode\":\"tiered_expr\",\"billing_expr\":\"tier(1)\"}"
+    let list = Source { name: "b", url: "http://b.test/api/pricing" }.read(200, "{\"success\":true,\"data\":[{\"model_name\":\"i\",\"quota_type\":1,\"model_price\":0.04,\"model_ratio\":0},{\"model_name\":\"m\",\"quota_type\":0,\"model_ratio\":1.5,\"completion_ratio\":2,\"cache_ratio\":0.1}]}")
+    assert (list.quotes.get("i") ?? Quote {}).nums[0] == 0.04
+    assert (list.quotes.get("m") ?? Quote {}).nums[3] == 0.1
+    let router = Source { name: "c", url: "http://c.test/v1/models", router: true }.read(200, "{\"data\":[{\"id\":\"o\",\"pricing\":{\"prompt\":\"0.0000025\",\"completion\":\"0.00001\",\"input_cache_read\":\"0.00000125\"}},{\"id\":\"auto\",\"pricing\":{\"prompt\":\"-1\",\"completion\":\"-1\"}},{\"id\":\"free\",\"pricing\":{\"prompt\":\"0\",\"completion\":\"0\"}}]}")
+    assert router.quotes.len() == 2
+    assert (router.quotes.get("o") ?? Quote {}).json() == "{\"model_ratio\":1.25,\"completion_ratio\":4.0,\"cache_ratio\":0.5,\"billing_mode\":\"ratio\"}"
+    let dev = Source { name: "d", url: "https://models.dev/api.json" }.read(200, "{\"b\":{\"models\":{\"m\":{\"cost\":{\"input\":3,\"output\":15,\"cache_read\":0.3}}}},\"a\":{\"models\":{\"m\":{\"cost\":{\"input\":0,\"output\":0}},\"x\":{\"cost\":{\"input\":0,\"output\":2}}}},\"c\":{\"models\":{\"m\":{\"cost\":{\"input\":5}}}}}")
+    assert dev.quotes.len() == 1
+    assert (dev.quotes.get("m") ?? Quote {}).json() == "{\"model_ratio\":1.5,\"completion_ratio\":5.0,\"cache_ratio\":0.1,\"billing_mode\":\"ratio\"}"
+    assert !Source { name: "e", url: "http://e.test" }.read(200, "<html>").problem.is_empty()
+    assert Source { name: "e", url: "http://e.test" }.read(200, "{\"success\":false,\"message\":\"no\"}").problem == "no"
+}

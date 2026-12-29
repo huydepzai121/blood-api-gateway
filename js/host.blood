@@ -178,7 +178,7 @@ pub fn Machine.volc(mut m: Machine, request: Val) -> Val fails { Halt } {
     out
 }
 
-pub fn Machine.host_tool(mut m: Machine, name: str, args: Vec<Val>) -> Val fails { Halt } {
+pub fn Machine.host_tool(mut m: Machine, p: Program, name: str, args: Vec<Val>) -> Val fails { Halt } {
     let a = arg(args, 0)
     match name {
         "clone" => { if missing(a) { fail m.wrong("json.clone requires a JSON value") }; m.copied(a)? }
@@ -205,6 +205,29 @@ pub fn Machine.host_tool(mut m: Machine, name: str, args: Vec<Val>) -> Val fails
             m.str("${h[0..8]}-${h[8..12]}-4${h[13..16]}-a${h[17..20]}-${h[20..32]}")
         }
         "hasCapability" => .Bool(false),
+        // Files inside a request are not opened by this gateway: a plugin is told of none.
+        "attachments" => m.array([]),
+        "mediaText" => .Null,
+        "keywords" => {
+            let field = m.arg_text(args, 0)?
+            let text = m.arg_text(args, 1)?
+            let o = arg(args, 2)
+            let exact = false
+            if o is .Obj(id) { let k = m.texts.atom("caseSensitive"); if m.own(id, k) is .Some(v) { exact = m.truth(v) } }
+            m.tick(text.len() / 4)?
+            let found: Option<Vec<str>> = .None
+            for l in m.lists { if l.field == field { found = .Some(l.find(text, exact)) } }
+            let .Some(words) = found else { fail m.wrong("utils.keywords: \"$field\" is not a keywords field of the instance config") }
+            let items: Vec<Val> = []
+            for w in words { items.push(m.str(w.clone())) }
+            m.array(move items)
+        }
+        "paramOverride" => {
+            let body = m.json_of(arg(args, 0), p)?
+            let rules = m.json_of(arg(args, 1), p)?
+            m.tick((body.len() + rules.len()) / 4)?
+            match try param_override(body, rules, m.about) { .Ok(t) => m.parse_json(t)?, .Err(e) => fail m.throw("Error", e.message) }
+        }
         _ => fail m.throw("Error", "utils.$name is not supported by this gateway"),
     }
 }

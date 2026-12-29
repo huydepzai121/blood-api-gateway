@@ -1,0 +1,528 @@
+/// Lets request processing plugins read a model's reply: they may stop it, or cover parts of it with stars.
+/// A stream is held back just as much as they ask for, so that a word split between two events is still found.
+namespace server
+
+/// What covers a masked part.
+priv const STARS: str = "***"
+/// How much new text is worth another look, in the units in which JavaScript counts.
+priv const LOOK_EVERY: u64 = 32
+/// The most text that a plugin may hold back.
+priv const MOST_HELD: u64 = 65_536
+
+/// One plugin that listens.
+priv struct Listener { who: u64, skipped: bool = false, action: str = "", masked: u64 = 0, finds: Vec<Spotting> = [], notice: str = "", rejected: str = "", trouble: Mishap }
+
+/// One text of the reply: a choice, or one part of a message.
+priv struct Outlet {
+    index: u64, first: i64, second: i64 = 0,
+    received: u64 = 0, fed: u64 = 0, pending: str = "", ended: bool = false, closed: bool = false,
+    /// What each listener holds back, and how much each has let go.
+    held: Vec<str> = [], offset: Vec<u64> = [],
+    /// Text that no event has carried yet, and all text let go so far.
+    out: str = "", released: str = "", deltas: bool = false, item: str = "",
+}
+
+/// A place in an event that holds text of an outlet.
+priv struct Slot { outlet: u64, path: str, text: str, present: bool = true, up_to: u64 = 0 }
+
+/// An event of a stream that waits for its text.
+priv struct Queued { raw: str, lines: Vec<str>, data: str, slots: Vec<Slot> = [], full: Vec<Slot> = [], after: Vec<u64> = [] }
+
+pub struct Ear {
+    ask: Sift, stream: bool, who: Vec<Listener> = [], outlets: Vec<Outlet> = [], queue: Vec<Queued> = [],
+    buffer: std.bytes.Bytes = std.bytes.Bytes.new(), chunk: str = "{}",
+    pub stop: Option<Stopped> = .None,
+    /// The text that the listener which stopped the reply had before it.
+    pub at_stop: str = "",
+    halted: bool = false, passing: bool = false,
+}
+
+/// Where a count of JavaScript's units ends in the bytes of a text.
+priv fn byte_of(t: str, units: u64, up: bool) -> u64 {
+    let b = std.bytes.of_str(t)
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        if n >= units { return i }
+        let size: u64 = if b[i] < 0x80 { 1 } else if b[i] < 0xe0 { 2 } else if b[i] < 0xf0 { 3 } else { 4 }
+        let wide: u64 = if size == 4 { 2 } else { 1 }
+        if n + wide > units { return if up { i + size } else { i } }
+        n += wide
+        i += size
+    }
+    b.len()
+}
+
+/// The parts to cover, in order and without overlap.
+priv fn merged_masks(list: [(u64, u64, str)]) -> Vec<(u64, u64, str)> {
+    let left: Vec<(u64, u64, str)> = []
+    for (a, b, c) in list { left.push((a, b, c.clone())) }
+    left.sort_by { x, y => x.0.cmp(y.0) }
+    let out: Vec<(u64, u64, str)> = []
+    for (a, b, c) in left {
+        let n = out.len()
+        if n > 0 && a < out[n - 1].1 { out[n - 1].1 = std.num.max(out[n - 1].1, b); continue }
+        out.push((a, b, c.clone()))
+    }
+    out
+}
+
+/// What of a text may go now, what stays, how far that is, and the parts that were covered.
+priv fn let_go(text: str, last: bool, hold: u64, masks: [(u64, u64, str)]) -> (str, str, u64, Vec<str>) {
+    let list = merged_masks(masks)
+    let all = js.units(text)
+    let cut = if last { all } else if all > hold { all - hold } else { 0 }
+    for (a, b, _) in list { if a < cut && cut < b { cut = b } }
+    let end = byte_of(text, cut, false)
+    let out = ""
+    let kinds: Vec<str> = []
+    let from: u64 = 0
+    for (a, b, c) in list {
+        let start = byte_of(text, a, false)
+        let stop = byte_of(text, b, true)
+        if stop > end { break }
+        out.push(text[from..start])
+        out.push(STARS)
+        from = stop
+        kinds.push(c.clone())
+    }
+    out.push(text[from..end])
+    (out, text[end..text.len()].clone(), js.units(text[0..end]), kinds)
+}
+
+priv fn Listener.note(mut l: Listener, rule: str, category: str, count: i64) {
+    for i in 0..l.finds.len() { if l.finds[i].rule == rule && l.finds[i].category == category { l.finds[i].count += count; return } }
+    if l.finds.len() < 64 { l.finds.push(Spotting { rule: rule.clone(), category: category.clone(), count }) }
+}
+
+/// Whether an entry can be known to leave replies alone.
+priv fn deaf(w: Worker) -> bool { (w.sieve.plugin == "request-filter" || w.sieve.plugin == "request-redact" || w.sieve.plugin == "content-moderation") && field_raw(w.sieve.config, "replies") != "true" }
+
+/// Whether any entry reads the replies to this request; if so, it listens from now on.
+pub fn Sieves.listen(mut s: Sieves, ask: Sift, stream: bool) -> bool {
+    s.ear = .None
+    let who: Vec<Listener> = []
+    for i in s.in_scope(ask) { if !deaf(s.all[i]) { who.push(Listener { who: i, trouble: no_mishap() }) } }
+    if who.is_empty() { return false }
+    let own = Sift { stage: "reply", format: ask.format.clone(), path: ask.path.clone(), model: ask.model.clone(), upstream: ask.upstream.clone(), base: ask.base.clone(), group: ask.group.clone(), user_id: ask.user_id, username: ask.username.clone(), token_id: ask.token_id, token_name: ask.token_name.clone(), channel_id: ask.channel_id, channel_kind: ask.channel_kind, attempt: ask.attempt, body: "" }
+    s.ear = .Some(Ear { ask: own, stream, who })
+    true
+}
+
+priv fn Ear.outlet(mut e: Ear, first: i64, second: i64) -> u64 {
+    for i in 0..e.outlets.len() { if e.outlets[i].first == first && e.outlets[i].second == second { return i } }
+    let o = Outlet { index: e.outlets.len(), first, second }
+    for _ in 0..e.who.len() { o.held.push(""); o.offset.push(0) }
+    e.outlets.push(o)
+    e.outlets.len() - 1
+}
+
+priv fn Ear.add(mut e: Ear, i: u64, text: str) {
+    e.outlets[i].pending.push(text)
+    e.outlets[i].received += js.units(text)
+    if !text.is_empty() { e.outlets[i].closed = false }
+}
+
+/// Every listener in turn reads the new text of these outlets; false when one of them stops the reply.
+priv fn Ear.look(mut e: Ear, mut all: Vec<Worker>, batch: [u64]) -> bool {
+    let flow: Vec<str> = []
+    for i in batch { flow.push(std.mem.replace(mut e.outlets[i].pending, "")); e.outlets[i].fed = e.outlets[i].received }
+    for l in 0..e.who.len() {
+        let texts: Vec<str> = []
+        let members: Vec<u64> = []
+        let sent: Vec<str> = []
+        for k in 0..batch.len() {
+            let i = batch[k]
+            let text = "${e.outlets[i].held[l]}${flow[k]}"
+            if e.who[l].skipped { flow[k] = text; e.outlets[i].held[l] = ""; continue }
+            if flow[k].is_empty() && !e.outlets[i].ended { continue }
+            sent.push("{\"index\":$i,\"text\":${jstr(text)},\"offset\":${e.outlets[i].offset[l]},\"final\":${e.outlets[i].ended}}")
+            texts.push(text)
+            members.push(k)
+        }
+        if texts.is_empty() { continue }
+        let w = e.who[l].who
+        let got = try hear_answer(mut all[w], e.ask, "{\"stream\":${e.stream},\"outputs\":${jlist(sent)}}", batch, members, texts)
+        let r = Answer { action: "pass" }
+        match move got {
+            .Ok(x) => r = x,
+            .Err(x) => {
+                e.who[l].action = "fail"
+                let must = !all[w].optional
+                let detail = "${x.class}: ${x.why}"
+                e.who[l].trouble = x
+                if must {
+                    e.who[l].rejected = "request_plugin_failed"
+                    e.at_stop = texts[0].clone()
+                    e.stop = .Some(Stopped { by: all[w].sieve.id.clone(), code: "request_plugin_failed", message: "", failed: true, detail })
+                    return false
+                }
+            }
+        }
+        for f in r.finds { e.who[l].note(f.rule, f.category, f.count) }
+        if !r.notice.is_empty() { e.who[l].notice = r.notice.clone() }
+        if r.action == "stop" {
+            e.who[l].action = "stop"
+            e.who[l].rejected = r.code.clone()
+            e.at_stop = texts[0].clone()
+            e.stop = .Some(Stopped { by: all[w].sieve.id.clone(), code: r.code.clone(), message: r.message.clone(), failed: false })
+            return false
+        }
+        if e.who[l].action.is_empty() { e.who[l].action = "continue" }
+        if r.action == "pass" {
+            e.who[l].skipped = true
+            for m in 0..members.len() { flow[members[m]] = texts[m].clone(); e.outlets[batch[members[m]]].held[l] = "" }
+            continue
+        }
+        for m in 0..members.len() {
+            let i = batch[members[m]]
+            let own: Vec<(u64, u64, str)> = []
+            for (at, from, to, kind) in r.masks { if at == i { own.push((from, to, kind.clone())) } }
+            let (free, held, far, kinds) = let_go(texts[m], e.outlets[i].ended, r.hold, own)
+            flow[members[m]] = free
+            e.outlets[i].held[l] = held
+            e.outlets[i].offset[l] += far
+            e.who[l].masked += kinds.len()
+            for c in kinds { if !c.is_empty() { e.who[l].note(c, c, 1) } }
+        }
+    }
+    for k in 0..batch.len() { let i = batch[k]; e.outlets[i].out.push(flow[k]); if e.outlets[i].ended { e.outlets[i].closed = true } }
+    true
+}
+
+/// What a listener answers.
+priv struct Answer { action: str, masks: Vec<(u64, u64, u64, str)> = [], hold: u64 = 0, finds: Vec<Spotting> = [], notice: str = "", code: str = "", message: str = "" }
+
+priv fn whole_at(t: js.Tree, key: str) -> i64 { match t.member(key) { .Some(v) => if v.is_number() && v.number() == v.number().floor() { v.number().to_i64() } else { -1 }, .None => -1 } }
+
+priv fn bad_answer(why: str) -> Mishap { Mishap { class: "invalid_result", why: "the plugin returned an invalid result: $why" } }
+
+priv fn hear_answer(mut w: Worker, ask: Sift, input: str, batch: [u64], members: [u64], texts: [str]) -> Answer fails { Mishap } {
+    let t = w.ask(ask, "reply", input)?
+    if t.shape != .Dict { fail bad_answer("the result must be an object") }
+    let out = Answer { action: t.words("action"), finds: findings_in(t)?, notice: notice_in(t) }
+    match out.action {
+        "pass" => return out,
+        "stop" => {
+            out.code = t.words("code")
+            out.message = t.words("message")
+            if !fine_code(out.code) { fail bad_answer("code must match ^[a-z0-9_.-]{1,64}$$") }
+        }
+        "continue" => {
+            if t.member("hold") is .Some(h) {
+                let n = whole_at(t, "hold")
+                if !h.is_null() && (n < 0 || n.to_u64() > MOST_HELD) { fail bad_answer("hold must be an integer from 0 to $MOST_HELD") }
+                if n > 0 { out.hold = n.to_u64() }
+            }
+            if t.member("mask") is .Some(list) {
+                for one in list.values {
+                    let at = whole_at(one, "index")
+                    let from = whole_at(one, "start")
+                    let to = whole_at(one, "end")
+                    let long: i64 = -1
+                    for m in 0..members.len() { if batch[members[m]].to_i64() == at { long = js.units(texts[m]).to_i64() } }
+                    if long < 0 || from < 0 || from >= to || to > long { fail bad_answer("a mask must satisfy 0 <= start < end <= text.length") }
+                    out.masks.push((at.to_u64(), from.to_u64(), to.to_u64(), one.words("category")))
+                }
+            }
+        }
+        _ => fail bad_answer("action must be \"continue\", \"pass\" or \"stop\""),
+    }
+    out
+}
+
+// ── Where the text is in a reply ─────────────────────────────────────────────
+
+priv fn at_index(t: js.Tree, i: u64) -> i64 { let n = whole_at(t, "index"); if n >= 0 { n } else { i.to_i64() } }
+
+priv fn items_at(t: js.Tree, path: str) -> Vec<js.Tree> { match t.dig(path) { .Some(l) => if l.shape == .List { l.values } else { [] }, .None => [] } }
+
+/// Text that an object holds under a name; "None" when it is not text.
+priv fn plain_at(t: js.Tree, key: str) -> Option<str> { match t.dig(key) { .Some(v) => if v.is_text() { .Some(v.shown()) } else { .None }, .None => .None } }
+
+/// The texts of a `message` item of a Responses reply.
+priv fn Ear.message_slots(mut e: Ear, item: js.Tree, place: i64, prefix: str, mut out: Vec<Slot>) {
+    if item.words("type") != "message" { return }
+    let parts = items_at(item, "content")
+    for k in 0..parts.len() { if parts[k].words("type") == "output_text" { if plain_at(parts[k], "text") is .Some(text) { out.push(Slot { outlet: e.outlet(place, k.to_i64()), path: "$prefix.content.$k.text", text }) } } }
+}
+
+priv fn Ear.gemini_slots(mut e: Ear, t: js.Tree, mut out: Vec<Slot>) {
+    let list = items_at(t, "candidates")
+    for j in 0..list.len() {
+        let o = e.outlet(at_index(list[j], j), 0)
+        let parts = items_at(list[j], "content.parts")
+        for p in 0..parts.len() { if !parts[p].yes("thought") { if plain_at(parts[p], "text") is .Some(text) { out.push(Slot { outlet: o, path: "candidates.$j.content.parts.$p.text", text }) } } }
+    }
+}
+
+priv fn Ear.answer_slots(mut e: Ear, t: js.Tree) -> Vec<Slot> {
+    let out: Vec<Slot> = []
+    match e.ask.format {
+        "openai" => {
+            let list = items_at(t, "choices")
+            for j in 0..list.len() { if plain_at(list[j], "message.content") is .Some(text) { out.push(Slot { outlet: e.outlet(at_index(list[j], j), 0), path: "choices.$j.message.content", text }) } }
+        }
+        "openai_responses" => { let list = items_at(t, "output"); for i in 0..list.len() { e.message_slots(list[i], i.to_i64(), "output.$i", mut out) } }
+        "claude" => { let list = items_at(t, "content"); for k in 0..list.len() { if list[k].words("type") == "text" { if plain_at(list[k], "text") is .Some(text) { out.push(Slot { outlet: e.outlet(k.to_i64(), 0), path: "content.$k.text", text }) } } } }
+        "gemini" => e.gemini_slots(t, mut out),
+        _ => {}
+    }
+    out
+}
+
+/// Puts what was let go into the places that the text came from.
+priv fn Ear.fill(mut e: Ear, mut t: js.Tree, slots: [Slot]) -> bool {
+    let changed = false
+    let seen: Vec<u64> = []
+    for s in slots {
+        if seen.contains(s.outlet) { continue }
+        seen.push(s.outlet)
+        let value = std.mem.replace(mut e.outlets[s.outlet].out, "")
+        e.outlets[s.outlet].released.push(value)
+        let whole = ""
+        for x in slots { if x.outlet == s.outlet { whole.push(x.text) } }
+        if whole == value { continue }
+        // The first place takes it all when the text is not what it was.
+        let first = true
+        for x in slots {
+            if x.outlet != s.outlet { continue }
+            let now = if first { value.clone() } else { "" }
+            first = false
+            if (now == x.text && x.present) || (now.is_empty() && !x.present) { continue }
+            let _ = try t.plant(js.dotted_steps(x.path), js.Tree.of_text(now))
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Reads a whole reply; nothing when it was stopped.
+pub fn Sieves.hear_whole(mut s: Sieves, _ask: Sift, body: str) -> Option<str> {
+    let .Some(e) = std.mem.replace(mut s.ear, .None) else { return .Some(body.clone()) }
+    let out: Option<str> = .Some(body.clone())
+    if (try js.Tree.read(body)).ok() is .Some(t) {
+        let t = t
+        let slots = e.answer_slots(t)
+        let batch: Vec<u64> = []
+        for x in slots { e.add(x.outlet, x.text); e.outlets[x.outlet].ended = true; if !batch.contains(x.outlet) { batch.push(x.outlet) } }
+        if !batch.is_empty() { if !e.look(mut s.all, batch) { out = .None } else if e.fill(mut t, slots) { out = .Some(t.write()) } }
+    }
+    s.ear = .Some(move e)
+    out
+}
+
+/// The texts of one event, those that repeat a whole text, the outlets that end with it, and whether all do.
+priv fn Ear.event_slots(mut e: Ear, t: js.Tree, data: str, mut w: Queued, mut ends: Vec<u64>) -> bool {
+    let kind = t.words("type")
+    let part = (whole_at(t, "output_index"), whole_at(t, "content_index"))
+    match e.ask.format {
+        "openai" => {
+            let list = items_at(t, "choices")
+            if t.member("choices").is_some() { e.chunk = data.clone() }
+            for j in 0..list.len() {
+                let o = e.outlet(at_index(list[j], j), 0)
+                let done = match list[j].member("finish_reason") { .Some(f) => !f.is_null() && !f.shown().is_empty(), .None => false }
+                let path = "choices.$j.delta.content"
+                match plain_at(list[j], "delta.content") {
+                    .Some(text) => { e.outlets[o].deltas = true; w.slots.push(Slot { outlet: o, path, text }) }
+                    .None => if done && list[j].member("delta") is .Some(_) { w.slots.push(Slot { outlet: o, path, text: "", present: false }) },
+                }
+                if done { ends.push(o) }
+            }
+            false
+        }
+        "openai_responses" => {
+            match kind {
+                "response.output_text.delta" => { let o = e.outlet(part.0, part.1); e.outlets[o].deltas = true; e.outlets[o].item = t.words("item_id"); w.slots.push(Slot { outlet: o, path: "delta", text: t.words("delta") }) }
+                "response.content_part.added" => if plain_at(t, "part.text") is .Some(text) && !text.is_empty() { let o = e.outlet(part.0, part.1); e.outlets[o].deltas = true; e.outlets[o].item = t.words("item_id"); w.slots.push(Slot { outlet: o, path: "part.text", text: text.clone() }) },
+                "response.output_text.done" => w.full.push(Slot { outlet: e.outlet(part.0, part.1), path: "text", text: t.words("text") }),
+                "response.content_part.done" => if plain_at(t, "part.text") is .Some(text) { w.full.push(Slot { outlet: e.outlet(part.0, part.1), path: "part.text", text }) },
+                "response.output_item.done" => if t.member("item") is .Some(item) { e.message_slots(item, part.0, "item", mut w.full) },
+                "response.completed" | "response.incomplete" | "response.failed" | "response.done" => {
+                    let list = items_at(t, "response.output")
+                    for i in 0..list.len() { e.message_slots(list[i], i.to_i64(), "response.output.$i", mut w.full) }
+                    return true
+                }
+                _ => {}
+            }
+            false
+        }
+        "claude" => {
+            let at = std.num.max(whole_at(t, "index"), 0)
+            match kind {
+                "content_block_start" => if t.dig("content_block.type") is .Some(k) && k.shown() == "text" { let o = e.outlet(at, 0); e.outlets[o].deltas = true; if plain_at(t, "content_block.text") is .Some(text) && !text.is_empty() { w.slots.push(Slot { outlet: o, path: "content_block.text", text: text.clone() }) } },
+                "content_block_delta" => if t.dig("delta.type") is .Some(k) && k.shown() == "text_delta" { let o = e.outlet(at, 0); e.outlets[o].deltas = true; w.slots.push(Slot { outlet: o, path: "delta.text", text: plain_at(t, "delta.text") ?? "" }) },
+                "content_block_stop" => for i in 0..e.outlets.len() { if e.outlets[i].first == at { ends.push(i) } },
+                "message_delta" | "message_stop" => return true,
+                _ => {}
+            }
+            false
+        }
+        "gemini" => {
+            e.gemini_slots(t, mut w.slots)
+            for x in w.slots { e.outlets[x.outlet].deltas = true }
+            let list = items_at(t, "candidates")
+            for j in 0..list.len() { if !list[j].words("finishReason").is_empty() { ends.push(e.outlet(at_index(list[j], j), 0)) } }
+            false
+        }
+        _ => false,
+    }
+}
+
+priv fn Ear.all_pass(e: Ear) -> bool { for l in e.who { if !l.skipped { return false } }; true }
+priv fn Ear.any_masked(e: Ear) -> bool { for l in e.who { if l.masked > 0 { return true } }; false }
+
+/// An event of its own for text that no event of the upstream carries.
+priv fn Ear.delta(e: Ear, o: Outlet, text: str) -> str {
+    let t = jstr(text)
+    match e.ask.format {
+        "openai" => "data: {\"id\":${field_raw(e.chunk, "id")},\"object\":\"chat.completion.chunk\",\"created\":${field_raw(e.chunk, "created")},\"model\":${field_raw(e.chunk, "model")},\"choices\":[{\"index\":${o.first},\"delta\":{\"content\":$t},\"finish_reason\":null}]}\n\n",
+        "openai_responses" => "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":${jstr(o.item)},\"output_index\":${o.first},\"content_index\":${o.second},\"delta\":$t}\n\n",
+        "claude" => "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":${o.first},\"delta\":{\"type\":\"text_delta\",\"text\":$t}}\n\n",
+        _ => "data: {\"candidates\":[{\"index\":${o.first},\"content\":{\"role\":\"model\",\"parts\":[{\"text\":$t}]}}]}\n\n",
+    }
+}
+
+priv fn Ear.free_text(mut e: Ear, mut out: std.bytes.Bytes) {
+    for i in 0..e.outlets.len() {
+        if e.outlets[i].out.is_empty() { continue }
+        let text = std.mem.replace(mut e.outlets[i].out, "")
+        if e.outlets[i].deltas { out.push_str(e.delta(e.outlets[i], text)) }
+        e.outlets[i].released.push(text)
+    }
+}
+
+priv fn Ear.is_ready(e: Ear, w: Queued) -> bool {
+    for s in w.slots { if e.outlets[s.outlet].fed < s.up_to { return false } }
+    for i in 0..w.after.len() {
+        if w.after[i] == 0 { continue }
+        if e.outlets[i].fed < w.after[i] { return false }
+        for h in e.outlets[i].held { if !h.is_empty() { return false } }
+    }
+    true
+}
+
+priv fn Ear.drain(mut e: Ear, every: bool, mut out: std.bytes.Bytes) {
+    while !e.queue.is_empty() {
+        if !every && !e.is_ready(e.queue[0]) { return }
+        let w = e.queue.remove(0) catch { _ => return }
+        if w.slots.is_empty() { e.free_text(mut out) }
+        if w.data.is_empty() { out.push_str(w.raw); continue }
+        let t = js.Tree.read(w.data) ?? js.Tree {}
+        let changed = e.fill(mut t, w.slots)
+        for f in w.full { if e.outlets[f.outlet].released != f.text { let _ = try t.plant(js.dotted_steps(f.path), js.Tree.of_text(e.outlets[f.outlet].released)); changed = true } }
+        if !changed { out.push_str(w.raw); continue }
+        for line in w.lines { out.push_str(if line.is_empty() { "data: ${t.write()}\n" } else { "$line\n" }) }
+        out.push_str("\n")
+    }
+}
+
+/// Takes one event in; false when the reply stops here.
+priv fn Ear.take(mut e: Ear, mut all: Vec<Worker>, block: str, mut out: std.bytes.Bytes) -> bool {
+    let w = Queued { raw: block.clone(), lines: [], data: "" }
+    let any = false
+    let data: Vec<str> = []
+    for line in block.trim_end().split("\n") {
+        let l = if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line.clone() }
+        if l.is_empty() { continue }
+        if l.starts_with("data:") {
+            if data.is_empty() { w.lines.push("") }
+            data.push(if l.starts_with("data: ") { l[6..l.len()].clone() } else { l[5..l.len()].clone() })
+            continue
+        }
+        if !l.starts_with(":") { any = true }
+        w.lines.push(l)
+    }
+    if data.is_empty() && !any { out.push_str(block); return true }
+    let text = std.text.join(data, "\n")
+    let over = text == "[DONE]"
+    let ends: Vec<u64> = []
+    if !over && (try js.Tree.read(text)).ok() is .Some(t) {
+        if e.ask.format == "claude" && t.words("type") == "ping" { out.push_str(block); return true }
+        w.data = text.clone()
+        over = e.event_slots(t, text, mut w, mut ends)
+    }
+    for i in 0..w.slots.len() { let o = w.slots[i].outlet; let own = w.slots[i].text.clone(); e.add(o, own); w.slots[i].up_to = e.outlets[o].received }
+    for f in w.full { if e.outlets[f.outlet].received == 0 && !e.outlets[f.outlet].closed { e.add(f.outlet, f.text) }; e.outlets[f.outlet].ended = true }
+    for i in ends { e.outlets[i].ended = true }
+    let passed = e.all_pass()
+    let batch: Vec<u64> = []
+    for i in 0..e.outlets.len() {
+        if over { e.outlets[i].ended = true }
+        let o = e.outlets[i]
+        let new = !o.pending.is_empty()
+        if (o.ended && (!o.closed || new)) || (new && (passed || o.fed == 0 || o.received - o.fed >= LOOK_EVERY)) || (w.slots.is_empty() && new) { batch.push(i) }
+    }
+    if !batch.is_empty() && !e.look(mut all, batch) { return false }
+    if !passed && e.all_pass() {
+        let rest: Vec<u64> = []
+        for i in 0..e.outlets.len() { let has = !e.outlets[i].pending.is_empty(); for h in e.outlets[i].held { if !h.is_empty() { has = true } }; if has { rest.push(i) } }
+        if !rest.is_empty() { let _ = e.look(mut all, rest) }
+    }
+    if w.slots.is_empty() { for o in e.outlets { w.after.push(o.received) } }
+    e.queue.push(w)
+    e.drain(false, mut out)
+    if e.all_pass() && !e.any_masked() { e.drain(true, mut out); e.free_text(mut out); e.passing = true }
+    true
+}
+
+/// Where the first whole event in these bytes ends, or 0.
+priv fn event_end(b: [u8]) -> u64 {
+    for i in 1..b.len() { if b[i] == '\n' && (b[i - 1] == '\n' || (i >= 3 && b[i - 1] == '\r' && b[i - 2] == '\n')) { return i + 1 } }
+    0
+}
+
+/// Passes a stream on through the listeners. After a stop the caller gets an error, and then nothing more.
+pub fn Sieves.hear_stream(mut s: Sieves, chunk: [u8], done: bool, way: Speech, rid: str, mut out: std.bytes.Bytes) {
+    let .Some(e) = std.mem.replace(mut s.ear, .None) else { out.push_bytes(chunk); return }
+    if e.passing { out.push_bytes(chunk) } else if !e.halted {
+        e.buffer.push_bytes(chunk)
+        let fine = true
+        while fine && !e.passing {
+            let end = event_end(e.buffer.view_of())
+            if end == 0 { break }
+            let block = std.text.from_utf8_lossy(e.buffer.view_of()[0..end])
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(e.buffer.view_of()[end..e.buffer.len()])
+            e.buffer = rest
+            fine = e.take(mut s.all, block, mut out)
+        }
+        if fine && done && !e.passing {
+            let last: Vec<u64> = []
+            for i in 0..e.outlets.len() { e.outlets[i].ended = true; if !e.outlets[i].closed || !e.outlets[i].pending.is_empty() { last.push(i) } }
+            fine = last.is_empty() || e.look(mut s.all, last)
+            if fine { e.drain(true, mut out); e.free_text(mut out) }
+        }
+        if fine && (done || e.passing) { out.push_bytes(e.buffer.view_of()); e.buffer = std.bytes.Bytes.new() }
+        if !fine {
+            e.halted = true
+            if e.stop is .Some(x) {
+                let told = x.answer(way, true, rid)
+                out.push_str(if way is .Claude { "event: error\ndata: $told\n\n" } else { "data: $told\n\ndata: [DONE]\n\n" })
+            }
+        }
+    }
+    s.ear = .Some(move e)
+}
+
+/// Writes down what the listeners did.
+pub fn Sieves.close_ear(mut s: Sieves) {
+    let .Some(e) = std.mem.replace(mut s.ear, .None) else { return }
+    for l in e.who {
+        if l.action.is_empty() { continue }
+        let w = s.all[l.who]
+        s.steps.push(w.step("reply", l.action, "", l.masked, l.finds, 0, l.trouble))
+        let what = ""
+        if l.masked > 0 { what.push(",\"masked\":${l.masked}") }
+        if !l.finds.is_empty() {
+            let sums: Vec<Spotting> = []
+            for f in l.finds { let at = sums.len(); for i in 0..sums.len() { if sums[i].category == f.category { at = i } }; if at < sums.len() { sums[at].count += f.count } else { sums.push(Spotting { rule: "", category: f.category.clone(), count: f.count }) } }
+            what.push(",\"findings\":${findings_json(sums, false)}")
+        }
+        if !l.rejected.is_empty() { what.push(",\"rejected\":{\"code\":${jstr(l.rejected)}}") }
+        if what.is_empty() { continue }
+        if !l.notice.is_empty() { what.push(",\"notice\":${l.notice}") }
+        s.record.push(w.entry("reply", what))
+    }
+}

@@ -1,0 +1,348 @@
+/// Watches which models the channels' providers have, and adds or removes them on request.
+namespace server
+
+/// Seconds between two checks of all channels, and at least between two of one channel.
+priv const CHECK_EVERY: i64 = 1800
+priv const CHECK_GAP: i64 = 300
+/// The same notice is not sent twice within this time.
+priv const QUIET: i64 = 86_400
+
+/// A channel's `settings`, as New API writes them: what is watched, and what the last check found.
+@derive(std.Json)
+pub struct Watch {
+    @std.Json(rename: "upstream_model_update_check_enabled") pub on: bool = false,
+    @std.Json(rename: "upstream_model_update_auto_sync_enabled") pub sync: bool = false,
+    @std.Json(rename: "upstream_model_update_last_check_time") pub checked: i64 = 0,
+    @std.Json(rename: "upstream_model_update_last_detected_models") pub found: Vec<str> = [],
+    @std.Json(rename: "upstream_model_update_last_removed_models") pub gone: Vec<str> = [],
+    @std.Json(rename: "upstream_model_update_ignored_models") pub ignored: Vec<str> = [],
+}
+
+pub fn Watch.read(text: str) -> Watch { std.json.decode<Watch>(text) ?? Watch {} }
+
+/// Empty parts are left out, as in New API.
+pub fn Watch.text(w: Watch) -> str {
+    let parts: Vec<str> = []
+    if w.on { parts.push("\"upstream_model_update_check_enabled\":true") }
+    if w.sync { parts.push("\"upstream_model_update_auto_sync_enabled\":true") }
+    if w.checked > 0 { parts.push("\"upstream_model_update_last_check_time\":${w.checked}") }
+    if !w.found.is_empty() { parts.push("\"upstream_model_update_last_detected_models\":${names(w.found)}") }
+    if !w.gone.is_empty() { parts.push("\"upstream_model_update_last_removed_models\":${names(w.gone)}") }
+    if !w.ignored.is_empty() { parts.push("\"upstream_model_update_ignored_models\":${names(w.ignored)}") }
+    if parts.is_empty() { "" } else { "{${std.text.join(parts, ",")}}" }
+}
+
+/// What a console may change with the channel's form: the results of checks stay, unless watching stops.
+pub fn Watch.edited(sent: str, old: str) -> str {
+    let was = Watch.read(old)
+    let w = Watch.read(sent)
+    w.ignored = tidy_names(w.ignored)
+    w.sync = w.on && w.sync
+    w.checked = was.checked
+    w.gone = was.gone.clone()
+    w.found = if w.on { was.found.clone() } else { [] }
+    w.text()
+}
+
+// ── Lists of names ───────────────────────────────────────────────────────────
+
+priv fn tidy_names(list: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in list {
+        let n = raw.trim()
+        if !n.is_empty() && !out.contains(n) { out.push(n.clone()) }
+    }
+    out
+}
+
+priv fn csv_names(csv: str) -> Vec<str> { tidy_names(csv.split(",")) }
+
+priv fn both_names(a: [str], b: [str]) -> Vec<str> {
+    let out = tidy_names(a)
+    for n in tidy_names(b) { if !out.contains(n) { out.push(n.clone()) } }
+    out
+}
+
+priv fn names_without(a: [str], b: [str]) -> Vec<str> {
+    let drop = tidy_names(b)
+    let out: Vec<str> = []
+    for n in tidy_names(a) { if !drop.contains(n) { out.push(n.clone()) } }
+    out
+}
+
+priv fn names_within(a: [str], b: [str]) -> Vec<str> {
+    let keep = tidy_names(b)
+    let out: Vec<str> = []
+    for n in tidy_names(a) { if keep.contains(n) { out.push(n.clone()) } }
+    out
+}
+
+/// A rule is a name, or an expression after `regex:` or `re:`. A broken expression fits nothing.
+priv fn rule_fits(rule: str, name: str) -> bool {
+    let body = if rule.starts_with("regex:") { rule[6..rule.len()].trim().clone() }
+        else if rule.starts_with("re:") { rule[3..rule.len()].clone() }
+        else { return rule == name }
+    if body.is_empty() && rule.starts_with("re:") { return false }
+    // Go writes flags in front of the expression.
+    let flags = "u"
+    if body.starts_with("(?i)") { body = body[4..body.len()].clone(); flags = "iu" }
+    let p = (try js.Pattern.read(body, flags)).ok() ?? return false
+    let budget: u64 = 200_000
+    let found: Option<Vec<i64>> = (try p.find(std.bytes.of_str(name), 0, mut budget)).ok() ?? .None
+    found.is_some()
+}
+
+/// Names the provider has and the channel lacks, and names it no longer has.
+pub fn model_changes(local: [str], upstream: [str], ignored: [str], mapping: Map<str, str>) -> (Vec<str>, Vec<str>) {
+    let have = tidy_names(local)
+    let there = tidy_names(upstream)
+    let rules = tidy_names(ignored)
+    let from: Vec<str> = []
+    let to: Vec<str> = []
+    for (k, v) in mapping.entries() {
+        if !k.trim().is_empty() && !v.trim().is_empty() { from.push(k.trim().clone()); to.push(v.trim().clone()) }
+    }
+    let add: Vec<str> = []
+    for n in there {
+        if have.contains(n) || to.contains(n) { continue }
+        let skip = false
+        for r in rules { if !skip && rule_fits(r, n) { skip = true } }
+        if !skip { add.push(n.clone()) }
+    }
+    let gone: Vec<str> = []
+    // A redirected name is the channel's own, so its provider need not know it.
+    for n in have { if !from.contains(n) && !there.contains(n) { gone.push(n.clone()) } }
+    (add, gone)
+}
+
+// ── One channel ──────────────────────────────────────────────────────────────
+
+/// Kinds that cannot list their models here.
+pub fn lists_no_models(kind: i64) -> bool { kind == 57 || kind == 58 || kind == 61 || kind == 62 || kind == 63 }
+
+priv fn keep_watch(id: i64, w: Watch, models: Option<str>) needs { sql.Db } fails { sql.Error } {
+    let _ = match models {
+        .Some(m) => sql"UPDATE channels SET settings = ${w.text()}, models = $m WHERE id = $id".exec()?,
+        .None => sql"UPDATE channels SET settings = ${w.text()} WHERE id = $id".exec()?,
+    }
+}
+
+/// Files what a check found. With `apply`, a channel that syncs gets the new models at once; answers how many.
+pub fn file_models(id: i64, told: Result<Vec<str>, str>, apply: bool) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(c) = Channel.find(id) else { return 0 }
+    let w = Watch.read(c.settings)
+    w.checked = now_s()
+    let .Ok(there) = told else { keep_watch(id, w, .None)?; return 0 }
+    let mapping = std.json.decode<Map<str, str>>(c.model_mapping ?? "") ?? Map.new()
+    let have = csv_names(c.models)
+    let (add, gone) = model_changes(have, there, w.ignored, mapping)
+    w.gone = gone
+    if apply && w.sync && !add.is_empty() {
+        let all = both_names(have, add)
+        w.found = []
+        keep_watch(id, w, .Some(std.text.join(all, ",")))?
+        return (all.len() - have.len()).to_i64()
+    }
+    w.found = add
+    keep_watch(id, w, .None)?
+    0
+}
+
+@derive(std.Json)
+priv struct ChangeForm { id: i64 = 0, add_models: Option<Vec<str>> = .None, remove_models: Option<Vec<str>> = .None, ignore_models: Option<Vec<str>> = .None }
+
+/// `POST /api/channel/upstream_updates/detect`: asks one provider now. Nothing is added by itself.
+pub fn plan_detect(req: http.Request, rid: str) -> Planned needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if keep_out(req) is .Some(no) { return .Refuse(no) }
+    let f = std.json.decode_bytes<ChangeForm>(req.body_bytes()) ?? return .Refuse(refuse("Invalid parameters"))
+    if f.id <= 0 { return .Refuse(refuse("invalid channel id")) }
+    let .Some(c) = Channel.find(f.id) else { return .Refuse(refuse("Channel not found")) }
+    let fetch = ModelFetch.of(c)
+    let call: Option<http.ClientRequest> = if lists_no_models(c.kind) { .None } else { fetch.call() }
+    match move call {
+        .Some(upstream) => .Send { flight: Flight.for_errand(Errand { step: .Models, fetch: .Some(fetch), watched: c.id }, rid), upstream },
+        .None => {
+            let why = "the models of this channel cannot be listed"
+            let _ = file_models(c.id, .Err(why.clone()), false)?
+            .Refuse(refuse(why))
+        },
+    }
+}
+
+/// The console's answer to a check of one channel.
+pub fn told_models(id: i64, told: Result<Vec<str>, str>) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = file_models(id, told, false)?
+    if told is .Err(why) { return refuse(why) }
+    let .Some(c) = Channel.find(id) else { return refuse("Channel not found") }
+    let w = Watch.read(c.settings)
+    ok_data("{\"channel_id\":$id,\"channel_name\":${jstr(c.name)},\"add_models\":${names(w.found)},\"remove_models\":${names(w.gone)},\"last_check_time\":${w.checked},\"auto_added_models\":0}")
+}
+
+/// What was changed, and what still waits.
+priv struct Changed { add: Vec<str>, remove: Vec<str>, more: Vec<str>, less: Vec<str>, models: str, settings: str }
+
+priv fn change_models(c: Channel, add: [str], ignore: [str], remove: [str]) -> Changed needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let w = Watch.read(c.settings)
+    let adding = names_within(add, w.found)
+    let ignoring = names_within(ignore, w.found)
+    let removing = names_without(names_within(remove, w.gone), adding)
+    let have = csv_names(c.models)
+    let next = names_without(both_names(have, adding), removing)
+    w.ignored = names_without(both_names(w.ignored, ignoring), adding)
+    w.found = names_without(w.found, both_names(adding, ignoring))
+    w.gone = names_without(w.gone, removing)
+    w.checked = now_s()
+    let models = std.text.join(next, ",")
+    keep_watch(c.id, w, if next == have { .None } else { .Some(models.clone()) })?
+    Changed { add: adding, remove: removing, more: w.found.clone(), less: w.gone.clone(), models, settings: w.text() }
+}
+
+/// `POST /api/channel/upstream_updates/apply`: only names that the last check found can be chosen.
+pub fn apply_models(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let f = std.json.decode_bytes<ChangeForm>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    if f.id <= 0 { return refuse("invalid channel id") }
+    let .Some(c) = Channel.find(f.id) else { return refuse("Channel not found") }
+    let skip = names_within(f.ignore_models ?? [], Watch.read(c.settings).found)
+    let d = change_models(c, f.add_models ?? [], f.ignore_models ?? [], f.remove_models ?? [])?
+    ok_data("{\"id\":${c.id},\"added_models\":${names(d.add)},\"removed_models\":${names(d.remove)},\"ignored_models\":${names(skip)},\"remaining_models\":${names(d.more)},\"remaining_remove_models\":${names(d.less)},\"models\":${jstr(d.models)},\"settings\":${jstr(d.settings)}}")
+}
+
+/// How many channels `apply_all` would change, for the audit log.
+pub fn waiting_channels() -> i64 needs { sql.Db } fails { sql.Error } {
+    let n: i64 = 0
+    for c in all_channels()? {
+        let w = Watch.read(c.settings)
+        if c.status == CHANNEL_ENABLED && w.on && !(w.found.is_empty() && w.gone.is_empty()) { n += 1 }
+    }
+    n
+}
+
+/// `POST /api/channel/upstream_updates/apply_all`: everything the last checks found.
+pub fn apply_all_models() -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let lines: Vec<str> = []
+    let added: u64 = 0
+    let removed: u64 = 0
+    for c in all_channels()? {
+        let w = Watch.read(c.settings)
+        if c.status != CHANNEL_ENABLED || !w.on || (w.found.is_empty() && w.gone.is_empty()) { continue }
+        let d = change_models(c, w.found, [], w.gone)?
+        added += d.add.len()
+        removed += d.remove.len()
+        lines.push("{\"channel_id\":${c.id},\"channel_name\":${jstr(c.name)},\"added_models\":${names(d.add)},\"removed_models\":${names(d.remove)},\"remaining_models\":${names(d.more)},\"remaining_remove_models\":${names(d.less)}}")
+    }
+    ok_data("{\"processed_channels\":${lines.len()},\"added_models\":$added,\"removed_models\":$removed,\"failed_channel_ids\":[],\"results\":${jlist(lines)}}")
+}
+
+/// `POST /api/channel/upstream_updates/detect_all`: queues a check of every watched channel.
+pub fn detect_all() -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let (c, new) = queue_chore("model_update", "{\"manual\":true}")?
+    if !new {
+        let why = "A model update task is already running or queued. Cannot start this manual task"
+        return json_reply(409, "{\"success\":false,\"message\":${jstr(why)},\"data\":{\"task_id\":${jstr(c.task_id)},\"status\":${jstr(c.status)},\"type\":\"model_update\"}}")
+    }
+    ok_data("{\"task_id\":${jstr(c.task_id)},\"status\":${jstr(c.status)}}")
+}
+
+// ── All channels ─────────────────────────────────────────────────────────────
+
+/// What a check of all channels has found so far.
+pub struct Survey {
+    /// Asked for by a person: channels checked just now are checked again, and nothing is added by itself.
+    pub manual: bool = false,
+    checked: i64 = 0, changed: i64 = 0, add: i64 = 0, remove: i64 = 0, auto: i64 = 0,
+    lost: Vec<i64> = [],
+    lines: Vec<str> = [],
+    new: Vec<str> = [],
+    old: Vec<str> = [],
+}
+
+/// Whether a check of all channels is due, going by the last one.
+pub fn check_is_due() -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    now_s() - (sql"SELECT coalesce(max(created_at), 0) FROM system_tasks WHERE type = 'model_update'".scalar<i64>()?) >= CHECK_EVERY
+}
+
+/// The channels a check asks.
+pub fn Survey.wants(s: Survey, c: Channel, now: i64) -> bool {
+    let w = Watch.read(c.settings)
+    c.status == CHANNEL_ENABLED && w.on && (s.manual || now - w.checked >= CHECK_GAP)
+}
+
+/// Files the answer of one channel.
+pub fn Survey.note(mut s: Survey, id: i64, told: Result<Vec<str>, str>) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    s.checked += 1
+    let auto = file_models(id, told, !s.manual)?
+    if told is .Err(_) { s.lost.push(id); return }
+    let .Some(c) = Channel.find(id) else { return }
+    let w = Watch.read(c.settings)
+    let add = w.found.len().to_i64() + auto
+    let remove = w.gone.len().to_i64()
+    s.add += add
+    s.remove += remove
+    s.auto += auto
+    if add > 0 || remove > 0 {
+        s.changed += 1
+        s.lines.push("- ${c.name} (+$add / -$remove)")
+    }
+    s.new = both_names(s.new, w.found)
+    s.old = both_names(s.old, w.gone)
+}
+
+/// The end of a check: its result for the list of tasks, after telling who wants to know.
+pub fn Survey.close(s: Survey) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let failed = s.lost.len().to_i64()
+    if s.changed > 0 || failed > 0 {
+        let now = now_s()
+        let last = option_value("kept.model_notice", "")
+        let mark = "|${s.changed}|$failed"
+        let at = std.num.parse_i64(last.replace(mark, "")) ?? 0
+        if !(last.ends_with(mark) && now - at < QUIET) {
+            set_option("kept.model_notice", "$now$mark")?
+            tell_watchers({ lang => (in_lang(lang, "Upstream model check notice", "上游模型巡检通知", "上游模型巡檢通知"), s.words(lang)) })?
+        }
+    }
+    "{\"checked_channels\":${s.checked},\"changed_channels\":${s.changed},\"detected_add_models\":${s.add},\"detected_remove_models\":${s.remove},\"failed_channels\":$failed,\"auto_added_models\":${s.auto}}"
+}
+
+/// The text of the notice, with a few names of each kind.
+priv fn Survey.words(s: Survey, l: str) -> str {
+    let failed = s.lost.len()
+    let out = in_lang(l,
+        "Upstream model check summary: ${s.checked} channels checked, ${s.changed} changed, ${s.add} models added, ${s.remove} models removed, ${s.auto} added automatically, $failed failed.",
+        "上游模型巡检摘要：检测渠道 ${s.checked} 个，发现变更 ${s.changed} 个，新增 ${s.add} 个，删除 ${s.remove} 个，自动同步新增 ${s.auto} 个，失败 $failed 个。",
+        "上游模型巡檢摘要：檢測管道 ${s.checked} 個，發現變更 ${s.changed} 個，新增 ${s.add} 個，刪除 ${s.remove} 個，自動同步新增 ${s.auto} 個，失敗 $failed 個。")
+    if !s.lines.is_empty() {
+        let all = s.lines.len()
+        let n = std.num.min(all, 8)
+        out.push("\n\n")
+        out.push(in_lang(l, "Changed channels (showing $n/$all):", "变更渠道明细（展示 $n/$all）：", "變更管道明細（顯示 $n/$all）："))
+        for i in 0..n { out.push("\n${s.lines[i]}") }
+        if all > n { out.push("\n- "); out.push(in_lang(l, "${all - n} more channels omitted", "其余 ${all - n} 个渠道已省略", "其餘 ${all - n} 個管道已省略")) }
+    }
+    let ids: Vec<str> = []
+    for id in s.lost { ids.push("$id") }
+    out.push(some_names(l, s.new, 12, "Added model examples", "新增模型示例", "新增模型範例"))
+    out.push(some_names(l, s.old, 12, "Removed model examples", "删除模型示例", "刪除模型範例"))
+    out.push(some_names(l, ids, 10, "Failed channel IDs", "失败渠道 ID", "失敗管道 ID"))
+    out
+}
+
+priv fn some_names(l: str, list: [str], most: u64, en: str, zh: str, tw: str) -> str {
+    if list.is_empty() { return "" }
+    let all = list.len()
+    let n = std.num.min(all, most)
+    let some = std.text.join(list[0..n].to_vec(), ", ")
+    let more = if all > n { in_lang(l, " (${all - n} more omitted)", "（其余 ${all - n} 个已省略）", "（其餘 ${all - n} 個已省略）") } else { "" }
+    "\n\n${in_lang(l, "$en (showing $n/$all): $some", "$zh（展示 $n/$all）：$some", "$tw（顯示 $n/$all）：$some")}$more"
+}
+
+test "changes of a provider's models" {
+    let map: Map<str, str> = Map.new()
+    map.insert("mine", "far")
+    let (add, gone) = model_changes(["a", "mine", "old"], ["a", "far", "b", "sora-1", "c"], ["regex:^sora-.*$$", "c", "regex:("], map)
+    assert add == ["b"]
+    assert gone == ["old"]
+    let w = Watch.read("{\"upstream_model_update_check_enabled\":true,\"upstream_model_update_ignored_models\":[\"x\"]}")
+    assert w.on && !w.sync && w.ignored == ["x"]
+    assert Watch.read("").text() == ""
+    assert Watch.edited("{\"upstream_model_update_auto_sync_enabled\":true}", w.text()) == ""
+}

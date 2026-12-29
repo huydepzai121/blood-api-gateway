@@ -9,6 +9,16 @@ priv const SORTS: [(str, str); 5] = [
 pub fn sort_key(sort: u32) -> str { SORTS[sort.to_u64()].0.clone() }
 
 pub fn draw_channels(s: State, mut v: web.View<Msg>) {
+    v.span { v =>
+        v.attr("id", GEAR_PICTURES)
+        v.attr("hidden", "")
+        v.attr("data-bw-hook", "pictures")
+    }
+    v.span { v =>
+        v.attr("id", FILE_SAVER)
+        v.attr("hidden", "")
+        v.attr("data-bw-hook", "save")
+    }
     box(mut v, "shrink-0 px-3 pt-3 pb-2.5 sm:px-4 sm:pt-5 sm:pb-3") { v =>
         box(mut v, TITLE_ROW) { v =>
             box(mut v, "min-w-0 flex-1") { v =>
@@ -60,14 +70,14 @@ pub fn draw_channels(s: State, mut v: web.View<Msg>) {
                         }
                     }
                     box(mut v, MODE_BOX) { v =>
-                        mode_switch("list-checks", "Batch Operations", mut v)
+                        mode_switch("list-checks", "Batch Operations", s.flock.batch, .Flock(.Batch), mut v)
                         v.div { v =>
                             v.class(MODE_SEPARATOR)
                             v.attr("role", "separator")
                             v.attr("data-slot", "separator")
                             v.attr("data-orientation", "vertical")
                         }
-                        mode_switch("tags", "Tag Mode", mut v)
+                        mode_switch("tags", "Tag Mode", s.flock.tags, .Flock(.Tags), mut v)
                     }
                     v.div { v =>
                         v.class(BUTTON_GROUP)
@@ -178,8 +188,19 @@ pub fn draw_channels(s: State, mut v: web.View<Msg>) {
                             no_channels(s, mut v)
                         } else {
                             box(mut v, "grid grid-cols-1 gap-3 sm:gap-4 lg:grid-cols-3") { v =>
-                                for c in s.channels {
-                                    channel_card(s, c, mut v)
+                                if s.flock.tags {
+                                    for f in s.flocks() {
+                                        flock_card(s, f, mut v)
+                                        if s.flock.open.contains(f.tag) {
+                                            for c in f.rows {
+                                                channel_card(s, c, mut v)
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    for c in s.channels {
+                                        channel_card(s, c, mut v)
+                                    }
                                 }
                             }
                         }
@@ -189,13 +210,16 @@ pub fn draw_channels(s: State, mut v: web.View<Msg>) {
         }
     }
     pager(s, mut v)
+    if s.flock.batch {
+        draw_flock_bar(s, mut v)
+    }
 }
 
 priv fn no_channels(s: State, mut v: web.View<Msg>) {
     list_note(s, "No Channels Found", "No channels available. Create your first channel to get started.", mut v)
 }
 
-priv fn mode_switch(icon_name: str, label: str, mut v: web.View<Msg>) {
+priv fn mode_switch(icon_name: str, label: str, on: bool, msg: Msg, mut v: web.View<Msg>) {
     box(mut v, MODE_ITEM) { v =>
         v.label { v =>
             v.class(MODE_LABEL)
@@ -207,16 +231,18 @@ priv fn mode_switch(icon_name: str, label: str, mut v: web.View<Msg>) {
             v.class(SWITCH)
             v.attr("type", "button")
             v.attr("role", "switch")
-            v.attr("aria-checked", "false")
+            v.attr("aria-checked", if on { "true" } else { "false" })
             v.attr("aria-label", label)
             v.attr("data-slot", "switch")
             v.attr("data-size", "sm")
-            v.attr("data-unchecked", "")
-            v.on_click(.Unavailable)
+            if on { v.attr("data-checked", "") }
+            if !on { v.attr("data-unchecked", "") }
+            v.on_click(msg)
             v.span { v =>
                 v.class(SWITCH_THUMB)
                 v.attr("data-slot", "switch-thumb")
-                v.attr("data-unchecked", "")
+                if on { v.attr("data-checked", "") }
+                if !on { v.attr("data-unchecked", "") }
             }
         }
     }
@@ -316,10 +342,16 @@ priv fn channel_tools(s: State, mut v: web.View<Msg>) {
 pub fn State.shown(s: State, name: str) -> str { if s.hide_names { "••••••" } else { name.clone() } }
 
 /// `120ms` or `1.2s`; blank when the channel was never tested.
-priv fn response_text(c: ChannelRow) -> str {
+pub fn response_text(c: ChannelRow) -> str {
     if c.response_time <= 0 { return "Not tested" }
     if c.response_time < 1000 { return "${c.response_time}ms" }
-    "${one_decimal(c.response_time.to_f64() / 1000.0)}s"
+    "${std.text.fmt_f64_fixed(c.response_time.to_f64() / 1000.0, 2)}s"
+}
+
+/// Green up to a second, amber up to two, red above that. `class` is one that writes in the muted colour.
+pub fn haste_class(class: str, ms: i64) -> str {
+    let ink = if ms <= 0 { "text-muted-foreground" } else if ms <= 1000 { "text-success" } else if ms <= 2000 { "text-warning" } else { "text-destructive" }
+    class.replace("text-muted-foreground", ink)
 }
 
 priv fn provider_badge(kind: i64, mut v: web.View<Msg>) {
@@ -344,6 +376,7 @@ priv fn channel_name(s: State, c: ChannelRow, mut v: web.View<Msg>) {
                 box(mut v, "block min-w-0 truncate max-w-full font-medium") { v =>
                     leaf(mut v, "div", "truncate", s.shown(c.name))
                 }
+                watch_badges(c, mut v)
             }
         }
     }
@@ -383,53 +416,80 @@ priv fn channel_power(c: ChannelRow, mut v: web.View<Msg>) {
     }
 }
 
-/// Priority (`first`) or weight with its minus and plus buttons.
-priv fn spinner(c: ChannelRow, first: bool, mut v: web.View<Msg>) {
+/// Priority (`first`) or weight with its minus and plus buttons. A click on the number lets it be typed.
+pub fn spinner(s: State, c: ChannelRow, first: bool, mut v: web.View<Msg>) {
     let n = if first { c.priority } else { c.weight }
-    let floor = !first && n <= 0
+    let floor = n <= if first { -999 } else { 0 }
+    let writes = s.flock.writing == c.id && s.flock.first == first
     box(mut v, "inline-flex items-center") { v =>
-        box(mut v, SPINNER) { v =>
+        box(mut v, if writes { "$SPINNER bg-muted/60 ring-primary/30 ring-1" } else { SPINNER.clone() }) { v =>
             v.button { v =>
                 v.class(if floor { SPINNER_LESS_OFF } else { SPINNER_LESS })
                 v.attr("type", "button")
+                v.attr("tabindex", "-1")
                 v.attr("aria-label", "Decrement")
                 v.disabled(floor)
-                v.on_click(.ChannelStep(c.id, first, n - 1))
+                v.on_click(.Flock(.Step(c.id, first, n - 1)))
                 icon(mut v, "minus", "24", "size-3")
             }
-            v.button { v =>
-                v.class(SPINNER_VALUE)
-                v.attr("type", "button")
-                v.attr("data-slot", "numeric-spinner-value")
-                v.attr("title", "$n")
-                v.on_click(.OpenSheet(.Channel(c.id)))
-                v.text("$n")
+            if writes {
+                v.input { v =>
+                    v.class("h-7 w-10 bg-transparent text-center font-mono text-sm outline-none")
+                    v.attr("id", "spinner-input")
+                    v.attr("type", "text")
+                    v.attr("autocomplete", "off")
+                    v.attr("data-slot", "numeric-spinner-value")
+                    v.attr("aria-label", if first { "Priority" } else { "Weight" })
+                    v.prop_str("value", s.flock.number)
+                    v.on_input(.Type(.Flock(.Number)))
+                    v.on_change(.Flock(.Written))
+                    v.on_blur(.Flock(.Written))
+                }
+            } else {
+                v.button { v =>
+                    v.class(SPINNER_VALUE)
+                    v.attr("type", "button")
+                    v.attr("data-slot", "numeric-spinner-value")
+                    v.attr("title", "$n")
+                    v.on_click(.Flock(.Write(c.id, first)))
+                    v.text("$n")
+                }
             }
             v.button { v =>
                 v.class(SPINNER_MORE)
                 v.attr("type", "button")
+                v.attr("tabindex", "-1")
                 v.attr("aria-label", "Increment")
-                v.on_click(.ChannelStep(c.id, first, n + 1))
+                v.on_click(.Flock(.Step(c.id, first, n + 1)))
                 icon(mut v, "plus", "24", "size-3")
             }
         }
     }
 }
 
-priv fn channel_groups(c: ChannelRow, mut v: web.View<Msg>) {
+pub fn channel_groups(c: ChannelRow, mut v: web.View<Msg>) {
     for g in words(c.group) {
-        badge(GROUP_BADGE, g, mut v)
+        badge(group_ink(GROUP_BADGE, g), group_label(g), mut v)
     }
 }
 
 priv fn channel_card(s: State, c: ChannelRow, mut v: web.View<Msg>) {
+    let marked = s.flock.picked.contains(c.id)
     v.div { v =>
         v.class(if c.status == 1 { CHANNEL_CARD } else { CHANNEL_CARD_OFF })
         v.key("channel-${c.id}")
         v.attr("data-slot", "data-table-card")
-        box(mut v, "flex min-w-0 flex-col gap-3") { v =>
+        v.attr("data-state", if marked { "selected" } else { "" })
+        v.div { v =>
+            v.class("flex min-w-0 flex-col gap-3")
+            v.attr("data-state", if marked { "selected" } else { "" })
             box(mut v, "flex items-center justify-between gap-2") { v =>
                 box(mut v, "flex min-w-0 flex-1 items-center gap-2") { v =>
+                    if s.flock.batch {
+                        span(mut v, "shrink-0") { v =>
+                            mark_box(if marked { 2 } else { 0 }, "Select row", .Flock(.Pick(c.id)), mut v)
+                        }
+                    }
                     box(mut v, "min-w-0 overflow-hidden") { v =>
                         provider_badge(c.kind, mut v)
                     }
@@ -466,11 +526,11 @@ priv fn channel_card(s: State, c: ChannelRow, mut v: web.View<Msg>) {
                 }
                 box(mut v, "flex min-w-0 flex-col gap-1") { v =>
                     leaf(mut v, "span", "text-muted-foreground text-[11px] font-medium select-none", "Priority")
-                    spinner(c, true, mut v)
+                    spinner(s, c, true, mut v)
                 }
                 box(mut v, "flex min-w-0 flex-col gap-1") { v =>
                     leaf(mut v, "span", "text-muted-foreground text-[11px] font-medium select-none", "Weight")
-                    spinner(c, false, mut v)
+                    spinner(s, c, false, mut v)
                 }
                 v.el("dl") { v =>
                     v.class("col-span-3 grid grid-cols-subgrid gap-y-1")
@@ -480,7 +540,11 @@ priv fn channel_card(s: State, c: ChannelRow, mut v: web.View<Msg>) {
                             v.class(BALANCE_DD)
                             box(mut v, "-ml-1.5 flex items-center gap-1") { v =>
                                 badge(BALANCE_USED, s.bare_quota(c.used_quota), mut v)
-                                badge(BALANCE_LEFT, trim_decimal(c.balance * s.site.purse().rate, 2), mut v)
+                                if c.kind == 62 || c.kind == 63 {
+                                    engine_button(c, mut v)
+                                } else {
+                                    badge(BALANCE_LEFT, trim_decimal(c.balance * s.site.purse().rate, 2), mut v)
+                                }
                             }
                         }
                     }
@@ -488,7 +552,7 @@ priv fn channel_card(s: State, c: ChannelRow, mut v: web.View<Msg>) {
                         leaf(mut v, "dt", "text-muted-foreground text-[11px] font-medium select-none", "Response")
                         v.el("dd") { v =>
                             v.class(RESPONSE_DD)
-                            badge(RESPONSE_TEXT, response_text(c), mut v)
+                            badge(haste_class(RESPONSE_TEXT, c.response_time), response_text(c), mut v)
                         }
                     }
                     box(mut v, "row-span-2 grid min-w-0 grid-rows-subgrid") { v =>
@@ -510,7 +574,16 @@ priv fn channel_card(s: State, c: ChannelRow, mut v: web.View<Msg>) {
 }
 
 priv fn tested(s: State, c: ChannelRow, mut v: web.View<Msg>) {
-    leaf(mut v, "span", "text-muted-foreground text-xs", if c.test_time > 0 { ago(s, c.test_time) } else { "-" })
+    if c.test_time > 0 {
+        v.span { v =>
+            v.class(TESTED_AGO)
+            v.attr("data-slot", "tooltip-trigger")
+            v.attr("title", clock_text(s, c.test_time, "%Y-%m-%d %H:%M:%S"))
+            leaf(mut v, "span", "min-w-0 truncate leading-normal", ago(s, c.test_time))
+        }
+    } else {
+        leaf(mut v, "span", "text-muted-foreground text-xs", "-")
+    }
 }
 
 priv fn channel_th(s: State, name: str, mut v: web.View<Msg>) {
@@ -530,7 +603,7 @@ priv const CHANNEL_WIDTHS: [(str, i64); 12] = [
 ]
 
 priv fn channel_table_width(s: State) -> i64 {
-    let n: i64 = 0
+    let n: i64 = if s.flock.batch { 40 } else { 0 }
     for (name, w) in CHANNEL_WIDTHS { if !s.hides_column("channel", name) { n += w } }
     n
 }
@@ -541,6 +614,11 @@ priv fn channel_table(s: State, mut v: web.View<Msg>) {
         v.attr("data-slot", "table")
         v.attr("style", "min-width: max(100%, ${channel_table_width(s)}px); table-layout: auto; width: 100%;")
         v.el("colgroup") { v =>
+            if s.flock.batch {
+                v.el("col") { v =>
+                    v.attr("style", "width: 40px;")
+                }
+            }
             for (name, w) in CHANNEL_WIDTHS {
                 if !s.hides_column("channel", name) {
                     v.el("col") { v =>
@@ -558,6 +636,14 @@ priv fn channel_table(s: State, mut v: web.View<Msg>) {
             v.tr { v =>
                 v.class(HEAD_ROW)
                 v.attr("data-slot", "table-row")
+                if s.flock.batch {
+                    let n = s.marked_here()
+                    v.th { v =>
+                        v.class(TH)
+                        v.attr("data-slot", "table-head")
+                        mark_box(if n == 0 { 0 } else if n == s.channels.len() { 2 } else { 1 }, "Select all", .Flock(.PickAll), mut v)
+                    }
+                }
                 for (name, _) in CHANNEL_WIDTHS {
                     if !s.hides_column("channel", name) {
                         channel_th(s, name, mut v)
@@ -576,48 +662,101 @@ priv fn channel_table(s: State, mut v: web.View<Msg>) {
             if s.channels.is_empty() {
                 table_note(s, "No Channels Found", "No channels available. Create your first channel to get started.", mut v)
             }
-            for c in s.channels {
-                v.tr { v =>
-                    v.class(if c.status == 1 { HEAD_ROW } else { ROW_OFF })
-                    v.key("channel-${c.id}")
-                    v.attr("data-slot", "table-row")
-                    for (name, _) in CHANNEL_WIDTHS {
-                        if !s.hides_column("channel", name) {
-                            v.td { v =>
-                                v.class(TD)
-                                v.attr("data-slot", "table-cell")
-                                channel_cell(s, c, name, mut v)
-                            }
-                        }
-                    }
-                    v.td { v =>
-                        v.class(TD_ACTIONS)
-                        v.attr("data-slot", "table-cell")
-                        box(mut v, "-ml-1.5 flex items-center gap-1") { v =>
-                            v.button { v =>
-                                v.class(ROW_ICON)
-                                v.attr("type", "button")
-                                v.attr("data-slot", "tooltip-trigger")
-                                v.attr("aria-label", "Edit")
-                                v.attr("title", "Edit")
-                                v.on_click(.OpenSheet(.Channel(c.id)))
-                                icon(mut v, "pencil", "24", "size-4")
-                            }
-                            v.button { v =>
-                                v.class(ROW_ICON)
-                                v.attr("type", "button")
-                                v.attr("data-slot", "tooltip-trigger")
-                                v.disabled(s.testing > 0)
-                                v.attr("aria-label", "Test Connection")
-                                v.attr("title", "Test Connection")
-                                v.on_click(.TestChannel(c.id))
-                                icon(mut v, "gauge", "24", "size-4")
-                            }
-                            channel_power(c, mut v)
+            if s.flock.tags {
+                for f in s.flocks() {
+                    flock_line(s, f, mut v)
+                    if s.flock.open.contains(f.tag) {
+                        for c in f.rows {
+                            channel_line(s, c, mut v)
                         }
                     }
                 }
+            } else {
+                for c in s.channels {
+                    channel_line(s, c, mut v)
+                }
             }
+        }
+    }
+}
+
+priv fn channel_line(s: State, c: ChannelRow, mut v: web.View<Msg>) {
+    let marked = s.flock.picked.contains(c.id)
+    v.tr { v =>
+        v.class(if c.status == 1 { HEAD_ROW } else { ROW_OFF })
+        v.key("channel-${c.id}")
+        v.attr("data-slot", "table-row")
+        v.attr("data-state", if marked { "selected" } else { "" })
+        if s.flock.batch {
+            v.td { v =>
+                v.class(TD)
+                v.attr("data-slot", "table-cell")
+                mark_box(if marked { 2 } else { 0 }, "Select row", .Flock(.Pick(c.id)), mut v)
+            }
+        }
+        for (name, _) in CHANNEL_WIDTHS {
+            if !s.hides_column("channel", name) {
+                v.td { v =>
+                    v.class(TD)
+                    v.attr("data-slot", "table-cell")
+                    channel_cell(s, c, name, mut v)
+                }
+            }
+        }
+        v.td { v =>
+            v.class(TD_ACTIONS)
+            v.attr("data-slot", "table-cell")
+            box(mut v, "-ml-1.5 flex items-center gap-1") { v =>
+                v.button { v =>
+                    v.class(ROW_ICON)
+                    v.attr("type", "button")
+                    v.attr("data-slot", "tooltip-trigger")
+                    v.attr("aria-label", "Edit")
+                    v.attr("title", "Edit")
+                    v.on_click(.OpenSheet(.Channel(c.id)))
+                    icon(mut v, "pencil", "24", "size-4")
+                }
+                v.button { v =>
+                    v.class(ROW_ICON)
+                    v.attr("type", "button")
+                    v.attr("data-slot", "tooltip-trigger")
+                    v.disabled(s.testing > 0)
+                    v.attr("aria-label", "Test Connection")
+                    v.attr("title", "Test Connection")
+                    v.on_click(.TestChannel(c.id))
+                    icon(mut v, "gauge", "24", "size-4")
+                }
+                channel_power(c, mut v)
+            }
+        }
+    }
+}
+
+priv fn flock_line(s: State, f: Flock, mut v: web.View<Msg>) {
+    let t = f.total()
+    v.tr { v =>
+        v.class(if t.status == 1 { HEAD_ROW } else { ROW_OFF })
+        v.key("tag-${f.tag}")
+        v.attr("data-slot", "table-row")
+        if s.flock.batch {
+            v.td { v =>
+                v.class(TD)
+                v.attr("data-slot", "table-cell")
+            }
+        }
+        for (name, _) in CHANNEL_WIDTHS {
+            if !s.hides_column("channel", name) {
+                v.td { v =>
+                    v.class(TD)
+                    v.attr("data-slot", "table-cell")
+                    flock_cell(s, f, t, name, mut v)
+                }
+            }
+        }
+        v.td { v =>
+            v.class(TD_ACTIONS)
+            v.attr("data-slot", "table-cell")
+            flock_tools(f, mut v)
         }
     }
 }
@@ -630,10 +769,10 @@ priv fn channel_cell(s: State, c: ChannelRow, name: str, mut v: web.View<Msg>) {
         "Models" => channel_models(c, mut v),
         "Groups" => channel_group_cell(c, mut v),
         "Tag" => channel_tag(c, mut v),
-        "Priority" => spinner(c, true, mut v),
-        "Weight" => spinner(c, false, mut v),
+        "Priority" => spinner(s, c, true, mut v),
+        "Weight" => spinner(s, c, false, mut v),
         "Used / Remaining" => channel_money(s, c, mut v),
-        "Response" => badge(BADGE_MUTED, response_text(c), mut v),
+        "Response" => badge(haste_class(BADGE_MUTED, c.response_time), response_text(c), mut v),
         "Last Tested" => tested(s, c, mut v),
         _ => leaf(mut v, "span", "text-muted-foreground inline-block font-mono tabular-nums", "${c.id}"),
     }
@@ -647,7 +786,7 @@ priv fn channel_state(c: ChannelRow, mut v: web.View<Msg>) {
     }
 }
 
-priv fn channel_group_cell(c: ChannelRow, mut v: web.View<Msg>) {
+pub fn channel_group_cell(c: ChannelRow, mut v: web.View<Msg>) {
     box(mut v, "-ml-1.5 max-w-full") { v =>
         box(mut v, "flex max-w-full min-w-0 items-center gap-1 overflow-hidden") { v =>
             channel_groups(c, mut v)
@@ -659,7 +798,7 @@ priv fn channel_models(c: ChannelRow, mut v: web.View<Msg>) {
     let all = words(c.models)
     box(mut v, "-ml-1.5 flex max-w-full min-w-0 items-center gap-1 overflow-hidden") { v =>
         for i in 0..std.num.min(all.len(), 2u64) {
-            badge(BADGE_MUTED, all[i], mut v)
+            badge(BADGE_MUTED.replace("text-muted-foreground", tint(all[i])), all[i], mut v)
         }
         if all.len() > 2 {
             badge(BADGE_MUTED, "+${all.len() - 2}", mut v)
@@ -672,14 +811,29 @@ priv fn channel_tag(c: ChannelRow, mut v: web.View<Msg>) {
     if tag.is_empty() {
         leaf(mut v, "span", "text-muted-foreground text-xs", "-")
     } else {
-        badge(BADGE_MUTED, tag, mut v)
+        badge(BADGE_MUTED.replace("text-muted-foreground", tint(tag)), tag, mut v)
+    }
+}
+
+priv fn engine_button(c: ChannelRow, mut v: web.View<Msg>) {
+    v.button { v =>
+        v.class(ENGINE_BTN)
+        v.attr("type", "button")
+        v.attr("aria-haspopup", "dialog")
+        v.attr("data-slot", "button")
+        v.on_click(.Desk(.Look(c.id)))
+        badge(ENGINE_BADGE, if c.kind == 63 { "SGLang status" } else { "vLLM status" }, mut v)
     }
 }
 
 priv fn channel_money(s: State, c: ChannelRow, mut v: web.View<Msg>) {
     box(mut v, "-ml-1.5 flex items-center gap-1") { v =>
         badge(USED_BADGE, "${s.quota(c.used_quota)}${if s.shows_tokens() { " Tokens" } else { "" }}", mut v)
-        badge(LEFT_BADGE, "${s.credit(c.balance, 2)}${if s.shows_tokens() { " Tokens" } else { "" }}", mut v)
+        if c.kind == 62 || c.kind == 63 {
+            engine_button(c, mut v)
+        } else {
+            badge(LEFT_BADGE, "${s.credit(c.balance, 2)}${if s.shows_tokens() { " Tokens" } else { "" }}", mut v)
+        }
     }
 }
 
@@ -726,7 +880,11 @@ pub fn draw_channel_menu(s: State, id: i64, mut v: web.View<Msg>) {
             menu_item(.Desk(.Test(id)), "Test Connection", "plug-zap", MENU_ITEM, mut v)
             menu_item(.Desk(.Balance(id)), "Query Balance", "dollar-sign", MENU_ITEM, mut v)
             menu_item(.Desk(.Fetch(id)), "Fetch Models", "download", MENU_ITEM, mut v)
-            menu_item(.Unavailable, "Upstream Updates", "refresh-cw", MENU_ITEM, mut v)
+            for c in s.channels {
+                if c.id == id && lists_models(c.kind) {
+                    menu_item(.Watch(.Look(id)), "Upstream Updates", "refresh-cw", MENU_ITEM, mut v)
+                }
+            }
             menu_line(mut v)
             menu_item(.Desk(.Copy(id)), "Copy Channel", "copy", MENU_ITEM, mut v)
             menu_line(mut v)

@@ -2,14 +2,14 @@
 namespace server
 
 @derive(sql.Row)
-priv struct Model {
-    id: i64, model_name: str, description: str, icon: str, tags: str, vendor_id: i64, endpoints: str, status: i64,
-    sync_official: i64, created_time: i64, updated_time: i64, name_rule: i64,
+pub struct Model {
+    pub id: i64, pub model_name: str, pub description: str, pub icon: str, pub tags: str, pub vendor_id: i64, pub endpoints: str, pub status: i64,
+    pub sync_official: i64, pub created_time: i64, pub updated_time: i64, pub name_rule: i64,
 }
 
 @derive(sql.Row)
-priv struct Vendor {
-    id: i64, name: str, description: str, icon: str, status: i64, created_time: i64, updated_time: i64, model_count: i64,
+pub struct Vendor {
+    pub id: i64, pub name: str, pub description: str, pub icon: str, pub status: i64, pub created_time: i64, pub updated_time: i64, pub model_count: i64,
 }
 
 @derive(std.Json)
@@ -73,9 +73,9 @@ priv fn entry_for(all: [Model], name: str) -> Option<u64> {
 }
 
 /// What the channels serve, read once for a whole page.
-priv struct Served { channels: Vec<Channel>, names: Vec<str> }
+pub struct Served { pub channels: Vec<Channel>, pub names: Vec<str> }
 
-priv fn split_names(text: str) -> Vec<str> {
+pub fn split_names(text: str) -> Vec<str> {
     let out: Vec<str> = []
     for part in text.split(",") {
         let t = part.trim()
@@ -84,7 +84,7 @@ priv fn split_names(text: str) -> Vec<str> {
     out
 }
 
-priv fn served() -> Served needs { sql.Db } fails { sql.Error } {
+pub fn served() -> Served needs { sql.Db } fails { sql.Error } {
     let channels = all_channels()?
     let names: Vec<str> = []
     for c in channels { for n in split_names(c.models) { if !names.contains(n) { names.push(n.clone()) } } }
@@ -146,15 +146,22 @@ priv fn price_json(name: str) -> str needs { sql.Db } {
     "{\"per_call\":$call,\"input\":${jnum(input)},\"output\":${jnum(input * p.completion)},\"cache_read\":${jnum(input * p.cache)},\"cache_write\":${jnum(input * p.write)},\"own\":$own}"
 }
 
-@derive(sql.Row)
-priv struct PriceRow { per_call: f64, input: f64, completion: f64, cache: f64, cache_write: f64 }
+/// A price set here. A ratio below 0 was left open, so the usual one counts.
+@derive(sql.Row, Copy)
+pub struct PriceRow { pub per_call: f64, pub input: f64, pub completion: f64, pub cache: f64, pub cache_write: f64 }
 
-priv fn own_price(name: str) -> Option<PriceRow> needs { sql.Db } {
+pub fn own_price(name: str) -> Option<PriceRow> needs { sql.Db } {
     sql"SELECT per_call, input, completion, cache, cache_write FROM model_prices WHERE model_name = $name".query_opt<PriceRow>() ?? .None
 }
 
 priv fn price_as_named(name: str) -> Option<Price> needs { sql.Db } {
-    if own_price(name) is .Some(r) { return .Some(Price { per_call: r.per_call, model: r.input, completion: r.completion, cache: r.cache, write: r.cache_write }) }
+    if own_price(name) is .Some(r) {
+        let (out, cache, write) = usual_ratios(name)
+        return .Some(Price {
+            per_call: r.per_call, model: std.num.max(r.input, 0.0), completion: if r.completion < 0.0 { out } else { r.completion },
+            cache: if r.cache < 0.0 { cache } else { r.cache }, write: if r.cache_write < 0.0 { write } else { r.cache_write },
+        })
+    }
     price_of(name)
 }
 
@@ -166,7 +173,7 @@ pub fn price_in_force(name: str) -> Option<Price> needs { sql.Db } {
     if base == name { .None } else { price_as_named(base) }
 }
 
-priv fn all_models() -> Vec<Model> needs { sql.Db } fails { sql.Error } {
+pub fn all_models() -> Vec<Model> needs { sql.Db } fails { sql.Error } {
     sql"SELECT ${sql.unsafe_raw(MODEL_COLUMNS)} FROM models ORDER BY id DESC".query_as<Model>()?
 }
 
@@ -305,6 +312,10 @@ pub fn save_price(req: http.Request) -> http.Response needs { sql.Db } fails { s
 
 priv fn Vendor.json(v: Vendor) -> str {
     "{\"model_count\":${v.model_count},\"id\":${v.id},\"name\":${jstr(v.name)},\"description\":${jstr(v.description)},\"icon\":${jstr(v.icon)},\"status\":${v.status},\"created_time\":${v.created_time},\"updated_time\":${v.updated_time}}"
+}
+
+pub fn all_vendors() -> Vec<Vendor> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${sql.unsafe_raw(VENDOR_COLUMNS)} FROM vendors ORDER BY id".query_as<Vendor>()?
 }
 
 pub fn list_vendors(query: str) -> http.Response needs { sql.Db } fails { sql.Error } {

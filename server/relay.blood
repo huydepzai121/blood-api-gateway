@@ -59,6 +59,91 @@ pub struct Flight {
     hops: i64 = 0,
     /// What was set aside to pay for it.
     hold: Hold = Hold {},
+    /// The plugins of request processing, why one of them stopped the request, and the headers they set.
+    sieves: Sieves = Sieves {},
+    stop: Option<Stopped> = .None,
+    heads: Vec<HeadSet> = [],
+    /// Whether the reply was read as a whole already, and goes out as it is.
+    ready: bool = false,
+}
+
+/// What the original calls the format of a request.
+priv fn format_name(path: str, way: Speech) -> str {
+    match way { .Claude => "claude", .Gemini => "gemini", .OpenAi => match path { "/v1/responses" => "openai_responses", "/v1/embeddings" => "embedding", _ => "openai" } }
+}
+
+/// What the plugins are told about this request on its way to channel `c`.
+priv fn Flight.sift(f: Flight, c: Channel, model: str, stage: str, format: str, body: str) -> Sift needs { sql.Db } {
+    Sift {
+        stage: stage.clone(), format: format.clone(), path: f.path.clone(), model: f.model.clone(), upstream: model.clone(), base: base_model(f.model), group: f.group.clone(),
+        user_id: f.token.user_id, username: f.username.clone(), token_id: f.token.id, token_name: if f.token.id > 0 { f.token.name.clone() } else { "" },
+        channel_id: c.id, channel_kind: c.kind, bound: bound_sieves(c.setting), attempt: f.tried.len().to_i64(), body: body.clone(),
+    }
+}
+
+/// Lets the plugins at the body that is about to go to channel `c`.
+priv fn Flight.sifted(mut f: Flight, c: Channel, model: str, to: Speech, text: str) -> Result<str, str> needs { sql.Db, std.sys.Clock } {
+    f.heads = []
+    if f.sieves.all.is_empty() { return .Ok(text.clone()) }
+    let ask = f.sift(c, model, "ingress", format_name(if to == f.way { f.path } else { "" }, to), text)
+    ask.late = true
+    for stage in ["ingress", "outbound", "egress"] {
+        ask.stage = stage.clone()
+        if stage != "ingress" { ask.late = false }
+        let got = f.sieves.run(ask)
+        if got.stop is .Some(x) { return .Err(f.halt(x)) }
+        ask.body = got.body.clone()
+        ask.heads = got.heads
+    }
+    for h in ask.heads { f.heads.push(h.same()) }
+    .Ok(ask.body.clone())
+}
+
+priv fn Flight.halt(mut f: Flight, x: Stopped) -> str {
+    f.stop = .Some(Stopped { by: x.by.clone(), code: x.code.clone(), message: x.message.clone(), failed: x.failed, detail: x.detail.clone() })
+    x.told(false)
+}
+
+/// How hard the plugins want the model to think, or "".
+priv fn Flight.new_effort(mut f: Flight, c: Channel, model: str) -> Result<str, str> needs { sql.Db, std.sys.Clock } {
+    if f.sieves.all.is_empty() { return .Ok("") }
+    let format = format_name(f.path, f.way)
+    let ask = f.sift(c, model, "request", format, std.text.from_utf8_lossy(f.body))
+    if f.sieves.in_scope(ask).is_empty() { return .Ok("") }
+    let named = match named_intent(f.model) { .Some((_, i)) => i.as_effort().word().clone(), .None => "" }
+    ask.effort = if named.is_empty() { effort_asked(format, ask.body) } else { named }
+    ask.summary = summary_of(ask.body, ask.effort)
+    let got = f.sieves.run(ask)
+    if got.stop is .Some(x) { return .Err(f.halt(x)) }
+    .Ok(got.effort.clone())
+}
+
+/// Lets the plugins that read replies listen to the one of channel `c`.
+priv fn Flight.lend_ear(mut f: Flight, c: Channel) needs { sql.Db } {
+    if f.sieves.all.is_empty() { return }
+    f.sieves.close_ear()
+    let chat = !(f.way is .OpenAi) || f.path == "/v1/chat/completions" || f.path == "/v1/responses"
+    if !chat { return }
+    let ask = f.sift(c, mapped_model(c, f.model), "reply", format_name(f.path, f.way), "")
+    let _ = f.sieves.listen(ask, f.stream)
+}
+
+/// Reads a whole reply before the caller gets any of it. Answers with the status and the body to send.
+pub fn Flight.hear_all(mut f: Flight, body: [u8], now_ns: u64) -> (u16, str) needs { sql.Db } {
+    let said = std.bytes.Bytes.new()
+    f.status = 200
+    f.pass_chunk(body, true, now_ns, mut said)
+    f.ready = true
+    let ask = Sift { format: "", path: "", model: "", base: "", group: "", user_id: 0, username: "", body: "" }
+    let text = std.text.from_utf8_lossy(said.view_of())
+    match f.sieves.hear_whole(ask, text) {
+        .Some(t) => (200, t),
+        .None => {
+            let answer: (u16, str) = (500, "")
+            if f.sieves.ear is .Some(e) { if e.stop is .Some(x) { answer = (x.status(), x.answer(f.way, true, f.request_id)) } }
+            answer
+        }
+    }
 }
 
 /// A flight that carries an errand.
@@ -78,7 +163,7 @@ pub fn Flight.for_file(what: Through, request_id: str) -> Flight needs { std.sys
 }
 
 /// The call to channel `c`, or why it cannot be made.
-priv fn Flight.call_to(f: Flight, c: Channel) -> Result<http.ClientRequest, str> needs { sql.Db } {
+priv fn Flight.call_to(mut f: Flight, c: Channel) -> Result<http.ClientRequest, str> needs { sql.Db, std.sys.Clock } {
     let origin = c.origin()
     if origin.is_empty() { return .Err("Channel #${c.id} has no base URL") }
     let .Some(to) = c.speech() else { return .Err("Channels of this type are not supported yet") }
@@ -89,6 +174,7 @@ priv fn Flight.call_to(f: Flight, c: Channel) -> Result<http.ClientRequest, str>
     manner.router = c.kind == OPENROUTER
     // The name that the caller used counts, too, when the channel knows the model by another one.
     if !manner.think.is_strong() && model != f.model { if named_intent(f.model) is .Some((_, i)) { manner.think = i } }
+    match f.new_effort(c, model) { .Err(why) => return .Err(why), .Ok(word) => if effort_of(word) is .Some(e) && !word.is_empty() { manner.think = from_effort(e); manner.think.named = true } }
     if to is .OpenAi && f.way is .OpenAi {
         let text = if as_sent {
             std.text.from_utf8_lossy(f.body)
@@ -97,6 +183,7 @@ priv fn Flight.call_to(f: Flight, c: Channel) -> Result<http.ClientRequest, str>
         } else {
             rewrite_body(f.body, model, f.stream && f.path.ends_with("/completions"), f.token.id == 0) ?? return .Err(BAD_BODY)
         }
+        let text = match f.sifted(c, manner.model, to, text) { .Ok(t) => t, .Err(why) => return .Err(why) }
         let call = post_json(c.address(f.path, manner.model), text).with_bearer(c.key) ?? return .Err(wrong_key)
         return .Ok(call)
     }
@@ -104,6 +191,7 @@ priv fn Flight.call_to(f: Flight, c: Channel) -> Result<http.ClientRequest, str>
         // Only Gemini's embeddings can be asked for in OpenAI's words.
         let version = picked(setting("gemini.version_settings"), model, "v1beta")
         let text = match embed_request(f.body, model) ?? return .Err(BAD_BODY) { .Ok(t) => t, .Err(why) => return .Err(why) }
+        let text = match f.sifted(c, model, to, text) { .Ok(t) => t, .Err(why) => return .Err(why) }
         let call = post_json("$origin/$version/models/$model:batchEmbedContents", text).with_header("x-goog-api-key", c.key) ?? return .Err(wrong_key)
         return .Ok(call)
     }
@@ -121,6 +209,7 @@ priv fn Flight.call_to(f: Flight, c: Channel) -> Result<http.ClientRequest, str>
     } else {
         named_gemini(f.body, manner) ?? return .Err(BAD_BODY)
     }
+    let text = match f.sifted(c, manner.model, to, text) { .Ok(t) => t, .Err(why) => return .Err(why) }
     match to {
         .OpenAi => {
             let call = post_json(c.address("/v1/chat/completions", manner.model), text).with_bearer(c.key) ?? return .Err(wrong_key)
@@ -353,7 +442,7 @@ priv fn wants_usage(root: std.json.Cursor) -> bool {
 pub fn Flight.may_go_on(f: Flight) -> bool { (f.tries > 0 && !f.rest.is_empty()) || !f.later.is_empty() }
 
 /// Picks the next channel and makes its call; the error tells why the last one tried was unusable.
-pub fn Flight.next_call(mut f: Flight, roll: u64) -> Result<http.ClientRequest, str> needs { sql.Db } {
+pub fn Flight.next_call(mut f: Flight, roll: u64) -> Result<http.ClientRequest, str> needs { sql.Db, std.sys.Clock } {
     let why = "No channel left to ask"
     while true {
         if f.tries <= 0 || f.rest.is_empty() {
@@ -368,12 +457,16 @@ pub fn Flight.next_call(mut f: Flight, roll: u64) -> Result<http.ClientRequest, 
         let c = f.rest.remove(choose(f.rest, roll)) catch { _ => return .Err(why) }
         match f.call_to(c) {
             .Ok(call) => {
+                let call = call
+                for h in f.heads { if h.gone { call.headers.remove(h.name) } else { let _ = try call.headers.set(h.name, h.value) } }
+                f.lend_ear(c)
                 f.channel_id = c.id
                 f.heard = c.speech() ?? .OpenAi
                 f.tried.push(c.id)
                 return .Ok(call)
             },
-            .Err(e) => why = e,
+            // What a plugin stopped is not for another channel to answer.
+            .Err(e) => if f.stop.is_some() { return .Err(e) } else { why = e },
         }
     }
     .Err(why)
@@ -606,7 +699,18 @@ pub fn plan_relay(req: http.Request, asked_path: str, request_id: str) -> Planne
     if price.is_none() && option_value("SelfUseModeEnabled", "false") != "true" && !user.wishes().accept_unset_model_ratio_model {
         return .Refuse(relay_refusal(way, 500, "model_price_error", "Model $model has no price. Turn on self-use mode or set one.", request_id))
     }
-    let prompt_guess = guess_prompt(body)
+    let sieves = live_sieves()?
+    let kept = body.to_vec()
+    if !sieves.all.is_empty() {
+        let ask = Sift { stage: "ingress", format: format_name(path, way), path: path.clone(), model: model.clone(), base: base_model(model), group: group.clone(), user_id: user.id, username: user.username.clone(), token_id: token.id, token_name: if token.id > 0 { token.name.clone() } else { "" }, body: std.text.from_utf8_lossy(body) }
+        let got = sieves.run(ask)
+        if got.stop is .Some(x) {
+            note_stop(x, sieves, token, user.username, model, group, path, stream, request_id)?
+            return .Refuse(json_reply(x.status(), x.answer(way, false, request_id)))
+        }
+        kept = std.bytes.of_str(got.body).clone()
+    }
+    let prompt_guess = guess_prompt(kept)
     let guess = estimate(price ?? UNKNOWN_PRICE, factor_for(user.grp, group), prompt_guess)
     let free = guess == 0 && !setting_on("quota_setting.enable_free_model_pre_consume")
     let hold = match set_aside(user, token, guess, free, request_id)? {
@@ -618,17 +722,29 @@ pub fn plan_relay(req: http.Request, asked_path: str, request_id: str) -> Planne
         stream, started_ns: std.sys.Clock.now(),
         prompt_guess, token, hold, way, heard: way, beta: req.header("anthropic-beta") ?? "",
         voice: Voice { way, stream, model: model.clone(), created: now_s(), id: "chatcmpl-$request_id", tell_usage: wants_usage(root) },
-        body: body.to_vec(), rest: options, later, tries: 1 + setting_int("RetryTimes"), retry_on: setting("AutomaticRetryStatusCodes"), session: tie.key.clone(),
+        sieves, body: kept, rest: options, later, tries: 1 + setting_int("RetryTimes"), retry_on: setting("AutomaticRetryStatusCodes"), session: tie.key.clone(),
     }
     match flight.next_call(std.rand.below(1_000_000_007) ?? 0) {
         .Ok(upstream) => .Send { flight, upstream },
         .Err(why) => {
             let at = now_s()
             let _ = sql.tx_write<i64>({ mut tx: sql.Tx => flight.hold.settle(mut tx, flight.token.user_id, flight.token.id, 0, flight.request_id, at)? })?
+            if flight.stop is .Some(x) {
+                note_stop(x, flight.sieves, flight.token, flight.username, flight.model, flight.group, flight.path, flight.stream, request_id)?
+                return .Refuse(json_reply(x.status(), x.answer(way, false, request_id)))
+            }
             let theirs = is_callers(why)
             .Refuse(relay_refusal(way, if theirs { 400 } else { 500 }, if theirs { "invalid_request" } else { "channel_error" }, why, request_id))
         },
     }
+}
+
+/// Writes down a request that a plugin stopped before it was sent.
+priv fn note_stop(x: Stopped, s: Sieves, token: Token, username: str, model: str, group: str, path: str, stream: bool, request_id: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let (admin, own) = s.log_fields()
+    let other = "{\"admin_info\":{\"use_channel\":[]$admin},$own\"request_path\":${jstr(path)}}"
+    let content = "status_code=${x.status()}, ${x.told(false)}"
+    let _ = sql"INSERT INTO logs(user_id, created_at, type, content, username, token_name, model_name, quota, prompt_tokens, completion_tokens, use_time, is_stream, channel_id, token_id, \"group\", request_id, other) VALUES(${token.user_id}, ${now_s()}, $LOG_ERROR, $content, $username, ${token.name}, $model, 0, 0, 0, 0, $stream, 0, ${token.id}, $group, $request_id, $other)".exec()?
 }
 
 /// `GET /api/channel/test/:id?model=`: asks the channel for a few tokens. The answer is written once
@@ -714,7 +830,7 @@ pub fn Channel.clone_row(c: Channel) -> Channel {
         models: c.models.clone(), grp: c.grp.clone(), used_quota: c.used_quota, model_mapping: c.model_mapping.clone(),
         priority: c.priority, auto_ban: c.auto_ban, tag: c.tag.clone(), remark: c.remark.clone(),
         test_model: c.test_model.clone(), openai_organization: c.openai_organization.clone(),
-        balance: c.balance, balance_updated_time: c.balance_updated_time, balance_error: c.balance_error.clone(), plugin: c.plugin.clone(),
+        balance: c.balance, balance_updated_time: c.balance_updated_time, balance_error: c.balance_error.clone(), settings: c.settings.clone(), setting: c.setting.clone(), plugin: c.plugin.clone(),
     }
 }
 
@@ -753,6 +869,14 @@ priv fn ends_event(chunk: [u8]) -> bool {
 
 /// Handles one upstream chunk: passes it on, translated if need be, and notes the usage as it goes by.
 pub fn Flight.take_chunk(mut f: Flight, chunk: [u8], done: bool, now_ns: u64, mut out: std.bytes.Bytes) {
+    if f.ready { out.push_bytes(chunk); return }
+    if !f.stream || f.status != 200 || f.sieves.ear.is_none() || (!done && chunk == std.bytes.of_str(PING)) { f.pass_chunk(chunk, done, now_ns, mut out); return }
+    let said = std.bytes.Bytes.new()
+    f.pass_chunk(chunk, done, now_ns, mut said)
+    f.sieves.hear_stream(said.view_of(), done, f.way, f.request_id, mut out)
+}
+
+priv fn Flight.pass_chunk(mut f: Flight, chunk: [u8], done: bool, now_ns: u64, mut out: std.bytes.Bytes) {
     if f.through.is_some() { out.push_bytes(chunk); return }
     if !done && chunk == std.bytes.of_str(PING) {
         // Our own (see `PipeLane.Retry`), or the upstream's; neither says anything.
@@ -877,7 +1001,8 @@ pub fn settle(f: Flight) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let kind = if ok { LOG_CONSUME } else { LOG_ERROR }
     let frt: i64 = if f.stream && f.first_ns > 0 { ((f.first_ns - f.started_ns) / 1_000_000).to_i64() } else { -1000 }
     let talk = if f.heard == f.way { "[${jstr(f.way.label())}]" } else { "[${jstr(f.way.label())},${jstr(f.heard.label())}]" }
-    let head = "{\"admin_info\":{\"usage_billing_path\":\"${if silent { "local" } else { "upstream" }}\",\"use_channel\":${f.tried_json()}},\"request_conversion\":$talk,${if f.heard is .Claude { "\"claude\":true," } else { "" }}"
+    let (admin, own) = f.sieves.log_fields()
+    let head = "{\"admin_info\":{\"usage_billing_path\":\"${if silent { "local" } else { "upstream" }}\",\"use_channel\":${f.tried_json()}$admin},$own\"request_conversion\":$talk,${if f.heard is .Claude { "\"claude\":true," } else { "" }}"
     let tail = "\"cache_ratio\":${jnum(price.cache)},\"cache_tokens\":${usage.cached},\"completion_ratio\":${jnum(price.completion)},\"frt\":$frt,\"group_ratio\":${jnum(factor)},\"model_price\":${jnum(price.per_call)},\"model_ratio\":${jnum(price.model)},\"request_path\":${jstr(f.path)},\"user_group_ratio\":${jnum(special ?? -1.0)}${cache_facts(usage, price, f.heard)}}"
     let content = if ok { "" } else { "The upstream answered with status ${f.status}" }
     let at = now_s()

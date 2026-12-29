@@ -172,7 +172,7 @@ pub struct Chore {
 }
 
 @derive(std.Json)
-pub struct ChoreAsk { pub mode: str = "", pub notify: bool = false, pub target_timestamp: i64 = 0 }
+pub struct ChoreAsk { pub mode: str = "", pub notify: bool = false, pub manual: bool = false, pub target_timestamp: i64 = 0 }
 
 @derive(std.Json)
 priv struct ChoreState { total: i64 = 0, processed: i64 = 0 }

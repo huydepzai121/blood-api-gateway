@@ -41,6 +41,7 @@ priv const TIMER_CLEAN: u32 = 800000003
 priv const TIMER_NODES: u32 = 800010000
 priv const TIMER_TASKS: u32 = 800020000
 priv const TIMER_WEIGH: u32 = 800030000
+priv const TIMER_ENGINE: u32 = 800070000
 priv const STORE_LANG: u32 = 12
 priv const STORE_THEME: u32 = 15
 priv const STORE_FOLD: u32 = 32
@@ -48,6 +49,7 @@ priv const STORE_FOLD: u32 = 32
 priv const STORE_DRESS: u32 = 40
 priv const STORE_COLUMNS: u32 = 33
 priv const STORE_GEARS: u32 = 34
+priv const STORE_FLOCK: u32 = 35
 priv const COLUMNS_KEY: str = "blood:columns-off"
 priv const FOLD_KEY: str = "sidebar_state"
 priv const MEDIA_DARK: u32 = 16
@@ -137,7 +139,6 @@ pub enum Ask {
     DropKey
     SaveChannel(i64)
     ChannelStatus(i64)
-    ChannelStep
     DropChannel
     TestChannel
     /// A model of the test dialog, by its place, and the number of the dialog.
@@ -146,6 +147,7 @@ pub enum Ask {
     TestAll
     WeighAll
     WeighTask
+    Engine(u32)
     Weigh
     CopyChannel
     /// `true` for the open form.
@@ -190,6 +192,16 @@ pub enum Ask {
     /// About deployments.
     Rig(RigAsk)
     Gear(GearAsk)
+    Flock(FlockAsk)
+    Watch(WatchAsk)
+    Sync(SyncAsk)
+    Realm(RealmAsk)
+    Sieve(SieveAsk)
+    /// WeChat: signing in, and linking the account.
+    WechatIn
+    WechatBind
+    /// The start of a proof with a linked account.
+    ProveState
     /// The shops in Waffo Pancake, and a new shop with a product.
     Shops
     NewShop
@@ -251,6 +263,10 @@ pub struct Call {
 priv fn is_list(ask: Ask) -> bool {
     match ask {
         .CleanTask | .Nodes | .ActiveTasks | .TaskHistory | .LinkModels | .Catalog | .HealthAll | .Ranks | .HealthOne | .Keys | .Channels | .Logs | .Audit | .Drawings | .Works | .Found | .Person | .Stat | .Users | .Groups | .Codes | .Plans | .Subs | .Offers | .OwnSubs | .Me | .Sessions | .Orders | .Quote(_) | .Usage | .Models | .Vendors | .Options | .Uptime | .PageText => true,
+        .Sync(a) => a == SyncAsk.Prices || a == SyncAsk.Facts || a == SyncAsk.Sources,
+        .Sieve(a) => a == SieveAsk.List || a == SieveAsk.Plugins || a == SieveAsk.Offers || a == SieveAsk.Try || a == SieveAsk.Dry,
+        .Realm(a) => a == RealmAsk.List || a == RealmAsk.Own || a == RealmAsk.Ties || a == RealmAsk.Person || a == RealmAsk.Find,
+        .Flock(a) => a == FlockAsk.Models || a == FlockAsk.Known,
         .Rig(a) => a != RigAsk.Save && a != RigAsk.Drop,
         .Gear(a) => match a { .Option | .List | .Detail | .Versions | .Other | .Markets | .Offers | .Code | .Offer => true, _ => false },
         _ => false,
@@ -327,6 +343,7 @@ pub fn init(mut s: State, mut cmds: web.Cmds<Msg>) {
     cmds.storage_get(STORE_FOLD, FOLD_KEY)
     cmds.storage_get(STORE_COLUMNS, COLUMNS_KEY)
     cmds.storage_get(STORE_GEARS, "task-plugins-view-mode")
+    cmds.storage_get(STORE_FLOCK, "enable-tag-mode")
     cmds.clock(CLOCK_ID)
     cmds.storage_get(STORE_PREFS, PREFS_KEY)
     cmds.storage_get(STORE_LANG, LANG_KEY)
@@ -367,6 +384,7 @@ priv fn visit(mut s: State, to: Route, mut cmds: web.Cmds<Msg>) {
         if to_works { s.works = WorkBook {} }
         s.rigs = RigDesk { trusted: s.rigs.trusted }
         s.gears = GearDesk { table: s.gears.table }
+        s.flock = FlockDesk { tags: s.flock.tags }
     }
     s.route = next
     s.menu = .None
@@ -493,7 +511,13 @@ priv fn enter_with(mut s: State, i: u32, mut cmds: web.Cmds<Msg>) {
         cmds.replace_state(s.path())
         return
     }
-    send(mut s, .Entered, "GET", "/api/oauth/${SERVICES[i.to_u64()].0}?$answer", "", mut cmds)
+    let slug = s.service_slug(i)
+    send(mut s, .Entered, "GET", "/api/oauth/$slug?$answer", "", mut cmds)
+}
+
+/// What is wrong with a code from WeChat, or "".
+priv fn wechat_wrong(code: str) -> str {
+    if code.trim().is_empty() { "Enter the verification code" } else if code.trim().len() > 128 { "Invalid verification code" } else { "" }
 }
 
 /// Runs the one-second timer while something counts down.
@@ -666,7 +690,7 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
             let group = if s.desk.group.is_empty() { "" } else { "&group=${web.percent_encode(s.desk.group)}" }
             send(
                 mut s, .Channels, "GET",
-                "$path?$page&keyword=$word&model=$model$status$kind$group&sort_by=${sort_key(s.sort)}&sort_order=$dir", "", mut cmds,
+                "$path?$page&keyword=$word&model=$model$status$kind$group&sort_by=${sort_key(s.sort)}&sort_order=$dir${if s.flock.tags { "&tag_mode=true" } else { "" }}", "", mut cmds,
             )
         }
         .Logs => {
@@ -733,6 +757,7 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
         }
         .Settings(n) => {
             let items = settings_items(SECTIONS[n.to_u64()].path)
+            if SECTIONS[n.to_u64()].path == "auth/custom-oauth" { load_realms(mut s, mut cmds) }
             if SECTIONS[n.to_u64()].path == "operations/logs" {
                 s.clean_at = s.now - 30 * 86_400
                 s.clean_task = .None
@@ -751,8 +776,8 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
             s.option_saved = []
             s.option_rows = []
             s.agree = false
+            s.loading = !keys.is_empty()
             if !keys.is_empty() {
-                s.loading = true
                 if keys.contains("payment_setting.compliance_confirmed") { keys = "$keys,payment_setting.compliance_confirmed_at,payment_setting.compliance_confirmed_by" }
                 send(mut s, .Options, "GET", "/api/option/?keys=$keys", "", mut cmds)
             }
@@ -772,6 +797,7 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
         }
         .Deployments => load_rigs(mut s, mut cmds),
         .Plugins => load_gears(mut s, mut cmds),
+        .Sieves => load_sieves(mut s, mut cmds),
         .DashUsers => load_usage(mut s, "/api/data/users", s.now - s.dash.rank_days * DAY, s.now, "", mut cmds),
         .Profile => {
             send(mut s, .Me, "GET", "/api/user/self", "", mut cmds)
@@ -790,6 +816,7 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
         }
         .Security => {
             send(mut s, .Me, "GET", "/api/user/self", "", mut cmds)
+            if !s.site.custom_oauth_providers.is_empty() { send(mut s, .Realm(.Own), "GET", "/api/user/oauth/bindings", "", mut cmds) }
             send(mut s, .Sessions, "GET", "/api/user/sessions", "", mut cmds)
             send(mut s, .StepStatus, "GET", "/api/user/2fa/status", "", mut cmds)
             send(mut s, .PassStatus, "GET", "/api/user/passkey", "", mut cmds)
@@ -1033,7 +1060,13 @@ priv fn chat_news(mut s: State, name: str, data: str, mut cmds: web.Cmds<Msg>) -
         "linked" => {
             // The query a service sent back to the window that was opened.
             let got = std.json.decode<LinkAnswer>(data) ?? LinkAnswer {}
-            send(mut s, .Linked, "GET", "/api/oauth/${SERVICES[s.binding.service.to_u64()].0}?${got.query}", "", mut cmds)
+            if s.dialog == Dialog.Verify {
+                let helper = s.helper.clone()
+                send(mut s, .Proved, "GET", "/api/oauth/$helper?${got.query}", "", mut cmds)
+                return true
+            }
+            let slug = s.service_slug(s.binding.service)
+            send(mut s, .Linked, "GET", "/api/oauth/$slug?${got.query}", "", mut cmds)
         }
         "unlinked" => {
             s.busy = false
@@ -1042,7 +1075,7 @@ priv fn chat_news(mut s: State, name: str, data: str, mut cmds: web.Cmds<Msg>) -
                 "late" => "OAuth authorization timed out. Please try again.",
                 _ => "OAuth authorization was cancelled.",
             }
-            toast(mut s, false, why, mut cmds)
+            if s.dialog == Dialog.Verify { s.proof_problem = why.clone() } else { toast(mut s, false, why, mut cmds) }
         }
         "end" => {
             if !s.play.busy { return false }
@@ -1222,10 +1255,10 @@ pub fn State.field_text(s: State, field: Field) -> str {
         .ChannelModels => s.channel_form.typing.clone(),
         .ChannelPriority => s.channel_form.priority.clone(),
         .ChannelWeight => s.channel_form.weight.clone(),
-        .ChannelMapping => s.channel_form.mapping.clone(),
         .ChannelTestModel => s.channel_form.test_model.clone(),
         .ChannelTag => s.channel_form.tag.clone(),
         .ChannelRemark => s.channel_form.remark.clone(),
+        .ChannelIgnored => s.channel_form.ignored.clone(),
         .ProviderSearch => s.provider_word.clone(),
         .FilterKeyName => s.key_name.clone(),
         .FilterKeyText => s.key_text.clone(),
@@ -1302,6 +1335,11 @@ pub fn State.field_text(s: State, field: Field) -> str {
         .GateFind => s.gates.find.clone(),
         .RigWord => s.rigs.word.clone(),
         .Gear(f) => s.gears.typed(f),
+        .Flock(f) => s.flock.typed(f),
+        .Sync(f) => s.sync_text(f),
+        .Realm(f) => s.realm_text(f),
+        .Sieve(f) => s.sieve_text(f),
+        .WechatCode => s.wechat.clone(),
         .RigPart(n) => s.rigs.part(n.to_u64()),
         .GatePart(n) => s.gates.part(n.to_u64()),
         .OptionCell(row, col) => s.option_rows[row][col].clone(),
@@ -1453,6 +1491,14 @@ priv fn typed(mut s: State, field: Field, move text: str, mut cmds: web.Cmds<Msg
             cmds.timeout(TIMER_SEARCH, 500)
         }
         .Gear(f) => gear_typed(mut s, f, text),
+        .Flock(f) => flock_typed(mut s, f, text, mut cmds),
+        .Sync(f) => sync_typed(mut s, f, text),
+        .Realm(f) => realm_typed(mut s, f, text),
+        .Sieve(f) => sieve_typed(mut s, f, text, mut cmds),
+        .WechatCode => {
+            s.wechat = text
+            if !s.wechat_problem.is_empty() { s.wechat_problem = wechat_wrong(s.wechat) }
+        }
         .RigPart(n) => rig_typed(mut s, n.to_u64(), text, mut cmds),
         .GatePart(n) => if n.to_u64() < s.gates.parts.len() { s.gates.parts[n.to_u64()] = text },
         .KeyName => {
@@ -1489,10 +1535,10 @@ priv fn typed(mut s: State, field: Field, move text: str, mut cmds: web.Cmds<Msg
         }
         .ChannelPriority => s.channel_form.priority = text,
         .ChannelWeight => s.channel_form.weight = text,
-        .ChannelMapping => s.channel_form.mapping = text,
         .ChannelTestModel => s.channel_form.test_model = text,
         .ChannelTag => s.channel_form.tag = text,
         .ChannelRemark => s.channel_form.remark = text,
+        .ChannelIgnored => s.channel_form.ignored = text,
         .ProviderSearch => s.provider_word = text,
         .FilterKeyName => {
             s.key_name = text
@@ -1817,6 +1863,7 @@ priv fn State.key_status_of(s: State, id: i64) -> i64 {
 // ── Channels ─────────────────────────────────────────────────────────────────
 
 priv fn channel_form_of(c: ChannelRow) -> ChannelForm {
+    let w = watch_note(c.settings)
     ChannelForm {
         kind: c.kind,
         name: c.name.clone(),
@@ -1831,7 +1878,10 @@ priv fn channel_form_of(c: ChannelRow) -> ChannelForm {
         tag: (c.tag ?? "").clone(),
         remark: (c.remark ?? "").clone(),
         auto_ban: (c.auto_ban ?? 1) != 0,
+        setting: (c.setting ?? "").clone(),
+        sieves: bag(c.setting ?? "").texts("request_plugins"),
         status: c.status,
+        watched: w.on, synced: w.sync, ignored: joined(w.ignored, ","), checked: w.checked, found: w.found.clone(),
     }
 }
 
@@ -1847,6 +1897,13 @@ priv fn open_tool(mut s: State, id: i64, to: Dialog, mut cmds: web.Cmds<Msg>) ->
         }
     }
     false
+}
+
+priv fn look_at_engine(mut s: State, mut cmds: web.Cmds<Msg>) {
+    s.engine.busy = true
+    s.engine.turn = (s.engine.turn + 1) % 10_000
+    let kind = if s.desk.of.kind == 63 { "sglang" } else { "vllm" }
+    send(mut s, .Engine(s.engine.turn), "GET", "/api/channel/${s.desk.of.id}/$kind/status", "", mut cmds)
 }
 
 priv fn fetch_models(mut s: State, mut cmds: web.Cmds<Msg>) {
@@ -1964,6 +2021,20 @@ priv fn use_tool(mut s: State, tool: Tool, mut cmds: web.Cmds<Msg>) -> bool {
         .Weigh => if !s.desk.weighing {
             s.desk.weighing = true
             send(mut s, .Weigh, "GET", "/api/channel/update_balance/${s.desk.of.id}", "", mut cmds)
+        },
+        .Look(id) => {
+            if !open_tool(mut s, id, .EngineLook, mut cmds) { return false }
+            s.engine = EngineDesk { turn: s.engine.turn }
+            look_at_engine(mut s, mut cmds)
+        }
+        .LookAgain => if !s.engine.busy { look_at_engine(mut s, mut cmds) },
+        .LookAuto => {
+            s.engine.auto = !s.engine.auto
+            if s.engine.auto && !s.engine.busy { cmds.timeout(TIMER_ENGINE + s.engine.turn, 5000) }
+        }
+        .LookSave => if s.engine.shot is .Some(shot) {
+            let kind = if s.desk.of.kind == 63 { "sglang" } else { "vllm" }
+            cmds.port(FILE_SAVER, "$kind-${s.desk.of.id}-${shot.sampled_at}.json\n${pretty_json(s.engine.text)}")
         },
         .Copy(id) => {
             let _ = open_tool(mut s, id, .CopyChannel, mut cmds)
@@ -2136,11 +2207,22 @@ priv fn save_channel(mut s: State, mut cmds: web.Cmds<Msg>) {
         return
     }
     let mapping = s.channel_form.mapping.trim()
-    if !mapping.is_empty() && !(try std.json.decode<std.json.Value>(mapping)).is_ok() {
+    let problem = map_problem(mapping)
+    if !problem.is_empty() {
         s.channel_form.tab = 1
-        toast(mut s, false, "Model mapping must be valid JSON", mut cmds)
+        toast(mut s, false, problem, mut cmds)
         return
     }
+    if !s.flock.asked && !s.map_missing().is_empty() {
+        let same = false
+        for c in s.channels { if c.id == id { same = words(c.models) == s.channel_form.models && (c.model_mapping ?? "").trim() == mapping } }
+        if !same {
+            s.dialog = .MapMissing
+            cmds.focus_sel("[role=alertdialog]")
+            return
+        }
+    }
+    s.flock.asked = false
     s.busy = true
     let f = s.channel_form
     let fields: Vec<(str, str)> = [
@@ -2149,8 +2231,9 @@ priv fn save_channel(mut s: State, mut cmds: web.Cmds<Msg>) {
         ("priority", "${std.num.parse_i64(f.priority.trim()) ?? 0}"), ("weight", "${std.num.max(std.num.parse_i64(f.weight.trim()) ?? 0, 0)}"),
         ("model_mapping", json_text(mapping)), ("test_model", json_text(f.test_model.trim())), ("tag", json_text(f.tag.trim())),
         ("remark", json_text(f.remark.trim())), ("openai_organization", json_text(f.org.trim())),
-        ("auto_ban", if f.auto_ban { "1" } else { "0" }),
+        ("auto_ban", if f.auto_ban { "1" } else { "0" }), ("settings", json_text(watch_settings(f))),
     ]
+    if bag(f.setting).texts("request_plugins") != f.sieves { fields.push(("setting", json_text(bound_setting(f)))) }
     if !f.key.trim().is_empty() { fields.push(("key", json_text(f.key.trim()))) }
     if id == 0 {
         let body = "{\"mode\":\"single\",\"channel\":${json_object(fields)}}"
@@ -2226,7 +2309,7 @@ priv fn offer_ways(mut s: State, methods: Vec<ProofWay>) {
     s.way = .Shut
     s.ways = []
     for m in methods {
-        let way = match m.method { "2fa" => Way.Code, "passkey" => Way.Passkey, "password" => Way.Password, _ => continue }
+        let way = match m.method { "2fa" => Way.Code, "passkey" => Way.Passkey, "password" => Way.Password, "oauth" => Way.Linked, _ => continue }
         s.ways.push((way, m.available))
         if m.available && s.way == Way.Shut { s.way = way }
         if m.reason is .Some(why) { s.proof_problem = why.clone() }
@@ -2318,7 +2401,10 @@ priv fn proof_scope(s: State) -> (str, str) {
         .ResetStep(id) => ("admin.user.2fa.disable", "{\"user_id\":$id}"),
         .AddAdmin => ("admin.user.create", "{\"role\":$ROLE_ADMIN}"),
         .BindEmail => ("account.binding.bind", "{\"provider\":\"email\",\"email\":${json_text(s.binding.email)}}"),
-        .Bind(i) => ("account.binding.bind", "{\"provider\":\"${SERVICES[i.to_u64()].0}\"}"),
+        .Bind(i) => ("account.binding.bind", "{\"provider\":${json_text(s.service_slug(i))}}"),
+        .BindWechat => ("account.binding.bind", "{\"provider\":\"wechat\",\"code\":${json_text(s.wechat.trim())}}"),
+        .Unlink(id) => ("account.binding.unbind", "{\"provider_id\":$id}"),
+        .Untie(user, what) => ("admin.user.binding.clear", if what < 0 { "{\"user_id\":$user,\"binding_type\":\"${TIE_KINDS[(-1 - what).to_u64()].0}\"}" } else { "{\"user_id\":$user,\"provider_id\":$what}" }),
         .StepOn => ("2fa.setup", "{}"),
         .StepCodes => ("2fa.backup_codes.regenerate", "{}"),
         .StepOff => ("2fa.disable", "{}"),
@@ -2392,8 +2478,23 @@ priv fn proved(mut s: State, mut cmds: web.Cmds<Msg>) {
             send(mut s, .BindMail, "POST", "/api/oauth/email/bind/start", "{\"email\":${json_text(s.binding.email)}}", mut cmds)
         }
         .Bind(i) => {
-            let body = "{\"provider\":\"${SERVICES[i.to_u64()].0}\",\"intent\":\"bind\"}"
+            let body = "{\"provider\":${json_text(s.service_slug(i))},\"intent\":\"bind\"}"
             send(mut s, .LinkService(i), "POST", "/api/oauth/state", body, mut cmds)
+        }
+        .BindWechat => {
+            s.dialog = .WechatBind
+            s.busy = true
+            send(mut s, .WechatBind, "POST", "/api/oauth/wechat/bind", "{\"code\":${json_text(s.wechat.trim())}}", mut cmds)
+        }
+        .Unlink(id) => send(mut s, .Realm(.Unlink), "POST", "/api/user/oauth/bindings/$id/unbind", "", mut cmds),
+        .Untie(user, what) => {
+            s.dialog = .Ties(user)
+            s.ties.waits = 1
+            if what < 0 {
+                send(mut s, .Realm(.Untie), "POST", "/api/user/$user/bindings/${TIE_KINDS[(-1 - what).to_u64()].0}/clear", "", mut cmds)
+            } else {
+                send(mut s, .Realm(.Untie), "POST", "/api/user/$user/oauth/bindings/$what/unbind", "", mut cmds)
+            }
         }
     }
 }
@@ -3025,6 +3126,9 @@ priv fn menu_selector(m: Menu, s_mobile: bool) -> str {
         .SquareSort => "#menu-square-sort",
         .SquareHead => "#menu-square-head",
         .PageSize => "#menu-page-size",
+        .Sync(m) => sync_selector(m),
+        .Realm(m) => realm_selector(m),
+        .Sieve(m) => sieve_selector(m),
         .KeyRow(id) => "#menu-key-$id",
         .SideChat => "#menu-side-chat",
         .CcModel(i) => "#menu-cc-$i",
@@ -3102,6 +3206,12 @@ priv fn menu_selector(m: Menu, s_mobile: bool) -> str {
         .RigBox => "#menu-rig-box",
         .RigStream => "#menu-rig-stream",
         .GearRow(i) => "#menu-gear-$i",
+        .FlockRow(id) => "#menu-flock-$id",
+        .FlockKnown => "#menu-flock-known",
+        .FlockGroups => "#menu-flock-groups",
+        .MapCell(id, left) => if left { "#map-from-$id" } else { "#map-to-$id" },
+        .MapRule => "#menu-map-rule",
+        .MapHelp => "#menu-map-help",
         .GearHelp => "#menu-gear-help",
         .GearOrder(n) => "#menu-gear-order-$n",
         .GearAgainst => "#menu-gear-against",
@@ -3511,8 +3621,14 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
         }
         .UseService(i) => {
             if s.busy || s.door.leaving != 99 || must_agree(mut s, mut cmds) { return true }
+            if i == WECHAT {
+                s.wechat = ""
+                s.dialog = .WechatIn
+                cmds.focus_sel("#wechat-code")
+                return true
+            }
             s.door.leaving = i
-            let body = json_object([("provider", json_text(SERVICES[i.to_u64()].0)), ("intent", "\"login\""), ("aff", json_text(s.came_by))])
+            let body = json_object([("provider", json_text(s.service_slug(i))), ("intent", "\"login\""), ("aff", json_text(s.came_by))])
             send(mut s, .Service(i), "POST", "/api/oauth/state", body, mut cmds)
         }
         .OpenBindEmail => {
@@ -3520,6 +3636,36 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             s.busy = false
             s.dialog = .BindEmail
             cmds.focus_sel("#bind-email")
+        }
+        .OpenWechat => {
+            s.wechat = ""
+            s.wechat_problem = ""
+            s.busy = false
+            s.dialog = .WechatBind
+            cmds.focus_sel("#wechat-code")
+        }
+        .SendWechat => {
+            cmds.prevent_default()
+            if s.busy { return false }
+            if s.dialog == Dialog.WechatIn {
+                if s.wechat.trim().is_empty() { return false }
+                s.busy = true
+                let code = web.percent_encode(s.wechat)
+                send(mut s, .WechatIn, "GET", "/api/oauth/wechat?code=$code", "", mut cmds)
+            } else {
+                s.wechat_problem = wechat_wrong(s.wechat)
+                if s.wechat_problem.is_empty() { ask_proof(mut s, .BindWechat, mut cmds) } else { cmds.focus_sel("#wechat-code") }
+            }
+        }
+        .ProveWith(n) => {
+            if s.busy || n >= s.helpers.len() { return false }
+            s.busy = true
+            s.proof_problem = ""
+            s.helper = s.helpers[n].slug.clone()
+            // Opened by the click itself, or a browser would block it.
+            cmds.port(LINK_OPENER, "{\"link\":{\"hold\":true}}")
+            let (scope, context) = proof_scope(s)
+            send(mut s, .ProveState, "POST", "/api/oauth/state", json_object([("provider", json_text(s.helper)), ("intent", "\"verify\""), ("scope", json_text(scope)), ("context", context)]), mut cmds)
         }
         .SubmitBindEmail => {
             cmds.prevent_default()
@@ -3535,7 +3681,7 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             s.dialog = .None
             s.busy = true
             let i = s.binding.service
-            cmds.port(LINK_OPENER, "{\"link\":{\"url\":${json_text(s.service_url(i, s.binding.state))},\"state\":${json_text(s.binding.state)}}}")
+            cmds.port(LINK_OPENER, "{\"link\":{\"url\":${json_text(if s.binding.visit.is_empty() { s.service_url(i, s.binding.state) } else { s.binding.visit })},\"state\":${json_text(s.binding.state)}}}")
         }
         .OptionTab(n) => {
             s.option_tab = n
@@ -3601,6 +3747,18 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
         .GateJson => s.gates.json = !s.gates.json,
         .Rig(act) => rig_act(mut s, act, mut cmds),
         .Gear(act) => gear_act(mut s, act, mut cmds),
+        .Flock(act) => flock_act(mut s, act, mut cmds),
+        .Watch(act) => watch_act(mut s, act, mut cmds),
+        .Sync(act) => sync_act(mut s, act, mut cmds),
+        .Realm(act) => realm_act(mut s, act, mut cmds),
+        .Sieve(act) => {
+            if act == SieveAct.NameKey {
+                let k = web.KeyEvent.parse(ev.value)
+                if k.key != "Enter" && k.key != "Escape" { return false }
+                cmds.prevent_default()
+            }
+            sieve_act(mut s, act, mut cmds)
+        }
         .PancakeMake(sure) => {
             if s.gates.making || s.gates.looking || !s.pancake_ready() { return false }
             let back = s.gate("WaffoPancakeReturnURL").trim().clone()
@@ -3769,15 +3927,6 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             for c in s.channels { if c.id == id && c.status == 1 { to = 2 } }
             send(mut s, .ChannelStatus(to), "POST", "/api/channel/$id/status", "{\"status\":$to}", mut cmds)
         }
-        .ChannelStep(id, first, n) => {
-            for i in 0..s.channels.len() {
-                if s.channels[i].id == id {
-                    if first { s.channels[i].priority = n } else { s.channels[i].weight = n }
-                }
-            }
-            let name = if first { "priority" } else { "weight" }
-            send(mut s, .ChannelStep, "PUT", "/api/channel/", "{\"id\":$id,\"$name\":$n}", mut cmds)
-        }
         .ChannelTable(on) => s.channel_table = on,
         .DropModel(i) => {
             if i < s.channel_form.models.len() { let _ = s.channel_form.models.remove(i) catch { _ => return false } }
@@ -3792,6 +3941,7 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             s.drop_price = false
             s.menu = .None
             s.dialog = d
+            if d is .LogDetails(i) && i < s.logs.len() { show_worked_pictures(s, bag(s.logs[i].other).raw("request_plugins"), mut cmds) }
             if d is .DrawingImage(_) {
                 s.works.good = []
                 s.works.bad = []
@@ -3801,9 +3951,23 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                 let ways = s.wallet.shop_ways()
                 s.plans.way = if ways.is_empty() { 0 } else { ways[0] }
             }
+            if d is .Ties(_) {
+                s.ties.all = false
+                s.ties.links = []
+                s.ties.user = User {}
+                load_ties(mut s, mut cmds)
+            }
             cmds.focus_sel("#confirm-delete, #confirm-ask, #buy-balance")
         }
         .CloseDialog => {
+            if sync_step_back(mut s) { return true }
+            if s.dialog is .Ties(_) && s.ties.asking >= 0 { s.ties.asking = -1; return true }
+            if s.dialog == Dialog.Realm && s.busy { return true }
+            if s.dialog == Dialog.Sieve && s.sieves.keeping { return true }
+            if s.dialog == Dialog.Watch {
+                if s.busy { return true }
+                if s.watch.asking { s.watch.asking = false; return true }
+            }
             if s.desk.trial.why.is_some() || s.desk.trial.asking {
                 s.desk.trial.why = .None
                 s.desk.trial.asking = false
@@ -3811,6 +3975,7 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                 return true
             }
             if s.dialog == Dialog.TestModels { leave_tests(mut s) }
+            leave_names(mut s)
             if s.dialog == Dialog.Orders && s.wallet.finishing != 0 {
                 s.wallet.finishing = 0
                 s.busy = false
@@ -3822,10 +3987,13 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                 cmds.port(PASS_DEVICE, "{\"stop\":true}")
                 s.pass.errand = .None
             }
+            if s.dialog == Dialog.Verify && s.way == Way.Linked { cmds.port(LINK_OPENER, "{\"link\":{\"drop\":true}}") }
             // Giving up the identity check leads back to the address.
             let from = if s.dialog == Dialog.Verify { s.proof } else { Proof.None }
             s.dialog = match from {
                 .BindEmail => .BindEmail,
+                .BindWechat => .WechatBind,
+                .Untie(id, _) => .Ties(id),
                 .StepCodes => .StepCodes,
                 .StepOff => .StepOff,
                 .ResetStep(id) => .ResetStep(id),
@@ -3868,7 +4036,7 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                     let list = json_text(joined(s.desk.trial.left(), ","))
                     send(mut s, .DropFailed, "PUT", "/api/channel/", "{\"id\":${s.desk.of.id},\"models\":$list}", mut cmds)
                 }
-                .Balance | .CopyChannel | .PickModels => s.busy = false,
+                .Balance | .EngineLook | .NewCodes | .CopyChannel | .PickModels => s.busy = false,
                 .DeleteUser(id) => ask_proof(mut s, .DeleteUser(id), mut cmds),
                 .StepCodes => ask_proof(mut s, .StepCodes, mut cmds),
                 .StepOff => if s.two.sure { ask_proof(mut s, .StepOff, mut cmds) } else { s.busy = false },
@@ -3916,7 +4084,24 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                     let how = "remove_from_channels=${s.drop_from_channels}&remove_pricing=${s.drop_price}"
                     send(mut s, .DropModel, "DELETE", "/api/models/$id?$how", "", mut cmds)
                 }
-                .Rig(_) | .GearUsed | .GearUpload | .GearSources => s.busy = false,
+                .Rig(_) | .GearUsed | .GearUpload | .GearSources | .FlockTag | .FlockEdit | .FlockMany | .MapAdd | .MapMissing | .Watch | .SyncPrices | .SyncFacts | .Missing | .Realm | .Sieve | .SieveDry | .WechatIn | .WechatBind => s.busy = false,
+                .DropSieve(i) => drop_sieve(mut s, i, mut cmds),
+                .DropRealm(id) => send(mut s, .Realm(.Drop), "POST", "/api/custom-oauth-provider/$id/delete", "", mut cmds),
+                .Unlink(id) => {
+                    for t in s.ties.own { if t.provider_id == id { s.ties.label = t.provider_name.clone() } }
+                    ask_proof(mut s, .Unlink(id), mut cmds)
+                }
+                .Ties(id) => {
+                    let lines = s.tie_list()
+                    let at = s.ties.asking
+                    s.busy = false
+                    s.ties.asking = -1
+                    if at < 0 || at.to_u64() >= lines.len() { return false }
+                    s.ties.label = lines[at.to_u64()].label.clone()
+                    ask_proof(mut s, .Untie(id, lines[at.to_u64()].id), mut cmds)
+                }
+                .FlockDrop => send(mut s, .Flock(.Drop), "POST", "/api/channel/batch", "{\"ids\":${picked_json(s)}}", mut cmds),
+                .FlockStep => send(mut s, .Flock(.Step), "PUT", "/api/channel/tag", "{\"tag\":${json_text(s.flock.tag)},\"${if s.flock.first { "priority" } else { "weight" }}\":${s.flock.value}}", mut cmds),
                 .GearsOff => turn_gears(mut s, false, mut cmds),
                 .GearSwitch => switch_gear(mut s, "", mut cmds),
                 .GearDrop => drop_gear(mut s, "", mut cmds),
@@ -4419,6 +4604,21 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             },
         },
         .Desk(tool) => return use_tool(mut s, tool, mut cmds),
+        .NewCodes(act) => match act {
+            .Save => s.fresh.saves = !s.fresh.saves,
+            .Text => s.fresh.marked = false,
+            .Marked => s.fresh.marked = true,
+            .Names => s.fresh.names = !s.fresh.names,
+            .Quotas => s.fresh.quotas = !s.fresh.quotas,
+            .Done => {
+                if s.fresh.saves {
+                    let text = s.fresh.file(s.tr("Name"), s.tr("Code"), s.tr("Quota"))
+                    cmds.port(FILE_SAVER, "redemption-codes-${s.now * 1000}.${if s.fresh.marked { "md" } else { "txt" }}\n$text")
+                }
+                s.fresh = NewCodes {}
+                s.dialog = .None
+            },
+        },
         .TestChannel(id) => {
             s.menu = .None
             if s.testing > 0 { return false }
@@ -4533,6 +4733,10 @@ priv fn open_sheet(mut s: State, sheet: Sheet, mut cmds: web.Cmds<Msg>) {
             for c in s.channels { if c.id == id { s.channel_form = channel_form_of(c) } }
             s.editing_channel = id
             s.desk.pick = Pick {}
+            s.flock.map = map_edit(s.channel_form.mapping)
+            s.flock.asked = false
+            ask_known(mut s, mut cmds)
+            ask_sieves(mut s, mut cmds)
             cmds.focus_sel("[role=dialog]")
         }
         .PickProvider => {
@@ -4541,6 +4745,10 @@ priv fn open_sheet(mut s: State, sheet: Sheet, mut cmds: web.Cmds<Msg>) {
             if !(s.sheet is .Channel(_)) {
                 s.editing_channel = 0
                 s.channel_form = ChannelForm {}
+                s.flock.map = MapEdit {}
+                s.flock.asked = false
+                ask_known(mut s, mut cmds)
+                ask_sieves(mut s, mut cmds)
             }
             cmds.focus_sel("[role=dialog]")
         }
@@ -4608,6 +4816,10 @@ pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool 
             use_theme(s, mut cmds)
             return false
         }
+        .Storage(STORE_FLOCK, text) => if text == "true" && !s.flock.tags {
+            s.flock.tags = true
+            if s.route == Route.Channels && s.auth == Auth.In { load(mut s, mut cmds) }
+        } else { return false },
         .Storage(STORE_GEARS, text) => s.gears.table = text == "table",
         .Storage(STORE_COLUMNS, text) => {
             if text.is_empty() { return false }
@@ -4671,6 +4883,10 @@ pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool 
             }
             if s.dialog == Dialog.Hunt && k.key != "Escape" { return if k.composing { false } else { hunt_key(mut s, k.key, mut cmds) } }
             if k.key != "Escape" { return false }
+            if s.flock.writing != 0 {
+                s.flock.writing = 0
+                return true
+            }
             if s.menu != Menu.None {
                 s.menu = .None
             } else if s.dialog == Dialog.Orders && s.wallet.finishing != 0 {
@@ -4682,6 +4898,7 @@ pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool 
                 s.busy = false
             } else if s.dialog != Dialog.None {
                 if s.dialog == Dialog.TestModels { leave_tests(mut s) }
+                leave_names(mut s)
                 s.dialog = .None
                 s.busy = false
             } else if s.sheet != Sheet.None {
@@ -4706,6 +4923,9 @@ pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool 
             } else if id >= TIMER_NODES && id < TIMER_NODES + 10_000 {
                 if id != TIMER_NODES + s.sys.nodes_turn || s.route != Route.System { return false }
                 load_nodes(mut s, mut cmds)
+            } else if id >= TIMER_ENGINE && id < TIMER_ENGINE + 10_000 {
+                if id != TIMER_ENGINE + s.engine.turn || s.dialog != Dialog.EngineLook || !s.engine.auto || s.engine.busy { return false }
+                look_at_engine(mut s, mut cmds)
             } else if id >= TIMER_WEIGH && id < TIMER_WEIGH + 10_000 {
                 if id == TIMER_WEIGH + s.desk.turn { send(mut s, .WeighTask, "GET", "/api/channel/update_balance/task/${s.desk.task}", "", mut cmds) }
                 return false
@@ -4869,7 +5089,7 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
         }
         .Service(i) => {
             if (std.json.decode<ServiceFlowReply>(body) ?? ServiceFlowReply {}).data is .Some(flow) {
-                cmds.port(LINK_OPENER, "{\"go\":${json_text(s.service_url(i, flow.flow_token))}}")
+                cmds.port(LINK_OPENER, "{\"go\":${json_text(if flow.authorization_url.is_empty() { s.service_url(i, flow.flow_token) } else { flow.authorization_url })}}")
             } else {
                 s.door.leaving = 99
                 toast(mut s, false, r.message, mut cmds)
@@ -4896,7 +5116,7 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
         .LinkService(i) => {
             s.busy = false
             if (std.json.decode<ServiceFlowReply>(body) ?? ServiceFlowReply {}).data is .Some(flow) {
-                s.binding = Binding { service: i, state: flow.flow_token.clone() }
+                s.binding = Binding { service: i, state: flow.flow_token.clone(), visit: flow.authorization_url.clone() }
                 s.dialog = .BindGo
                 cmds.focus_sel("#dialog-ok")
             } else {
@@ -4906,7 +5126,50 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
         .Linked => {
             // The other window shows the outcome too, or closes.
             cmds.port(LINK_OPENER, "{\"linked\":{\"ok\":${r.success},\"why\":${json_text(r.message)}}}")
-            if worked(mut s, r, "Binding successful!", mut cmds) { send(mut s, .Me, "GET", "/api/user/self", "", mut cmds) }
+            if worked(mut s, r, "Binding successful!", mut cmds) {
+                send(mut s, .Me, "GET", "/api/user/self", "", mut cmds)
+                if !s.site.custom_oauth_providers.is_empty() { send(mut s, .Realm(.Own), "GET", "/api/user/oauth/bindings", "", mut cmds) }
+            }
+        }
+        .WechatIn => {
+            s.busy = false
+            let got = (std.json.decode<SessionReply>(body) ?? SessionReply {}).data
+            if got is .Some(session) && session.require_verification {
+                s.wechat = ""
+                ask_code(mut s, session.clone(), mut cmds)
+                return
+            }
+            if got is .Some(session) && !session.access_token.is_empty() {
+                s.wechat = ""
+                s.dialog = .None
+                signed_in(mut s, session.clone(), mut cmds)
+                let to = s.home()
+                visit(mut s, to, mut cmds)
+                cmds.replace_state(s.path())
+                toast(mut s, true, "Signed in via WeChat", mut cmds)
+            } else {
+                toast(mut s, false, if r.message.is_empty() { "Login failed" } else { r.message.clone() }, mut cmds)
+            }
+        }
+        .WechatBind => if worked(mut s, r, "Binding successful!", mut cmds) {
+            s.dialog = .None
+            s.wechat = ""
+            send(mut s, .Me, "GET", "/api/user/self", "", mut cmds)
+        },
+        .ProveState => {
+            let got = (std.json.decode<ServiceFlowReply>(body) ?? ServiceFlowReply {}).data
+            if s.dialog != Dialog.Verify || got is .None {
+                cmds.port(LINK_OPENER, "{\"link\":{\"drop\":true}}")
+                if s.dialog == Dialog.Verify {
+                    s.busy = false
+                    s.proof_problem = r.message.clone()
+                }
+                return
+            }
+            if got is .Some(flow) {
+                let url = if flow.authorization_url.is_empty() { s.service_url(s.service_at(s.helper), flow.flow_token) } else { flow.authorization_url.clone() }
+                cmds.port(LINK_OPENER, "{\"link\":{\"url\":${json_text(url)},\"state\":${json_text(flow.flow_token)},\"why\":\"verify\"}}")
+            }
         }
         .BindMail | .BindCodes => {
             let got = std.json.decode<MailFlowReply>(body) ?? MailFlowReply {}
@@ -4967,6 +5230,9 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
                 s.paging.total = page.total
                 s.channels = page.items.clone()
                 s.desk.counts = page.type_counts.clone()
+                let still: Vec<i64> = []
+                for c in s.channels { if s.flock.picked.contains(c.id) { still.push(c.id) } }
+                s.flock.picked = still
                 for c in s.channels { if c.id == s.desk.of.id { s.desk.of = c.clone() } }
                 s.max_retries = page.max_retries
             } else {
@@ -5151,9 +5417,6 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
                 load(mut s, mut cmds)
             }
         }
-        .ChannelStep => {
-            if worked(mut s, r, "Channel updated successfully", mut cmds) { load(mut s, mut cmds) }
-        }
         .Models => {
             s.loading = false
             let got = std.json.decode<ModelsReply>(body) ?? ModelsReply { message: r.message.clone() }
@@ -5184,6 +5447,7 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
             if first && s.auth == Auth.In { s.wishes = NoticeForm.of(s.user.setting, s.site.purse()) }
             if first && s.site.default_collapse_sidebar && !s.fold_kept { s.collapsed = true }
             cmds.set_title(s.site.system_name)
+            if first && s.auth == Auth.In && s.route == Route.Security && !s.site.custom_oauth_providers.is_empty() { send(mut s, .Realm(.Own), "GET", "/api/user/oauth/bindings", "", mut cmds) }
             if first && is_chat(s.route) { load_chat(mut s, mut cmds) }
         }
         .Notice => s.notice = (std.json.decode<TextReply>(body) ?? TextReply {}).data.clone(),
@@ -5488,6 +5752,7 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
         .Proved => {
             let got = (std.json.decode<ProofReply>(body) ?? ProofReply {}).data
             if s.dialog != Dialog.Verify { return }
+            if s.way == Way.Linked { cmds.port(LINK_OPENER, "{\"linked\":{\"ok\":${r.success},\"why\":${json_text(r.message)}}}") }
             if got is .Some(proof) {
                 keep_pass_domain(mut s, mut cmds)
                 s.pass.errand = .None
@@ -5505,6 +5770,7 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
             let got = (std.json.decode<ProofWaysReply>(body) ?? ProofWaysReply {}).data
             s.way = .Shut
             if got is .Some(ways) && ways.methods.len() > 0 {
+                s.helpers = ways.oauth_providers.clone()
                 offer_ways(mut s, ways.methods)
                 cmds.focus_sel("#proof")
             } else {
@@ -5688,12 +5954,19 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
             }
         }
         .SaveCode(id) => {
-            let made = (std.json.decode<TextsReply>(body) ?? TextsReply {}).data.len()
+            let keys = (std.json.decode<TextsReply>(body) ?? TextsReply {}).data
+            let made = keys.len()
             let done = if id != 0 { "Redemption code updated successfully" }
                 else if made > 1 { "Successfully created $made redemption codes" }
                 else { "Redemption code(s) created successfully" }
             if worked(mut s, r, done, mut cmds) {
                 s.sheet = .None
+                if id == 0 && made > 0 {
+                    let quota = s.site.purse().quota(s.code_form.quota) ?? 0
+                    s.fresh = NewCodes { keys, name: s.code_form.name.trim().clone(), quota: s.quota(quota) }
+                    s.dialog = .NewCodes
+                    cmds.focus_sel("[role=dialog]")
+                }
                 load(mut s, mut cmds)
             }
         }
@@ -5779,6 +6052,11 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
         }
         .Rig(what) => rig_answer(mut s, what, r, body, mut cmds),
         .Gear(_) => {},
+        .Flock(what) => flock_answer(mut s, what, r, body, mut cmds),
+        .Watch(what) => watch_answer(mut s, what, r, body, mut cmds),
+        .Sync(what) => sync_answer(mut s, what, r, body, mut cmds),
+        .Realm(what) => realm_answer(mut s, what, r, body, mut cmds),
+        .Sieve(what) => sieve_answer(mut s, what, r, body, mut cmds),
         .Shops => {
             s.gates.looking = false
             if (std.json.decode<PayState>(body) ?? PayState {}).message != "success" {
@@ -5875,6 +6153,12 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
             s.desk.seen = 0
             s.desk.turn = (s.desk.turn + 1) % 10_000
             cmds.timeout(TIMER_WEIGH + s.desk.turn, 5000)
+        }
+        .Engine(turn) => {
+            if turn != s.engine.turn || s.dialog != Dialog.EngineLook { return }
+            s.engine.busy = false
+            if !r.success || !s.engine.take(body) { s.engine.failed = if r.message.is_empty() { "Request failed" } else { r.message.clone() } }
+            if s.engine.auto { cmds.timeout(TIMER_ENGINE + turn, 5000) }
         }
         .WeighTask => {
             let got = (std.json.decode<WeighReply>(body) ?? WeighReply {}).data

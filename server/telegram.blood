@@ -1,0 +1,227 @@
+/// Signing in with Telegram, which is OpenID Connect with a proof key, and with WeChat, where a helper server
+/// of the administrator's turns the code its official account sends into a person.
+namespace server
+
+/// Where Telegram signs people in, or a stand-in for it.
+priv fn telegram_home() -> str needs { sql.Db } { stand_in("telegram", "https://oauth.telegram.org") }
+
+priv const TELEGRAM_OFF: str = "Telegram OAuth is not configured or enabled. Please contact your administrator."
+priv const TELEGRAM_FAILED: str = "Telegram authorization failed. Please try again."
+
+/// `None` when Telegram can be used.
+priv fn telegram_problem() -> Option<http.Response> needs { sql.Db } {
+    if Realm.named("telegram") is .Some(_) { return .Some(flow_problem("TELEGRAM_OAUTH_CONFLICT", "The telegram OAuth provider name is reserved. Ask your administrator to rename the conflicting custom provider.")) }
+    if !setting_on("TelegramOAuthEnabled") || !telegram_set_up() { return .Some(flow_problem("TELEGRAM_OAUTH_NOT_CONFIGURED", TELEGRAM_OFF)) }
+    if !is_web_address(setting("ServerAddress")) { return .Some(flow_problem("TELEGRAM_OAUTH_NOT_CONFIGURED", TELEGRAM_OFF)) }
+    .None
+}
+
+pub fn telegram_set_up() -> bool needs { sql.Db } { !setting("telegram.client_id").trim().is_empty() && !setting("telegram.client_secret").trim().is_empty() }
+
+pub fn telegram_ready() -> bool needs { sql.Db } { telegram_problem() is .None }
+
+priv fn telegram_failed() -> http.Response { flow_problem("TELEGRAM_OAUTH_FAILED", TELEGRAM_FAILED) }
+
+/// The old widget's routes.
+pub fn telegram_retired() -> http.Response {
+    json_reply(410, "{\"code\":\"TELEGRAM_LEGACY_AUTH_REMOVED\",\"message\":\"Telegram login has changed. Reload the page and start Telegram OAuth again.\",\"success\":false}")
+}
+
+/// What the server remembers between sending someone to a provider and their return.
+@derive(std.Json)
+priv struct FlowNotes { verifier: str = "", client: str = "", back: str = "", scope: str = "", context: str = "" }
+
+priv fn url64(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+
+/// Where the browser goes, and the secret half of the proof key.
+priv fn telegram_start(state: str, mut notes: FlowNotes) -> str needs { sql.Db, std.sys.Random } {
+    notes.verifier = random_text(64)
+    notes.client = setting("telegram.client_id").trim().clone()
+    notes.back = "${trimmed_base(setting("ServerAddress"))}/oauth/telegram"
+    "${telegram_home()}/auth?${form_text([
+        ("client_id", notes.client.clone()), ("code_challenge", url64(std.crypto.sha256(std.bytes.of_str(notes.verifier)))), ("code_challenge_method", "S256"),
+        ("redirect_uri", notes.back.clone()), ("response_type", "code"), ("scope", "openid profile"), ("state", state.clone()),
+    ])}"
+}
+
+/// The call that trades the code for an ID token. `None` when the settings changed meanwhile.
+priv fn telegram_call(code: str, notes: FlowNotes) -> Option<http.ClientRequest> needs { sql.Db } {
+    let client = setting("telegram.client_id").trim().clone()
+    if code.is_empty() || notes.verifier.is_empty() || notes.client != client || notes.back != "${trimmed_base(setting("ServerAddress"))}/oauth/telegram" { return .None }
+    let key = std.enc.base64_str(std.bytes.of_str("$client:${setting("telegram.client_secret").trim()}"), .Standard)
+    form_call("${telegram_home()}/token", form_text([
+        ("grant_type", "authorization_code"), ("code", code.clone()), ("client_id", client.clone()), ("redirect_uri", notes.back.clone()), ("code_verifier", notes.verifier.clone()),
+    ]), [("Authorization", "Basic $key")])
+}
+
+@derive(std.Json)
+priv struct IdTokenReply { id_token: str = "" }
+
+/// Keeps the ID token and asks for the keys that Telegram signs with.
+priv fn telegram_token(mut e: Errand, status: u16, reply: str) -> Next needs { sql.Db } {
+    let got = std.json.decode<IdTokenReply>(reply) ?? IdTokenReply {}
+    if status != 200 || got.id_token.is_empty() || reply.len() > 1_048_576 { return .Done(telegram_failed()) }
+    e.extra = got.id_token.clone()
+    e.step = .Keys
+    let call = (try http.ClientRequest.get("${telegram_home()}/.well-known/jwks.json").with_header("Accept", "application/json")).ok() ?? return .Done(telegram_failed())
+    .Call(call.with_timeout(CALL_LIMIT))
+}
+
+// ── The ID token ─────────────────────────────────────────────────────────────
+
+@derive(std.Json)
+priv struct TokenHead { alg: str = "", kid: str = "" }
+
+@derive(std.Json)
+priv struct KeyRing { keys: Vec<RingKey> = [] }
+
+@derive(std.Json)
+priv struct RingKey { kty: str = "", kid: str = "", alg: str = "", crv: str = "", n: str = "", e: str = "", x: str = "", y: str = "" }
+
+priv fn un64(text: str) -> Vec<u8> {
+    std.enc.base64_decode_vec_with(std.bytes.of_str(text), .UrlNoPad, .Strict) ?? []
+}
+
+/// `r` and `s` side by side as the DER structure that `tls` reads.
+priv fn der_pair(sig: Vec<u8>) -> Vec<u8> {
+    let body: Vec<u8> = []
+    for half in 0..2 {
+        let at = half * 32
+        let end = at + 32
+        while at < end - 1 && sig[at] == 0 { at += 1 }
+        let pad = sig[at] >= 128
+        body.push(2)
+        body.push((end - at).to_u8() + (if pad { 1 } else { 0 }))
+        if pad { body.push(0) }
+        for i in at..end { body.push(sig[i]) }
+    }
+    let out: Vec<u8> = [48u8, body.len().to_u8()]
+    for b in body { out.push(b) }
+    out
+}
+
+priv fn RingKey.signed(k: RingKey, alg: str, message: str, sig: Vec<u8>) -> bool {
+    if !k.alg.is_empty() && k.alg != alg { return false }
+    let sum = std.crypto.sha256(std.bytes.of_str(message))
+    if alg == "RS256" && k.kty == "RSA" {
+        let n = un64(k.n)
+        let e = un64(k.e)
+        return tls.rsa_key_ok(n, e) && (try tls.rsa_pkcs1_verify(n, e, .Sha256, sum, sig)).is_ok()
+    }
+    if alg != "ES256" || k.kty != "EC" || k.crv != "P-256" || sig.len() != 64 { return false }
+    let x = un64(k.x)
+    let y = un64(k.y)
+    if x.len() != 32 || y.len() != 32 { return false }
+    let point: Vec<u8> = [4u8]
+    for b in x { point.push(b) }
+    for b in y { point.push(b) }
+    tls.ec_point_valid(.P256, point) && (try tls.ecdsa_verify(.P256, point, sum, der_pair(sig))).is_ok()
+}
+
+/// The claims of an ID token that `issuer` signed for `client` and that has not run out at `now`.
+priv fn open_token(token: str, ring: str, issuer: str, client: str, now: i64) -> Option<std.json.Value> {
+    let parts = token.split(".")
+    if parts.len() != 3 { return .None }
+    let head = std.json.decode_bytes<TokenHead>(un64(parts[0])) ?? return .None
+    if head.alg != "RS256" && head.alg != "ES256" { return .None }
+    let keys = (std.json.decode<KeyRing>(ring) ?? KeyRing {}).keys
+    let sig = un64(parts[2])
+    let good = false
+    for k in keys {
+        if (head.kid.is_empty() || k.kid.is_empty() || k.kid == head.kid) && k.signed(head.alg, "${parts[0]}.${parts[1]}", sig) { good = true }
+    }
+    if !good { return .None }
+    let claims = std.json.Value.parse_bytes(un64(parts[1])) ?? return .None
+    if dug_text(claims, "iss") != issuer { return .None }
+    let meant = if claims.get_view("aud") is .Some(a) { if a.is_array() { among(std.json.Value.Str { value: client.clone() }, a) } else { (a.as_str() ?? "") == client } } else { false }
+    let ends = if claims.get_view("exp") is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 }
+    let starts = if claims.get_view("nbf") is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 }
+    if !meant || ends <= now.to_f64() || starts > (now + 300).to_f64() { return .None }
+    .Some(claims)
+}
+
+priv fn telegram_person(e: Errand, status: u16, ring: str) -> Option<Person> needs { sql.Db, std.sys.Clock } {
+    if status != 200 { return .None }
+    let .Some(claims) = open_token(e.extra, ring, telegram_home(), setting("telegram.client_id").trim(), now_s()) else { return .None }
+    let id = std.num.parse_u64(dug_text(claims, "id")) ?? 0
+    if id == 0 || dug_text(claims, "sub").is_empty() { return .None }
+    .Some(Person { id: "$id", login: dug_text(claims, "preferred_username"), name: dug_text(claims, "name") })
+}
+
+// ── WeChat ───────────────────────────────────────────────────────────────────
+
+priv const WECHAT_OFF: str = "WeChat login and registration has not been enabled by administrator"
+
+/// Asks the helper server who sent `code`.
+priv fn wechat_call(code: str) -> Option<http.ClientRequest> needs { sql.Db } {
+    let home = trimmed_base(setting("WeChatServerAddress"))
+    if !is_web_address(home) { return .None }
+    let call = (try http.ClientRequest.get("$home/api/wechat/user?code=${percent(code)}").with_header("Authorization", setting("WeChatServerToken"))).ok() ?? return .None
+    .Some(call.with_timeout(http.ClientTimeout { connect_ms: 5_000, headers_ms: 5_000, total_ms: 5_000, idle_ms: 5_000 }))
+}
+
+/// `GET /api/oauth/wechat?code=`: signs in, or opens an account.
+priv fn plan_wechat(req: http.Request, rid: str) -> Planned needs { sql.Db, std.sys.Clock } {
+    if !setting_on("WeChatAuthEnabled") { return .Refuse(refuse(WECHAT_OFF)) }
+    let code = query_value(std.text.from_utf8_lossy(req.query()), "code")
+    if code.is_empty() || code.len() > 512 { return .Refuse(refuse("Invalid parameters")) }
+    let .Some(call) = wechat_call(code) else { return .Refuse(refuse("Unable to connect to WeChat server, please try again later")) }
+    .Send { flight: Flight.for_errand(Errand { step: .Wechat, slug: "wechat", lang: mail_lang(req), agent: req.header("User-Agent") ?? "", ip: caller_ip(req), rid: rid.clone() }, rid), upstream: call }
+}
+
+@derive(std.Json)
+priv struct WechatForm { code: str = "" }
+
+/// `POST /api/oauth/wechat/bind`: links the account behind a code to the signed-in one.
+pub fn plan_wechat_bind(req: http.Request, rid: str) -> Planned needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let .Some(me) = current_user(req) else { return .Refuse(unauthorized("Not logged in")) }
+    let agent = req.header("User-Agent") ?? ""
+    let answer = wechat_bind_plan(req, me, rid)?
+    if answer is .Refuse(_) { note_link(me, "wechat", false, caller_ip(req), agent, rid)? }
+    answer
+}
+
+priv fn wechat_bind_plan(req: http.Request, me: User, rid: str) -> Planned needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if !setting_on("WeChatAuthEnabled") { return .Refuse(refuse(WECHAT_OFF)) }
+    let code = (std.json.decode_bytes<WechatForm>(req.body_bytes()) ?? return .Refuse(refuse("Invalid request"))).code.trim().clone()
+    if missing_proof(req, "account.binding.bind", ProofContext { provider: "wechat", code: code.clone() })? is .Some(no) { return .Refuse(no) }
+    if code.is_empty() || code.len() > 512 { return .Refuse(refuse("Invalid parameters")) }
+    let .Some(call) = wechat_call(code) else { return .Refuse(refuse("Unable to connect to WeChat server, please try again later")) }
+    .Send { flight: Flight.for_errand(Errand { step: .Wechat, slug: "wechat", user_id: me.id, session: session_hash(req), lang: mail_lang(req), agent: req.header("User-Agent") ?? "", ip: caller_ip(req), rid: rid.clone() }, rid), upstream: call }
+}
+
+@derive(std.Json)
+priv struct WechatReply { success: bool = false, message: str = "", data: str = "" }
+
+priv fn wechat_step(e: Errand, status: u16, reply: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let r = wechat_end(e, status, reply)?
+    if e.user_id > 0 { if User.find(e.user_id) is .Some(u) { note_link(u, "wechat", reply_worked(r), e.ip, e.agent, e.rid)? } }
+    r
+}
+
+priv fn wechat_end(e: Errand, status: u16, reply: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let got = std.json.decode<WechatReply>(reply) ?? return refuse("Unable to connect to WeChat server, please try again later")
+    if status == 502 || status == 504 { return refuse("Unable to connect to WeChat server, please try again later") }
+    if !got.success { return refuse(if got.message.is_empty() { "Verification code is incorrect or has expired" } else { got.message }) }
+    if got.data.is_empty() { return refuse("Verification code is incorrect or has expired") }
+    let p = Provider { slug: "wechat", name: "WeChat", column: "wechat_id", enabled: true, id: "", secret: "", token_url: "", user_url: "" }
+    let who = Person { id: got.data.clone() }
+    if e.user_id > 0 { link(e, p, who)? } else { enter(e, p, who)? }
+}
+
+test "an ID token" {
+    // Signed with a key made for this test only.
+    let ring = "{\"keys\":[{\"kty\":\"EC\",\"kid\":\"t1\",\"crv\":\"P-256\",\"alg\":\"ES256\",\"x\":\"afX04GVYwJKnY2PZEcLt-dJtSRSl6p0mbHLsXRi21Cw\",\"y\":\"NqVNwoq5xBJYKPAzJ5XFHfURQxD9CHAAvAExTHZbXP8\"}]}"
+    let head = url64(std.bytes.of_str("{\"alg\":\"ES256\",\"kid\":\"t1\"}"))
+    let body = url64(std.bytes.of_str("{\"iss\":\"https://oauth.telegram.org\",\"aud\":[\"42\"],\"exp\":1900000000,\"sub\":\"s-7001\",\"id\":7001,\"name\":\"Ann\",\"preferred_username\":\"ann\"}"))
+    let sig = "pMQrD-FEQlZXUjoQskoJnxRbyHbsLWCKCi2qx9AB6WmzhwjrC9Ah1T-rgmtxMjUNHjc9sqvxWFCTInhgmIzhxQ"
+    let token = "$head.$body.$sig"
+    let ok = open_token(token, ring, "https://oauth.telegram.org", "42", 1_800_000_000)
+    let .Some(claims) = ok else { assert false; return }
+    assert dug_text(claims, "id") == "7001"
+    assert open_token(token, ring, "https://oauth.telegram.org", "43", 1_800_000_000) is .None
+    assert open_token(token, ring, "https://evil.test", "42", 1_800_000_000) is .None
+    assert open_token(token, ring, "https://oauth.telegram.org", "42", 1_900_000_001) is .None
+    assert open_token("$head.${body.replace("e", "f")}.$sig", ring, "https://oauth.telegram.org", "42", 1_800_000_000) is .None
+    assert open_token("${url64(std.bytes.of_str("{\"alg\":\"none\"}"))}.$body.", ring, "https://oauth.telegram.org", "42", 1_800_000_000) is .None
+}

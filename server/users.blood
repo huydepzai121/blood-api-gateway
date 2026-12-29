@@ -6,10 +6,10 @@ pub const MAX_WALLET: i64 = 500_000_000_000_000
 
 priv fn User.admin_json(u: User, remark: str) -> str {
     let out = "{\"id\":${u.id},\"username\":${jstr(u.username)},\"password\":\"\",\"original_password\":\"\",\"display_name\":${jstr(u.display_name)},"
-    out.push("\"role\":${u.role},\"status\":${u.status},\"email\":${jstr(u.email)},\"github_id\":\"\",\"discord_id\":\"\",\"oidc_id\":\"\",")
-    out.push("\"wechat_id\":\"\",\"telegram_id\":\"\",\"verification_code\":\"\",\"quota\":${u.quota},\"used_quota\":${u.used_quota},")
+    out.push("\"role\":${u.role},\"status\":${u.status},\"email\":${jstr(u.email)},\"github_id\":${jstr(u.github_id)},\"discord_id\":${jstr(u.discord_id)},\"oidc_id\":${jstr(u.oidc_id)},")
+    out.push("\"wechat_id\":${jstr(u.wechat_id)},\"telegram_id\":${jstr(u.telegram_id)},\"verification_code\":\"\",\"quota\":${u.quota},\"used_quota\":${u.used_quota},")
     out.push("\"request_count\":${u.request_count},\"group\":${jstr(u.grp)},\"aff_code\":${jstr(u.aff_code)},\"aff_count\":${u.aff_count},\"aff_quota\":${u.aff_quota},")
-    out.push("\"aff_history_quota\":${u.aff_history},\"inviter_id\":${u.inviter_id},\"DeletedAt\":null,\"linux_do_id\":\"\",\"setting\":${jstr(u.setting)},")
+    out.push("\"aff_history_quota\":${u.aff_history},\"inviter_id\":${u.inviter_id},\"DeletedAt\":null,\"linux_do_id\":${jstr(u.linux_do_id)},\"setting\":${jstr(u.setting)},")
     if !remark.is_empty() { out.push("\"remark\":${jstr(remark)},") }
     out.push("\"stripe_customer\":\"\",\"created_at\":${u.created_at},\"last_login_at\":${u.last_login_at}}")
     out
@@ -21,7 +21,7 @@ priv fn remark_of(id: i64) -> str needs { sql.Db } {
 }
 
 /// The root account manages everyone; others only accounts below their own level.
-priv fn User.manages(me: User, role: i64) -> bool { me.role == ROLE_ROOT || me.role > role }
+pub fn User.manages(me: User, role: i64) -> bool { me.role == ROLE_ROOT || me.role > role }
 
 pub fn list_users(query: str) -> http.Response needs { sql.Db } fails { sql.Error } {
     let page = Page.of(query)
@@ -205,6 +205,7 @@ pub fn delete_user(me: User, id: i64, req: http.Request) -> http.Response needs 
         let _ = tx.exec(sql"DELETE FROM checkins WHERE user_id = $id")?
         let _ = tx.exec(sql"DELETE FROM login_flows WHERE user_id = $id")?
         let _ = tx.exec(sql"DELETE FROM notices WHERE user_id = $id")?
+        let _ = tx.exec(sql"DELETE FROM user_oauth_bindings WHERE user_id = $id")?
         let _ = tx.exec(sql"DELETE FROM users WHERE id = $id")?
         0
     })?

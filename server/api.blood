@@ -89,6 +89,7 @@ priv fn respond(req: http.Request, path: str, web_dir: str, started: i64, rid: s
         "POST /api/waffo/webhook" => return waffo_news(req)?,
         "POST /api/user/login" => return sign_in(req)?,
         "POST /api/user/register" => return register(req)?,
+        "GET /api/oauth/telegram/login" | "POST /api/oauth/telegram/bind/start" => return telegram_retired(),
         "POST /api/oauth/state" => return start_flow(req)?,
         "GET /api/verification" => return send_sign_up_code(req, query)?,
         "GET /api/reset_password" => return send_reset_link(req, query)?,
@@ -135,6 +136,7 @@ priv fn respond(req: http.Request, path: str, web_dir: str, started: i64, rid: s
         "PUT /api/user/self" => return update_self(user, req)?,
         "POST /api/oauth/email/bind/start" => return start_binding(user, req)?,
         "POST /api/oauth/email/bind/resend" => return resend_binding(user, req)?,
+        "GET /api/user/oauth/bindings" => return own_bindings(user)?,
         "POST /api/oauth/email/bind" => return finish_binding(user, req)?,
         "GET /api/user/aff" => return invite_code(user)?,
         "POST /api/user/aff_transfer" => return take_rewards(user, req)?,
@@ -182,6 +184,11 @@ priv fn respond(req: http.Request, path: str, web_dir: str, started: i64, rid: s
         }
     }
     if parts.len() == 5 && parts[2] == "task" && route == "GET /api/task/${parts[3]}/artifacts" { return task_results(user, percent_plain(parts[3]), true)? }
+    if path == "/api/custom-oauth-provider" || path.starts_with("/api/custom-oauth-provider/") { return if user.role == ROLE_ROOT { serve_realms(req, clean)? } else { forbidden() } }
+    if parts.len() >= 5 && parts[2] == "oauth" && parts[3] == "telegram" { return telegram_retired() }
+    if parts.len() >= 6 && route == "DELETE /api/user/oauth/bindings/${parts[5]}" || route == "POST /api/user/oauth/bindings/${if parts.len() > 5 { parts[5] } else { "" }}/unbind" {
+        return unbind_own(user, id_of(parts[5]), req)?
+    }
     if parts.len() >= 5 && parts[2] == "user" && parts[3] == "sessions" {
         let sid = parts[4]
         if route == "DELETE /api/user/sessions/$sid" || route == "POST /api/user/sessions/$sid/revoke" { return end_session(user, sid)? }
@@ -229,6 +236,14 @@ priv fn respond(req: http.Request, path: str, web_dir: str, started: i64, rid: s
         if user.role != ROLE_ROOT { return forbidden() }
         return plugin_page(req, route, parts, query)?
     }
+    if parts.len() == 4 && parts[2] == "request_plugin" {
+        if user.role < ROLE_ADMIN || (user.role != ROLE_ROOT && route != "GET /api/request_plugin/instances") { return forbidden() }
+        return sieve_page(req, route, user)?
+    }
+    if route == "GET /api/task_plugin_options" {
+        if user.role < ROLE_ADMIN { return forbidden() }
+        return plugin_choices()?
+    }
     let admin_only = parts.len() >= 3 && match parts[2] {
         "channel" | "log" | "group" | "user" | "redemption" | "data" | "option" | "models" | "vendors" => true,
         _ => false,
@@ -253,6 +268,15 @@ priv fn respond(req: http.Request, path: str, web_dir: str, started: i64, rid: s
         "POST /api/channel/batch" => return change_many(req, "delete")?,
         "POST /api/channel/status/batch" => return change_many(req, "status")?,
         "POST /api/channel/batch/tag" => return change_many(req, "tag")?,
+        "POST /api/channel/tag/enabled" => return switch_tag(req, true)?,
+        "POST /api/channel/tag/disabled" => return switch_tag(req, false)?,
+        "PUT /api/channel/tag" => return edit_tag(req)?,
+        "GET /api/channel/tag/models" => return tag_models(query)?,
+        "GET /api/channel/models_enabled" => return ok_data(names(models_in_use()?)),
+        "GET /api/channel/models" => return known_models()?,
+        "POST /api/channel/upstream_updates/apply" => return apply_models(req)?,
+        "POST /api/channel/upstream_updates/apply_all" => return apply_all_models()?,
+        "POST /api/channel/upstream_updates/detect_all" => return detect_all()?,
         "POST /api/channel/fix" => return check_channels()?,
         "GET /api/log/export" => return export_logs(query, .None)?,
         "GET /api/log/stat" => return log_stat(query, .None)?,
@@ -276,6 +300,9 @@ priv fn respond(req: http.Request, path: str, web_dir: str, started: i64, rid: s
         "POST /api/models" => return add_model(req)?,
         "PUT /api/models" => return update_model(req, !query_value(query, "status_only").is_empty())?,
         "POST /api/models/price" => return if user.role == ROLE_ROOT { save_price(req)? } else { forbidden() },
+        "GET /api/models/missing" => return ok_data(names(missing_models()?)),
+        "GET /api/ratio_sync/channels" => return if user.role == ROLE_ROOT { price_sources()? } else { forbidden() },
+        "POST /api/option/model_pricing" => return if user.role == ROLE_ROOT { save_prices(req)? } else { forbidden() },
         "GET /api/vendors" | "GET /api/vendors/search" => return list_vendors(query)?,
         "POST /api/vendors" => return save_vendor(req, true)?,
         "PUT /api/vendors" => return save_vendor(req, false)?,
@@ -291,6 +318,12 @@ priv fn respond(req: http.Request, path: str, web_dir: str, started: i64, rid: s
     if parts.len() >= 4 && (parts[2] == "user" || parts[2] == "redemption") {
         let id = id_of(parts[3])
         if route == "GET /api/user/$id" { return show_user(user, id) }
+        if parts.len() >= 6 {
+            let what = parts[5]
+            if route == "GET /api/user/$id/oauth/bindings" { return bindings_of(user, id)? }
+            if parts.len() >= 7 && (route == "DELETE /api/user/$id/oauth/bindings/${parts[6]}" || route == "POST /api/user/$id/oauth/bindings/${parts[6]}/unbind") { return unbind_other(user, id, id_of(parts[6]), req)? }
+            if route == "DELETE /api/user/$id/bindings/$what" || route == "POST /api/user/$id/bindings/$what/clear" { return clear_binding(user, id, what, req)? }
+        }
         if route == "DELETE /api/user/$id/reset_passkey" || route == "POST /api/user/$id/reset_passkey" { return reset_passkey(user, id, req)? }
         if route == "DELETE /api/user/$id/2fa" || route == "POST /api/user/$id/2fa/disable" { return reset_two_step(user, id, req)? }
         if route == "DELETE /api/user/$id" || route == "POST /api/user/$id/delete" { return delete_user(user, id, req)? }
@@ -339,7 +372,7 @@ priv fn chats_of(presets: str) -> str {
 }
 
 /// Settings this version cannot change yet, at New API's defaults.
-priv const STATUS_DEFAULTS: str = "\"enable_batch_update\":false,\"enable_drawing\":true,\"enable_task\":true,\"telegram_bot_name\":\"\",\"telegram_oauth_configured\":false,\"wechat_qrcode\":\"\""
+priv const STATUS_DEFAULTS: str = "\"enable_batch_update\":false,\"enable_drawing\":true,\"enable_task\":true,\"telegram_bot_name\":\"\""
 
 /// A list setting as JSON, or an empty list while its switch is off.
 priv fn shown_list(key: str, on: str) -> str needs { sql.Db } { if setting_on(on) { setting(key) } else { "[]" } }
@@ -357,7 +390,7 @@ priv fn status(started: i64) -> http.Response needs { sql.Db } {
     out.push("\"register_enabled\":${setting_on("RegisterEnabled")},\"password_login_enabled\":${setting_on("PasswordLoginEnabled")},")
     out.push("\"password_register_enabled\":${setting_on("PasswordRegisterEnabled")},\"password_login_encryption_enabled\":false,")
     out.push("\"email_verification\":${setting_on("EmailVerificationEnabled")},\"turnstile_check\":${setting_on("TurnstileCheckEnabled")},\"turnstile_site_key\":${jstr(setting("TurnstileSiteKey"))},\"github_oauth\":${setting_on("GitHubOAuthEnabled")},\"github_client_id\":${jstr(setting("GitHubClientId"))},\"discord_oauth\":${setting_on("discord.enabled")},\"discord_client_id\":${jstr(setting("discord.client_id"))},")
-    out.push("\"linuxdo_oauth\":${setting_on("LinuxDOOAuthEnabled")},\"linuxdo_client_id\":${jstr(setting("LinuxDOClientId"))},\"linuxdo_minimum_trust_level\":${setting_int("LinuxDOMinimumTrustLevel")},\"oidc_enabled\":${setting_on("oidc.enabled")},\"oidc_client_id\":${jstr(setting("oidc.client_id"))},\"oidc_authorization_endpoint\":${jstr(setting("oidc.authorization_endpoint"))},\"oidc_display_name\":${jstr(oidc_name())},\"telegram_oauth\":false,\"wechat_login\":false,${passkey_status()}")
+    out.push("\"linuxdo_oauth\":${setting_on("LinuxDOOAuthEnabled")},\"linuxdo_client_id\":${jstr(setting("LinuxDOClientId"))},\"linuxdo_minimum_trust_level\":${setting_int("LinuxDOMinimumTrustLevel")},\"oidc_enabled\":${setting_on("oidc.enabled")},\"oidc_client_id\":${jstr(setting("oidc.client_id"))},\"oidc_authorization_endpoint\":${jstr(setting("oidc.authorization_endpoint"))},\"oidc_display_name\":${jstr(oidc_name())},\"telegram_oauth\":${setting_on("TelegramOAuthEnabled")},\"telegram_oauth_configured\":${telegram_ready()},\"wechat_login\":${setting_on("WeChatAuthEnabled")},\"wechat_qrcode\":${jstr(setting("WeChatAccountQRCodeImageURL"))},${realms_status()}${passkey_status()}")
     out.push("\"quota_remind_enabled\":${setting_on("QuotaRemindEnabled")},\"quota_remind_threshold\":${setting_int("QuotaRemindThreshold")},")
     out.push("\"checkin_enabled\":${setting_on("checkin_setting.enabled")},\"default_collapse_sidebar\":${setting_on("DefaultCollapseSidebar")},")
     out.push("\"user_agreement_enabled\":${!setting("legal.user_agreement").trim().is_empty()},\"privacy_policy_enabled\":${!setting("legal.privacy_policy").trim().is_empty()},\"HeaderNavModules\":\"\",\"SidebarModulesAdmin\":\"\",")

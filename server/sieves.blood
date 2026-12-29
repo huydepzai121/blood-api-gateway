@@ -1,0 +1,337 @@
+/// Request processing: which plugins look at the requests on their way through the gateway, in what order and
+/// with what settings. The list is kept as one option, as in the original.
+namespace server
+
+pub const SIEVES_OPTION: str = "request_plugin_setting.instances"
+priv const MOST_SIEVE_BYTES: u64 = 3_145_728
+
+/// One entry of the list.
+pub struct Sieve {
+    pub id: str, pub name: str, pub plugin: str, pub enabled: bool, pub global: bool,
+    pub groups: Vec<str>, pub models: Vec<str>, pub config: str,
+    /// The scope that an administrator confirmed, as JSON, for an entry that runs where its plugin suggests.
+    pub scope: str = "", pub hash: str = "",
+}
+
+priv fn tree_texts(t: js.Tree, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if t.member(key) is .Some(l) { if l.shape == .List { for v in l.values { out.push(v.shown()) } } }
+    out
+}
+
+pub fn Sieve.of(t: js.Tree) -> Sieve {
+    let config = match t.member("config") { .Some(c) => if c.is_null() { "{}" } else { c.write() }, .None => "{}" }
+    let scope = match t.member("plugin_scope") { .Some(s) => if s.shape == .Dict { s.write() } else { "" }, .None => "" }
+    Sieve { id: t.words("id"), name: t.words("name"), plugin: t.words("plugin"), enabled: t.yes("enabled"), global: t.yes("global"), groups: tree_texts(t, "groups"), models: tree_texts(t, "models"), config, scope, hash: t.words("media_read_hash") }
+}
+
+pub fn Sieve.json(s: Sieve, whole: bool) -> str {
+    let more = ""
+    if !s.hash.is_empty() { more.push(",\"media_read_hash\":${jstr(s.hash)}") }
+    if !s.scope.is_empty() { more.push(",\"plugin_scope\":${s.scope}") }
+    "{\"id\":${jstr(s.id)},\"name\":${jstr(s.name)},\"plugin\":${jstr(s.plugin)},\"enabled\":${s.enabled},\"global\":${s.global},\"groups\":${names(s.groups)},\"models\":${names(s.models)},\"config\":${if whole { s.config } else { "null" }}$more}"
+}
+
+pub fn all_sieves() -> Vec<Sieve> needs { sql.Db } {
+    let out: Vec<Sieve> = []
+    let text = option_value(SIEVES_OPTION, "[]")
+    if text == "[]" { return out }
+    let t = js.Tree.read(text) ?? return out
+    for one in t.values { out.push(Sieve.of(one)) }
+    out
+}
+
+// ── The plugins that can be used ─────────────────────────────────────────────
+
+/// A plugin with its hooks, whether or not plugins for tasks are switched on.
+pub struct Strainer { pub gear: Gear, pub hooks: Vec<str>, pub source: str }
+
+pub fn strainer(key: str) -> Option<Strainer> needs { sql.Db } fails { sql.Error } {
+    let own = version_of(key, "")?
+    if own is .Some(r) {
+        if !r.enabled { return .None }
+        let hooks = std.json.decode<Vec<str>>(r.hooks) ?? []
+        return .Some(Strainer { gear: Gear { key: key.clone(), name: field_text(r.meta, "name"), version: r.version.clone(), author: "", meta: r.meta.clone(), custom: true, row: r.id }, hooks, source: r.source.clone() })
+    }
+    if off_keys().contains(key) { return .None }
+    let .Some(b) = builtin(key)? else { return .None }
+    .Some(Strainer { gear: Gear { key: key.clone(), name: field_text(b.meta, "name"), version: b.version.clone(), author: "", meta: b.meta.clone(), custom: false, row: 0 }, hooks: std.json.decode<Vec<str>>(b.hooks) ?? [], source: b.source.clone() })
+}
+
+/// What a plugin needs that this gateway cannot give it.
+pub fn Strainer.lacks(s: Strainer) -> str {
+    if s.source.contains("utils.fetch") { return "calls to other services" }
+    if s.source.contains("\"media.reencode\"") { return "converting pictures" }
+    ""
+}
+
+/// The plugin's names by language, as JSON.
+pub fn Strainer.label(s: Strainer) -> str {
+    let all = field_raw(s.gear.meta, "name_i18n")
+    if all.starts_with("{") { all } else { "{\"en\":${jstr(s.gear.name)}}" }
+}
+
+pub fn Strainer.start(s: Strainer) -> Result<js.Plugin, str> needs { std.sys.Clock, std.sys.Random } {
+    match try js.Plugin.load(s.source, now_s()) {
+        .Ok(p) => { p.machine.seed = random_text(24); .Ok(p) }
+        .Err(e) => .Err(e.message.clone()),
+    }
+}
+
+/// The settings of a plugin that hold long lists of words.
+pub fn word_fields(meta: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let t = js.Tree.read(field_raw(meta, "configSchema")) ?? return out
+    if t.member("properties") is .Some(p) { for i in 0..p.keys.len() { if p.values[i].words("format") == "keywords" { out.push(p.keys[i].clone()) } } }
+    out
+}
+
+/// Gives the plugin its word lists, and answers with the settings as its hooks read them.
+pub fn lend_words(mut p: js.Plugin, meta: str, config: str) -> str {
+    let fields = word_fields(meta)
+    if fields.is_empty() { return config.clone() }
+    let t = js.Tree.read(config) ?? return config.clone()
+    p.machine.lists = []
+    for f in fields {
+        let .Some(v) = t.member(f) else { continue }
+        if !v.is_text() { continue }
+        let list = js.WordList.of(f, v.shown())
+        t.put_member(f, js.Tree.read("{\"count\":${list.words.len()},\"longest\":${list.longest}}") ?? continue)
+        p.machine.lists.push(list)
+    }
+    t.write()
+}
+
+// ── Checking settings ────────────────────────────────────────────────────────
+
+priv fn off(why: str) -> js.Unfit { js.Unfit { message: why.clone() } }
+
+priv fn bound(field: js.Tree, key: str) -> Option<f64> { match field.member(key) { .Some(v) => if v.is_number() { .Some(v.number()) } else { .None }, .None => .None } }
+
+priv fn chars_in(t: str) -> f64 { let n: u64 = 0; for _ in t.chars() { n += 1 }; n.to_f64() }
+
+priv fn web_address(t: str) -> bool {
+    if !t.starts_with("http://") && !t.starts_with("https://") { return false }
+    let rest = t[(t.find("//") ?? 0) + 2..t.len()].clone()
+    let host = rest[0..rest.find("/") ?? rest.len()].clone()
+    !host.is_empty() && !host.contains("@") && !t.contains("#") && !t.contains(" ")
+}
+
+/// Checks a value against its field of the schema, and fills in what was left out.
+pub fn fit_field(field: js.Tree, mut v: js.Tree, path: str) fails { js.Unfit } {
+    let kind = field.words("type")
+    match kind {
+        "string" => {
+            if !v.is_text() { fail off("$path must be a string") }
+            let t = v.shown()
+            let n = chars_in(t)
+            if bound(field, "minLength") is .Some(b) { if n < b { fail off("$path must be at least ${jnum(b)} characters") } }
+            if bound(field, "maxLength") is .Some(b) { if n > b { fail off("$path must not exceed ${jnum(b)} characters") } }
+            let rule = field.words("pattern")
+            if !rule.is_empty() { if !js.rule_fits(rule, t)? { fail off("$path does not match the required pattern") } }
+            if field.words("format") == "url" && !t.is_empty() && !web_address(t) { fail off("$path must be an absolute http or https URL without credentials or fragment") }
+        }
+        "number" | "integer" => {
+            if !v.is_number() { fail off("$path must be a number") }
+            let x = v.number()
+            if kind == "integer" && x != x.floor() { fail off("$path must be an integer") }
+            if bound(field, "minimum") is .Some(b) { if x < b { fail off("$path must be at least ${jnum(b)}") } }
+            if bound(field, "maximum") is .Some(b) { if x > b { fail off("$path must not exceed ${jnum(b)}") } }
+        }
+        "boolean" => if !v.is_bool() { fail off("$path must be a boolean") },
+        "array" => {
+            if v.shape != .List { fail off("$path must be an array") }
+            let n = v.values.len().to_f64()
+            if bound(field, "minItems") is .Some(b) { if n < b { fail off("$path must have at least ${jnum(b)} items") } }
+            if bound(field, "maxItems") is .Some(b) { if n > b { fail off("$path must not have more than ${jnum(b)} items") } }
+            let item = field.member("items")
+            let alone = field.yes("uniqueItems")
+            for i in 0..v.values.len() {
+                if item is .Some(f) { fit_field(f, mut v.values[i], "$path[$i]")? }
+                if alone { for j in 0..i { if v.values[j].equals(v.values[i]) { fail off("$path[$i] repeats an earlier item") } } }
+            }
+        }
+        _ => {
+            if v.shape != .Dict { fail off("$path must be an object") }
+            if field.member("properties") is .Some(p) {
+                for k in v.keys { if p.place(k).is_none() { fail off("$path has unknown property ${jstr(k)}") } }
+                let out = js.Tree.dict()
+                for i in 0..p.keys.len() {
+                    let one: Option<js.Tree> = match v.member(p.keys[i]) { .Some(x) => .Some(x), .None => p.values[i].member("default") }
+                    if one is .Some(x) { let x = x; fit_field(p.values[i], mut x, "$path.${p.keys[i]}")?; out.put_member(p.keys[i], x.twin()) }
+                }
+                for need in tree_texts(field, "required") { if out.place(need).is_none() { fail off("$path.$need is required") } }
+                v = out
+            }
+        }
+    }
+    if field.member("enum") is .Some(list) {
+        let known = false
+        for x in list.values { if x.equals(v) { known = true } }
+        if !known { fail off("$path must be one of the listed values") }
+    }
+}
+
+/// The settings of a plugin with its own values where none were given, or what is wrong with them.
+pub fn fit_config(s: Strainer, config: str) -> Result<str, str> needs { std.sys.Clock, std.sys.Random } {
+    let t = js.Tree.read(config) ?? return .Err("config must be a JSON object")
+    if t.shape != .Dict { return .Err("config must be a JSON object") }
+    let schema = field_raw(s.gear.meta, "configSchema")
+    if schema.starts_with("{") {
+        let f = js.Tree.read(schema) ?? return .Err("the plugin's configSchema is not valid")
+        match try fit_field(f, mut t, "config") { .Ok(_) => {}, .Err(e) => return .Err(e.message) }
+    } else if !t.keys.is_empty() { return .Err("plugin ${s.gear.key} takes no config; config must be {}") }
+    let done = t.write()
+    match s.start() {
+        .Err(why) => return .Err(why),
+        .Ok(p) => {
+            let p = p
+            if p.has("validateConfig") {
+                let seen = lend_words(mut p, s.gear.meta, done)
+                match try p.call("validateConfig", [seen]) { .Ok(_) => {}, .Err(e) => return .Err(if e.thrown { e.message } else { "plugin ${s.gear.key} validateConfig failed" }) }
+            }
+        }
+    }
+    .Ok(done)
+}
+
+/// A model rule: a name, or `re:` and a pattern.
+pub fn model_fits(rules: [str], model: str, base: str) -> bool {
+    if rules.is_empty() { return true }
+    for r in rules {
+        if r.starts_with("re:") {
+            let rule = r[3..r.len()].clone()
+            if !rule.is_empty() && ((js.rule_fits(rule, model) ?? false) || (js.rule_fits(rule, base) ?? false)) { return true }
+        } else if !r.is_empty() && (r == model || r == base) { return true }
+    }
+    false
+}
+
+priv fn alike_scope(a: str, b: str) -> bool {
+    for key in ["models", "channel_types"] {
+        let x = field_items(a, key)
+        // A plugin says `channelTypes`, a confirmation `channel_types`.
+        let y = field_items(b, key)
+        if y.is_empty() && key == "channel_types" { y = field_items(b, "channelTypes") }
+        x.sort()
+        y.sort()
+        if x.len() != y.len() { return false }
+        for i in 0..x.len() { if x[i] != y[i] { return false } }
+    }
+    true
+}
+
+/// The list as it will be kept, or why it will not.
+priv fn tidy_sieves(move given: Vec<Sieve>) -> Result<Vec<Sieve>, str> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let saved = all_sieves()
+    let ids: Vec<str> = []
+    for s in given { if !s.id.is_empty() { if ids.contains(s.id) { return .Err("Request plugin instance id ${s.id} is used more than once") }; ids.push(s.id.clone()) } }
+    let out: Vec<Sieve> = []
+    for s in move given {
+        s.name = s.name.trim().clone()
+        if s.name.is_empty() || chars_in(s.name) > 64.0 { return .Err("Request plugin instance names must be 1 to 64 characters") }
+        while s.id.is_empty() {
+            let id = "rp_${std.text.ascii_lower_str(random_text(8))}"
+            if !ids.contains(id) { s.id = id.clone(); ids.push(id) }
+        }
+        for g in s.groups { if g.trim().is_empty() { return .Err("Request plugin instance ${s.name} has an empty group") } }
+        let models: Vec<str> = []
+        for given_name in s.models {
+            let m = given_name.trim().clone()
+            if m.is_empty() { return .Err("Request plugin instance ${s.name} has an empty model name") }
+            if chars_in(m) > 128.0 { return .Err("Request plugin instance ${s.name} has a model name longer than 128 characters") }
+            if m.starts_with("re:") && s.scope.is_empty() && (m.len() == 3 || (try js.read_rule(m[3..m.len()])).is_err()) { return .Err("Request plugin instance ${s.name} has an invalid model regex $m") }
+            if !models.contains(m) { models.push(m) }
+        }
+        if models.len() > 100 { return .Err("Request plugin instance ${s.name} lists more than 100 models") }
+        s.models = models
+        let old: Option<Sieve> = .None
+        for o in saved { if o.id == s.id { old = .Some(Sieve.of(js.Tree.read(o.json(true)) ?? js.Tree.dict())) } }
+        let found = strainer(s.plugin)?
+        if found is .Some(f) { if f.hooks.is_empty() { return .Err("Plugin ${s.plugin} has no request processing hooks") } }
+        if !s.hash.is_empty() {
+            let same = match old { .Some(o) => o.hash == s.hash && o.plugin == s.plugin, .None => false }
+            if !same { return .Err("Review media access for ${s.plugin} again before saving") }
+        }
+        if !s.scope.is_empty() {
+            let own = match found { .Some(f) => field_raw(f.gear.meta, "scope"), .None => "null" }
+            let kept = match old { .Some(o) => o.plugin == s.plugin && !o.scope.is_empty() && alike_scope(o.scope, s.scope), .None => false }
+            if !(own.starts_with("{") && alike_scope(s.scope, own)) && !kept { return .Err("Plugin ${s.plugin} changed where it runs; review it again before saving") }
+            let types = field_items(s.scope, "channel_types")
+            let rules = field_texts(s.scope, "models")
+            let versioned = false
+            for r in rules { if r.starts_with("re:") { versioned = true } }
+            s.global = false
+            s.groups = []
+            s.models = []
+            s.scope = "{\"models\":${names(rules)},\"channel_types\":${jlist(types)}${if versioned { ",\"model_rule_version\":1" } else { "" }}}"
+        }
+        match found {
+            .None => if s.enabled { return .Err("Plugin ${s.plugin} is not installed or is turned off") },
+            .Some(f) => {
+                if s.enabled && !f.lacks().is_empty() { return .Err("Plugin ${s.plugin} needs ${f.lacks()}, which this gateway does not support yet") }
+                match fit_config(f, s.config) { .Ok(c) => s.config = c, .Err(why) => return .Err("Request plugin instance ${s.name} has an invalid config: $why") }
+            }
+        }
+        out.push(s)
+    }
+    .Ok(out)
+}
+
+priv fn sieves_json(list: [Sieve], whole: bool) -> str { let out: Vec<str> = []; for s in list { out.push(s.json(whole)) }; jlist(out) }
+
+/// Everything under `/api/request_plugin`.
+pub fn sieve_page(req: http.Request, route: str, user: User) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if route == "GET /api/request_plugin/instances" { return ok_data("{\"instances\":${sieves_json(all_sieves(), user.role >= ROLE_ROOT)}}") }
+    let t = js.Tree.read(std.text.from_utf8_lossy(req.body_bytes())) ?? return refuse_status(400, "Invalid parameters")
+    if route == "PUT /api/request_plugin/instances" {
+        let given: Vec<Sieve> = []
+        if t.member("instances") is .Some(l) { for one in l.values { given.push(Sieve.of(one)) } }
+        return match tidy_sieves(move given)? {
+            .Err(why) => refuse_status(400, why),
+            .Ok(list) => {
+                let text = sieves_json(list, true)
+                if text.len() > MOST_SIEVE_BYTES { return refuse_status(400, "Request plugin settings must not exceed $MOST_SIEVE_BYTES bytes") }
+                set_option(SIEVES_OPTION, text)?
+                ok_data("{\"instances\":$text}")
+            }
+        }
+    }
+    if route != "POST /api/request_plugin/dry_run" { return json_reply(404, "{\"error\":{\"message\":\"Invalid URL\",\"type\":\"invalid_request_error\"}}") }
+    let format = t.words("format")
+    let model = t.words("model")
+    let body = t.member("body") ?? js.Tree {}
+    if format.is_empty() || model.is_empty() || body.shape != .Dict { return refuse_status(400, "A dry run needs a format, a model and a JSON object body") }
+    let reply: Option<str> = match t.member("reply") { .Some(r) => if r.is_text() { .Some(r.shown()) } else { .None }, .None => .None }
+    if reply is .Some(r) { if r.len() > 16_384 { return refuse_status(400, "A dry run reply must not exceed 16384 bytes") } }
+    let list: Vec<Sieve> = []
+    if t.member("instance") is .Some(one) && one.shape == .Dict {
+        let s = Sieve.of(one)
+        s.enabled = true
+        if s.name.trim().is_empty() { s.name = s.plugin.clone() }
+        match tidy_sieves([s])? { .Err(why) => return refuse_status(400, why), .Ok(l) => { for x in move l { x.global = true; x.models = []; x.scope = ""; list.push(x) } } }
+    } else { list = all_sieves() }
+    let ask = Sift { format, path: t.words("path"), model: model.clone(), upstream: model.clone(), base: base_model(model), group: t.words("group"), user_id: user.id, username: user.username.clone(), body: body.write() }
+    let id = match t.member("channel_id") { .Some(n) => std.num.parse_i64(n.raw) ?? 0, .None => 0 }
+    let bound: (i64, Vec<str>) = (0, [])
+    if id > 0 {
+        let .Some(c) = Channel.find(id) else { return refuse_status(400, "Channel does not exist") }
+        bound = (c.kind, bound_sieves(c.setting))
+    }
+    let named = match named_intent(model) { .Some((_, i)) => i.as_effort().word().clone(), .None => "" }
+    ok_data(dry_run(move list, move ask, id, bound.0, bound.1, named, reply)?)
+}
+
+/// The entries that a channel asks for by name.
+pub fn bound_sieves(setting: str) -> Vec<str> { if setting.is_empty() { [] } else { field_texts(setting, "request_plugins") } }
+
+/// The models that enabled channels offer.
+pub fn models_in_use() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    for c in all_channels()? {
+        if c.status != CHANNEL_ENABLED { continue }
+        for m in c.models.split(",") { let name = m.trim(); if !name.is_empty() && !out.contains(name) { out.push(name.clone()) } }
+    }
+    out.sort()
+    out
+}

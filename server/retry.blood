@@ -19,6 +19,8 @@ priv struct Beat { conn: http.ConnId, meta: http.RequestMeta, minor: u8, every_n
 
 /// How much of a failed reply is read before moving on.
 priv const MAX_FAILURE_BYTES: u64 = 65_536
+/// Of an answer to the gateway itself, such as a long list of models or prices.
+priv const MAX_ERRAND_BYTES: u64 = 10_485_760
 
 pub layer PipeLane.Retry(flights: std.sync.Shared<std.sync.Mutex<Map<u64, Flight>>>): http.PipeLane
     needs { http.PipeLane, http.HostLookup, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio }
@@ -78,7 +80,8 @@ pub layer PipeLane.Retry(flights: std.sync.Shared<std.sync.Mutex<Map<u64, Flight
                         out.push(.Chunk { conn, meta, flight, chunk, done, minor })
                         continue
                     }
-                    if !done && size.to_u64() < MAX_FAILURE_BYTES && read_on(reactor_id, mut poll, conn, now_ns, mut more) { continue }
+                    let most = std.sync.Shared.with_mutex(flights, { all => match all.get_view(meta.request_id) { .Some(f) => if f.errand.is_some() { MAX_ERRAND_BYTES } else if f.sieves.ear.is_some() && !f.stream { MAX_KEPT_BYTES } else { MAX_FAILURE_BYTES }, .None => MAX_FAILURE_BYTES } })
+                    if !done && size.to_u64() < most && read_on(reactor_id, mut poll, conn, now_ns, mut more) { continue }
                     if !done { http.PipeLane.finish_conn(reactor_id, mut poll, conn, true, now_ns) }
                     let kept = std.sync.Shared.with_mutex(held, { mut all => all.remove(conn.raw()) })
                     if kept is .Some(h) { decide(flights, reactor_id, move h, mut out) }
@@ -148,7 +151,7 @@ priv fn keeps_back(flights: std.sync.Shared<std.sync.Mutex<Map<u64, Flight>>>, i
     std.sync.Shared.with_mutex(flights, { mut all =>
         let back = false
         let _ = all.modify(id, { mut f =>
-            back = f.is_test || f.errand.is_some() || (match f.through { .Some(t) => !t.is_fine(status), .None => false }) || (f.may_go_on() && code_in(f.retry_on, status))
+            back = f.is_test || f.errand.is_some() || (match f.through { .Some(t) => !t.is_fine(status), .None => false }) || (f.may_go_on() && code_in(f.retry_on, status)) || (status == 200 && !f.stream && f.sieves.ear.is_some())
             if !back {
                 // This reply is final, so the request is not needed again.
                 f.body = []
@@ -231,6 +234,13 @@ priv fn decide(flights: std.sync.Shared<std.sync.Mutex<Map<u64, Flight>>>, react
             status = 200
             headers = http.ClientHeaders.new()
             let _ = try headers.set("Content-Type", "application/json; charset=utf-8")
+        } else if status == 200 && f.sieves.ear.is_some() {
+            // Plugins read the reply before the caller does.
+            let (now, said) = f.hear_all(body, std.sys.Clock.now())
+            status = now
+            body = std.bytes.of_str(said).clone()
+            if now != 200 { headers = http.ClientHeaders.new() }
+            let _ = try headers.set("Content-Type", "application/json; charset=utf-8")
         } else if code_in(f.retry_on, status) {
             let failed = f.channel_id
             let group = f.group.clone()
@@ -247,6 +257,14 @@ priv fn decide(flights: std.sync.Shared<std.sync.Mutex<Map<u64, Flight>>>, react
                 if http.PipeLane.enqueue(reactor_id, h.conn, h.meta, move upstream, http.FlightId.new(id), h.head_only, h.minor) { return }
                 out.push(.Abort { conn: h.conn })
                 return
+            }
+            if f.stop is .Some(x) {
+                status = x.status()
+                body = std.bytes.of_str(x.answer(f.way, false, f.request_id)).clone()
+                f.ready = true
+                f.status = status
+                headers = http.ClientHeaders.new()
+                let _ = try headers.set("Content-Type", "application/json; charset=utf-8")
             }
         }
         std.sync.Shared.with_mutex(flights, { mut all => all.insert(id, move f) })

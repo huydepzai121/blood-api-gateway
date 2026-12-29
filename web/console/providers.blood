@@ -55,7 +55,7 @@ pub fn providers() -> Vec<Provider> {
         Provider { kind: 5, name: "MjProxyPlus", about: "Generate Midjourney images through MjProxyPlus", icon: "brand-midjourney", plugin: "" },
         Provider { kind: 53, name: "Submodel", about: "Connect to Submodel model services", icon: "brand-openai", plugin: "" },
         Provider { kind: 56, name: "Replicate", about: "Access hosted model predictions through Replicate", icon: "brand-replicate", plugin: "" },
-        Provider { kind: 63, name: "SGLang", about: "Connect to self-hosted models served by SGLang", icon: "brand-openai", plugin: "" },
+        Provider { kind: 63, name: "SGLang", about: "Connect to self-hosted models served by SGLang", icon: "brand-sglang", plugin: "" },
     ]
 }
 

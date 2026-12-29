@@ -299,17 +299,15 @@ priv fn service_buttons(s: State, class: str, mut v: web.View<Msg>) {
             }
         }
         box(mut v, "flex flex-col gap-2") { v =>
-            for i in 0u32..4u32 {
-                if s.service_on(i) {
-                    v.button { v =>
-                        v.class(OAUTH_BUTTON)
-                        v.attr("type", "button")
-                        v.attr("data-slot", "button")
-                        v.disabled(off)
-                        v.on_click(.UseService(i))
-                        service_icon(i, "h-4 w-4", false, mut v)
-                        v.text({if i == 0 && s.door.leaving == 0 { "Redirecting to GitHub..." } else { "Continue with ${s.service_name(i)}" }})
-                    }
+            for i in s.services([5, 0, 1, 2, 3, 4]) {
+                v.button { v =>
+                    v.class(OAUTH_BUTTON)
+                    v.attr("type", "button")
+                    v.attr("data-slot", "button")
+                    v.disabled(off)
+                    v.on_click(.UseService(i))
+                    service_icon(i, if i == 4 { "" } else { "h-4 w-4" }, false, mut v)
+                    v.text({if i == 0 && s.door.leaving == 0 { "Redirecting to GitHub..." } else { "Continue with ${s.service_name(i)}" }})
                 }
             }
         }
@@ -322,7 +320,111 @@ pub fn service_icon(i: u32, size: str, always: bool, mut v: web.View<Msg>) {
         0 => icon(mut v, "brand-github", "24", "[&>path]:stroke-current $size"),
         1 => icon(mut v, "brand-discord", "24", "[&>path]:stroke-current $size"),
         2 => if always { icon(mut v, "shield", "24", size) },
-        _ => icon(mut v, "brand-linuxdo", "16", size),
+        3 => icon(mut v, "brand-linuxdo", "16", size),
+        4 => if always { icon(mut v, "send", "24", size) } else { icon(mut v, "brand-telegram", "24", "[&>path]:stroke-current") },
+        WECHAT => icon(mut v, "brand-wechat", "20", "fill-current $size"),
+        _ => if always { icon(mut v, "link2", "24", size) },
+    }
+}
+
+/// Signing in with a code that a WeChat account hands out.
+pub fn draw_wechat_in(s: State, mut v: web.View<Msg>) {
+    let off = s.busy || s.wechat.trim().is_empty() || (!s.agree && (s.site.user_agreement_enabled || s.site.privacy_policy_enabled))
+    let title = "WeChat sign in"
+    v.div { v =>
+        v.class(OVERLAY_DIALOG)
+        if true { v.attr("data-open", "") }
+        v.attr("role", "presentation")
+        v.attr("data-slot", "dialog-overlay")
+        v.on_click(.CloseDialog)
+    }
+    v.div { v =>
+        v.class(WX_BOX)
+        if true { v.attr("data-open", "") }
+        v.attr("role", "dialog")
+        v.attr("aria-modal", "true")
+        v.attr("aria-label", title)
+        v.attr("tabindex", "-1")
+        v.attr("data-slot", "dialog-content")
+        v.attr("style", "--dialog-content-height: auto;")
+        v.div { v =>
+            v.class("flex flex-col gap-2 flex-shrink-0 text-left")
+            v.attr("data-slot", "dialog-header")
+            v.h2 { v =>
+                v.class("text-base leading-none font-medium")
+                v.attr("data-slot", "dialog-title")
+                v.text(title)
+            }
+            v.p { v =>
+                v.class("text-muted-foreground *:[a]:hover:text-foreground text-sm *:[a]:underline *:[a]:underline-offset-3")
+                v.attr("data-slot", "dialog-description")
+                v.text("Scan the QR code to follow the official account and send the message “验证码” to receive your verification code.")
+            }
+        }
+        box(mut v, "-mx-1 min-h-0 overflow-x-hidden overflow-y-auto overscroll-contain h-[var(--dialog-content-height)]") { v =>
+            box(mut v, DIALOG_BODY_WIDE) { v =>
+                wechat_picture(s, "h-40 w-40 rounded-md border object-contain", mut v)
+                v.form { v =>
+                    v.class("grid gap-2")
+                    v.on_submit(.SendWechat)
+                    v.label { v =>
+                        v.class(LABEL_LINE)
+                        v.attr("data-slot", "label")
+                        v.attr("for", "wechat-code")
+                        v.text("Verification code")
+                    }
+                    v.input { v =>
+                        v.class(INPUT)
+                        v.attr("id", "wechat-code")
+                        v.attr("type", "text")
+                        v.attr("data-slot", "input")
+                        v.attr("autocomplete", "one-time-code")
+                        v.attr("placeholder", "Enter the verification code")
+                        v.prop_str("value", s.wechat)
+                        v.on_input(.Type(.WechatCode))
+                    }
+                }
+            }
+        }
+        v.div { v =>
+            v.class(DIALOG_BAR)
+            v.attr("data-slot", "dialog-footer")
+            v.button { v =>
+                v.class(BTN_OUTLINE)
+                v.attr("type", "button")
+                v.attr("data-slot", "button")
+                v.disabled(s.busy)
+                v.on_click(.CloseDialog)
+                v.text("Cancel")
+            }
+            v.button { v =>
+                v.class(BTN_GAP)
+                v.attr("type", "button")
+                v.attr("id", "dialog-ok")
+                v.attr("data-slot", "button")
+                v.disabled(off)
+                v.on_click(.SendWechat)
+                if s.busy {
+                    icon(mut v, "loader-circle", "24", "h-4 w-4 animate-spin")
+                }
+                v.text("Confirm")
+            }
+        }
+        dialog_cross(.CloseDialog, mut v)
+    }
+}
+
+pub fn wechat_picture(s: State, class: str, mut v: web.View<Msg>) {
+    if s.site.wechat_qrcode.is_empty() {
+        leaf(mut v, "p", "text-muted-foreground text-sm", "QR code is not configured. Please contact support.")
+    } else {
+        box(mut v, "flex justify-center") { v =>
+            v.el("img") { v =>
+                v.class(class)
+                v.attr("src", s.site.wechat_qrcode)
+                v.attr("alt", "WeChat login QR code")
+            }
+        }
     }
 }
 
@@ -584,7 +686,9 @@ pub fn draw_reset(s: State, mut v: web.View<Msg>) {
 
 /// Shown while the answer of a sign-in service is checked.
 pub fn draw_callback(s: State, i: u32, mut v: web.View<Msg>) {
-    let name = if i == 1 { "account" } else { SERVICES[i.to_u64()].1 }
+    let known = i != 1 && i < 6
+    let name = if known { SERVICES[i.to_u64()].1.clone() } else { "account" }
+    let (title, text) = if s.door.proving { ("Verifying your $name account", "Confirming the account linked to your profile.") } else if s.door.linking { ("Binding your $name account", "Hang tight while we securely link this account to your profile.") } else { ("Signing you in with $name", "Hang tight while we finish connecting your account.") }
     box(mut v, "relative grid h-svh max-w-none") { v =>
         auth_frame_brand(s, mut v)
         box(mut v, "container flex items-center pt-16 sm:pt-0") { v =>
@@ -592,15 +696,15 @@ pub fn draw_callback(s: State, i: u32, mut v: web.View<Msg>) {
                 box(mut v, "w-full space-y-8") { v =>
                     box(mut v, "flex flex-col items-center space-y-4 text-center") { v =>
                         box(mut v, "bg-muted flex h-16 w-16 items-center justify-center rounded-2xl") { v =>
-                            if i == 1 {
+                            if !known {
                                 icon(mut v, "user-round", "24", "h-8 w-8")
                             } else {
                                 service_icon(i, "h-8 w-8", true, mut v)
                             }
                         }
                         box(mut v, "space-y-2") { v =>
-                            leaf(mut v, "h2", "text-center text-2xl font-semibold tracking-tight", if s.door.linking { "Binding your $name account" } else { "Signing you in with $name" })
-                            leaf(mut v, "p", "text-muted-foreground text-sm sm:text-base", if s.door.linking { "Hang tight while we securely link this account to your profile." } else { "Hang tight while we finish connecting your account." })
+                            leaf(mut v, "h2", "text-center text-2xl font-semibold tracking-tight", title)
+                            leaf(mut v, "p", "text-muted-foreground text-sm sm:text-base", text)
                         }
                     }
                     box(mut v, "space-y-4 text-center") { v =>

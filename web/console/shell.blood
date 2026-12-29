@@ -33,6 +33,7 @@ priv fn draw_page(s: State, mut v: web.View<Msg>) {
         menu_backdrop(mut v)
         draw_lang_menu(s, mut v)
     }
+    if s.dialog == Dialog.WechatIn { draw_wechat_in(s, mut v) }
     toaster(s, mut v)
     v.span { v =>
         v.attr("id", LINK_OPENER)
@@ -80,6 +81,7 @@ priv fn draw_shell(s: State, mut v: web.View<Msg>) {
                             .Vendors => draw_vendors(s, mut v),
                             .Deployments => draw_deployments(s, mut v),
                             .Plugins => draw_plugins(s, mut v),
+                            .Sieves => draw_sieves(s, mut v),
                             .Settings(n) => draw_settings(s, n, mut v),
                             .Keys => draw_keys(s, mut v),
                             .Logs => draw_logs(s, mut v),
@@ -139,6 +141,8 @@ pub fn draw_layers(s: State, mut v: web.View<Msg>) {
         .DropOff => confirm_dialog(s, "Delete All Disabled Channels?", "This will permanently delete all manually and automatically disabled channels. This action cannot be undone.", "Continue", mut v),
         .FixChannels => ask_dialog(s, "Repair channel consistency?", "This will rebuild the channel routing index from every channel configuration, including supported models, groups, priorities, and weights. Routing may be briefly incomplete while the rebuild is running. Continue?", "Repair", false, mut v),
         .Balance => draw_balance(s, mut v),
+        .EngineLook => draw_engine(s, mut v),
+        .NewCodes => draw_new_codes(s, mut v),
         .CopyChannel => draw_copy_channel(s, mut v),
         .PickModels => draw_pick_models(s, mut v),
         .TestModels => draw_test_models(s, mut v),
@@ -154,7 +158,12 @@ pub fn draw_layers(s: State, mut v: web.View<Msg>) {
         .AdjustQuota(_) => draw_quota(s, mut v),
         .RateSet => draw_rate_set(s, mut v),
         .Rate => draw_rate(s, mut v),
-        .Verify => draw_verify(s, mut v),
+        .Verify => {
+            if s.proof is .Untie(_, _) {
+                draw_ties(s, mut v)
+            }
+            draw_verify(s, mut v)
+        }
         .EndSession(i) => draw_end_session(s, i, mut v),
         .EndOthers => confirm_dialog(s, "Sign out other sessions?", "Every other device will lose access immediately. This device will remain signed in.", "Sign out others", mut v),
         .ChangePassword => draw_change_password(s, mut v),
@@ -167,6 +176,9 @@ pub fn draw_layers(s: State, mut v: web.View<Msg>) {
         .Rig(form) => draw_rig_form(s, form, mut v),
         .DeleteRig(i) => draw_delete_rig(s, i, mut v),
         .GearsOff | .GearSwitch | .GearDrop | .GearUsed => draw_gear_question(s, mut v),
+        .FlockTag | .FlockDrop | .FlockStep | .FlockEdit | .FlockMany | .MapAdd | .MapMissing => draw_flock_dialog(s, mut v),
+        .Watch => draw_watch(s, mut v),
+        .SyncPrices | .SyncFacts | .Missing => draw_sync_dialog(s, mut v),
         .GearUpload => draw_gear_upload(s, mut v),
         .GearSources => draw_gear_sources(s, mut v),
         .LogDetails(i) => draw_log_details(s, i, mut v),
@@ -185,6 +197,15 @@ pub fn draw_layers(s: State, mut v: web.View<Msg>) {
         .CreemConfirm(i) => draw_creem_confirm(s, i, mut v),
         .BindEmail => draw_bind_email(s, mut v),
         .BindGo => draw_bind_go(s, mut v),
+        .WechatIn => {},
+        .WechatBind => draw_wechat_bind(s, mut v),
+        .Unlink(id) => draw_unlink(s, id, mut v),
+        .Ties(_) => draw_ties(s, mut v),
+        .Realm => draw_realm_form(s, mut v),
+        .DropRealm(id) => confirm_dialog(s, "Delete Provider", s.say("Are you sure you want to delete \"{{name}}\"? Users who authenticated with this provider will no longer be able to log in.", [("name", s.realm_name(id))]), "Delete", mut v),
+        .Sieve => draw_sieve(s, mut v),
+        .SieveDry => draw_sieve_dry(s, mut v),
+        .DropSieve(i) => confirm_dialog(s, "Delete instance?", s.say("{{name}} stops processing requests, including on channels that added it.", [("name", if i < s.sieves.list.len() { s.sieves.list[i].name.clone() } else { "" })]), "Delete", mut v),
         .HumanCheck => draw_human_check(s, mut v),
         .StepSetup => draw_step_setup(s, mut v),
         .StepCodes => draw_step_codes(s, mut v),
@@ -214,6 +235,9 @@ pub fn draw_layers(s: State, mut v: web.View<Msg>) {
             .OrdersSize => draw_order_sizes(s, mut v),
             .PassDomain => draw_pass_domains(s, mut v),
             .PageSize => draw_page_sizes(s, mut v),
+            .Sync(m) => draw_sync_menu(s, m, mut v),
+            .Realm(m) => draw_realm_menu(s, m, mut v),
+            .Sieve(m) => draw_sieve_menu(s, m, mut v),
             .SideChat => draw_side_chats(s, mut v),
             .CcModel(i) => draw_cc_models(s, i, mut v),
             .KeyRow(id) => draw_key_menu(s, id, mut v),
@@ -256,6 +280,7 @@ pub fn draw_layers(s: State, mut v: web.View<Msg>) {
             .VendorRow(id) => draw_vendor_menu(s, id, mut v),
             .RigRow(i) => draw_rig_menu(s, i, mut v),
             .RigState => draw_rig_states(s, mut v),
+            .FlockRow(_) | .FlockKnown | .FlockGroups | .MapCell(_, _) | .MapRule | .MapHelp => draw_flock_menu(s, mut v),
             .GearRow(_) | .GearHelp | .GearOrder(_) | .GearAgainst | .GearHook | .GearSite => draw_gear_menu(s, mut v),
             .RigKind | .RigSpots | .RigMoney | .RigBox | .RigStream => draw_rig_choices(s, mut v),
             .Bell => draw_bell(s, mut v),

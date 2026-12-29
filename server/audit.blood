@@ -41,6 +41,7 @@ priv struct AuditBody {
     mode: str = "",
     method: str = "",
     scope: str = "",
+    tag: str = "",
     flow_token: str = "",
     preview: bool = false,
     key: str = "",
@@ -80,7 +81,7 @@ priv fn route_name(path: str) -> str {
     for one in path.split("/") {
         let part = one.clone()
         let known = part == "settings" || part == "test-connection" || part == "price-estimation"
-        let shown = if plugged && before == "task" { ":key" } else if plugged && before == "versions" { ":version" } else if before == "deployments" && !part.is_empty() && !known { ":id" } else if !part.is_empty() && (try std.num.parse_u64(part)).ok().is_some() { ":id" } else if before == "sessions" && part != "revoke-others" && !part.is_empty() { ":session_id" } else { part.clone() }
+        let shown = if before == "bindings" && !part.is_empty() { if path.contains("/oauth/bindings/") { ":provider_id" } else { ":binding_type" } } else if plugged && before == "task" { ":key" } else if plugged && before == "versions" { ":version" } else if before == "deployments" && !part.is_empty() && !known { ":id" } else if !part.is_empty() && (try std.num.parse_u64(part)).ok().is_some() { ":id" } else if before == "sessions" && part != "revoke-others" && !part.is_empty() { ":session_id" } else { part.clone() }
         before = part
         out.push(shown)
     }
@@ -157,7 +158,12 @@ pub fn Audit.of(req: http.Request, path: str) -> Option<Audit> needs { sql.Db, s
         "POST /api/oauth/email/bind/start" => { a.own("user.binding_start", "Account binding request"); a.kind = .OwnTry; a.params.push(("provider", "\"email\"")) },
         "POST /api/oauth/email/bind/resend" => { a.own("user.email_binding_resend", "Email confirmation code resend"); a.kind = .OwnTry },
         "POST /api/oauth/email/bind" => { a.own("user.binding_bind", "Account binding"); a.kind = .OwnTry; a.params.push(("provider", "\"email\"")) },
-        _ => {},
+        _ => if route == "/api/user/oauth/bindings/:provider_id" || route == "/api/user/oauth/bindings/:provider_id/unbind" {
+            a.own("user.binding_unbind", "Account unlinking")
+            a.kind = .OwnTry
+            let bits = clean.split("/")
+            a.params.push(("provider_id", "${std.num.parse_i64(if bits.len() > 5 { bits[5].clone() } else { "" }) ?? 0}"))
+        },
     }
     if !a.action.is_empty() { return .Some(a) }
     let parts = clean.split("/")
@@ -165,6 +171,7 @@ pub fn Audit.of(req: http.Request, path: str) -> Option<Audit> needs { sql.Db, s
         "channel" | "log" | "redemption" | "option" | "models" | "vendors" => true,
         "user" => asked == "POST /api/user" || asked == "PUT /api/user" || asked == "POST /api/user/manage" || asked == "POST /api/user/topup/complete" || route.starts_with("/api/user/:id"),
         "subscription" => route.starts_with("/api/subscription/admin"),
+        "custom-oauth-provider" => clean != "/api/custom-oauth-provider/discovery",
         "system-info" | "system-task" | "deployments" | "plugin" => true,
         _ => false,
     }
@@ -238,6 +245,21 @@ pub fn Audit.of(req: http.Request, path: str) -> Option<Audit> needs { sql.Db, s
             a.params.push(("sourceId", "$id"))
             a.params.push(("name", jstr(name)))
         },
+        "POST /api/channel/tag/enabled" | "POST /api/channel/tag/disabled" | "PUT /api/channel/tag" => {
+            let (name, verb) = if method == "PUT" { ("channel.tag_edit", "Edited") } else if asked.ends_with("enabled") { ("channel.tag_enable", "Enabled") } else { ("channel.tag_disable", "Disabled") }
+            a.done(name, "$verb channels with tag ${b.tag}")
+            a.params.push(("tag", jstr(b.tag)))
+        },
+        "POST /api/channel/upstream_updates/apply" => {
+            a.done("channel.upstream_apply", "Applied upstream model changes to channel (ID: ${b.id})")
+            a.params.push(("id", "${b.id}"))
+        },
+        "POST /api/channel/upstream_updates/apply_all" => {
+            let n = waiting_channels() ?? 0
+            a.done("channel.upstream_apply_all", "Applied upstream model changes to $n channels")
+            a.params.push(("count", "$n"))
+        },
+        "POST /api/channel/upstream_updates/detect_all" => a.done("channel.upstream_detect_all", "channel.upstream_detect_all"),
         "POST /api/channel/batch" | "POST /api/channel/batch/tag" | "POST /api/channel/status/batch" => {
             let ids = b.ids ?? []
             let n: i64 = 0
@@ -273,6 +295,8 @@ pub fn Audit.of(req: http.Request, path: str) -> Option<Audit> needs { sql.Db, s
         "POST /api/models" => a.listed("model.create"),
         "PUT /api/models" => a.listed("model.update"),
         "DELETE /api/models/:id" | "POST /api/models/:id/delete" => a.listed("model.delete"),
+        "POST /api/models/sync_upstream" => a.listed("model.metadata.sync"),
+        "POST /api/option/model_pricing" => a.listed("model.pricing.update"),
         "POST /api/deployments" => a.listed("deployment.create"),
         "PUT /api/deployments/:id" => a.listed("deployment.update"),
         "DELETE /api/deployments/:id" | "POST /api/deployments/:id/delete" => a.listed("deployment.delete"),
@@ -282,6 +306,18 @@ pub fn Audit.of(req: http.Request, path: str) -> Option<Audit> needs { sql.Db, s
         "POST /api/subscription/admin/plans" => a.listed("subscription.plan_create"),
         "PUT /api/subscription/admin/plans/:id" => a.listed("subscription.plan_update"),
         "POST /api/subscription/admin/bind" => a.listed("subscription.bind"),
+        "POST /api/custom-oauth-provider" => a.listed("custom_oauth.create"),
+        "PUT /api/custom-oauth-provider/:id" => a.listed("custom_oauth.update"),
+        "DELETE /api/custom-oauth-provider/:id" | "POST /api/custom-oauth-provider/:id/delete" => a.listed("custom_oauth.delete"),
+        "DELETE /api/user/:id/oauth/bindings/:provider_id" | "POST /api/user/:id/oauth/bindings/:provider_id/unbind" | "DELETE /api/user/:id/bindings/:binding_type" | "POST /api/user/:id/bindings/:binding_type/clear" => {
+            let name = if User.find(std.num.parse_i64(parts[3]) ?? 0) is .Some(u) { u.username.clone() } else { "" }
+            let custom = route.contains("/oauth/")
+            let kind = if custom { "custom_oauth" } else if parts.len() >= 6 { parts[5].lower() } else { "" }
+            a.done("user.binding_clear", "Cleared $kind binding for user $name")
+            a.params.push(("bindingType", jstr(kind)))
+            if custom && parts.len() >= 7 { a.params.push(("provider_id", "${std.num.parse_i64(parts[6]) ?? 0}")) }
+            a.params.push(("username", jstr(name)))
+        },
         "DELETE /api/log" | "POST /api/system-task/log-cleanup" => a.listed("log.cleanup_start"),
         _ => {},
     }
@@ -443,6 +479,16 @@ pub fn note_link(user: User, provider: str, success: bool, ip: str, agent: str, 
         op: "{\"action\":\"user.binding_bind\",\"params\":{\"provider\":${jstr(provider)},\"success\":$success}}", method: "GET", route: "/api/oauth/:provider",
         request: "{\"method\":\"GET\",\"route\":\"/api/oauth/:provider\",\"path\":\"/api/oauth/:provider\",\"status\":200,\"success\":$success}",
         status: 200, success, ip: ip.clone(), agent: agent.clone(),
+    }, rid)?
+}
+
+/// Notes a change confirmed with a linked account.
+pub fn note_proof(user: User, provider: str, scope: str, ip: str, agent: str, rid: str) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    put_line(AuditLine {
+        user_id: user.id, username: user.username.clone(), role: user.role, category: "security", action: "user.security_verify", content: "Completed security verification",
+        op: "{\"action\":\"user.security_verify\",\"params\":{\"method\":\"oauth\",\"provider\":${jstr(provider)},\"scope\":${jstr(scope)}}}", method: "GET", route: "/api/oauth/:provider",
+        request: "{\"method\":\"GET\",\"route\":\"/api/oauth/:provider\",\"path\":\"/api/oauth/:provider\",\"status\":200,\"success\":true}",
+        status: 200, success: true, ip: ip.clone(), agent: agent.clone(),
     }, rid)?
 }
 
