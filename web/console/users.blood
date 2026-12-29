@@ -555,7 +555,7 @@ pub fn draw_user_sorts(s: State, n: u32, mut v: web.View<Msg>) {
     }
 }
 
-priv fn sort_line(msg: Msg, icon_name: str, label: str, mut v: web.View<Msg>) {
+pub fn sort_line(msg: Msg, icon_name: str, label: str, mut v: web.View<Msg>) {
     v.div { v =>
         v.class(MENU_ITEM)
         v.attr("role", "menuitem")

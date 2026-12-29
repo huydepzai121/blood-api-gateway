@@ -1,0 +1,304 @@
+/// The model square: what is on offer, at which price, and how well it has worked lately.
+namespace server
+
+/// Name parts that give away a model's maker when the catalogue doesn't name one, longest first,
+/// with the maker's icon.
+priv const MAKERS: [(str, str, str); 30] = [
+    ("deepseek", "DeepSeek", "DeepSeek.Color"), ("moonshot", "Moonshot", "Moonshot"), ("chatglm", "智谱", "Zhipu.Color"),
+    ("command", "Cohere", "Cohere.Color"), ("hunyuan", "腾讯", "Hunyuan.Color"), ("minimax", "MiniMax", "Minimax.Color"),
+    ("mistral", "Mistral", "Mistral.Color"), ("whisper", "OpenAI", "OpenAI"), ("claude", "Anthropic", "Claude.Color"),
+    ("dall-e", "OpenAI", "OpenAI"), ("doubao", "字节跳动", "Doubao.Color"), ("gemini", "Google", "Gemini.Color"),
+    ("jimeng", "即梦", "Jimeng.Color"), ("ernie", "百度", "Wenxin.Color"), ("kling", "快手", "Kling.Color"),
+    ("llama", "Meta", "Ollama"), ("spark", "讯飞", "Spark.Color"), ("@cf/", "Cloudflare", "Cloudflare.Color"),
+    ("abab", "MiniMax", "Minimax.Color"), ("glm-", "智谱", "Zhipu.Color"), ("grok", "xAI", "XAI"),
+    ("jina", "Jina", "Jina"), ("kimi", "Moonshot", "Moonshot"), ("qwen", "阿里巴巴", "Qwen.Color"),
+    ("vidu", "Vidu", "Vidu"), ("360", "360", "Ai360.Color"), ("gpt", "OpenAI", "OpenAI"),
+    ("o1", "OpenAI", "OpenAI"), ("o3", "OpenAI", "OpenAI"), ("yi", "零一万物", "Yi.Color"),
+]
+
+/// The groups `user` may choose, or anyone when nobody is signed in.
+priv fn open_groups(user: Option<User>) -> Vec<Group> needs { sql.Db } {
+    let out: Vec<Group> = []
+    for g in all_groups() {
+        let own = if user is .Some(u) { u.grp == g.name } else { false }
+        if g.selectable == "true" || own { out.push(g.clone()) }
+    }
+    out
+}
+
+/// A model that enabled channels offer, with the groups and formats it can be called in.
+priv struct Offer { name: str, groups: Vec<str>, ends: Vec<str> }
+
+priv fn offers(open: [Group]) -> Vec<Offer> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Offer> = []
+    for c in all_channels()? {
+        if c.status != CHANNEL_ENABLED { continue }
+        let mine: Vec<str> = []
+        for g in split_names(c.grp) { for o in open { if o.name == g { mine.push(g.clone()) } } }
+        if mine.is_empty() { continue }
+        let ends: Vec<str> = match c.speech() {
+            .Some(.Claude) => ["anthropic", "openai"],
+            .Some(.Gemini) => ["gemini", "openai"],
+            _ => ["openai"],
+        }
+        for name in split_names(c.models) {
+            let at = -1
+            for i in 0..out.len() { if out[i].name == name { at = i.to_i64() } }
+            if at < 0 {
+                out.push(Offer { name: name.clone(), groups: [], ends: [] })
+                at = out.len().to_i64() - 1
+            }
+            let o = at.to_u64()
+            for g in mine { if !out[o].groups.contains(g) { out[o].groups.push(g.clone()) } }
+            for e in ends { if !out[o].ends.contains(e) { out[o].ends.push(e.clone()) } }
+        }
+    }
+    out.sort_by_key({ o => o.name.clone() })
+    out
+}
+
+priv fn path_of(end: str) -> str {
+    match end {
+        "anthropic" => "/v1/messages",
+        "gemini" => "/v1beta/models/{model}:generateContent",
+        "openai-response" => "/v1/responses",
+        "jina-rerank" => "/v1/rerank",
+        "image-generation" => "/v1/images/generations",
+        "embeddings" => "/v1/embeddings",
+        _ => "/v1/chat/completions",
+    }
+}
+
+@derive(sql.Row)
+priv struct Used { model_name: str, requests: i64, tokens: i64 }
+
+/// Listed models with usage in the last `days` days, most used first.
+priv fn by_usage(listed: Vec<str>, days: i64, by_tokens: bool) -> Vec<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let since = now_s() - days * 86_400
+    let order = if by_tokens { "tokens" } else { "requests" }
+    let rows = sql"SELECT model_name, count(*) AS requests, coalesce(sum(prompt_tokens + completion_tokens), 0) AS tokens FROM logs WHERE type = $LOG_CONSUME AND created_at >= $since GROUP BY model_name ORDER BY ${sql.unsafe_raw(order)} DESC, model_name".query_as<Used>()?
+    let out: Vec<str> = []
+    for r in rows {
+        if listed.contains(r.model_name) && (if by_tokens { r.tokens } else { r.requests }) > 0 { out.push(r.model_name.clone()) }
+    }
+    out
+}
+
+/// `GET /api/pricing`: the models on offer, their prices, makers and groups.
+pub fn price_list(user: Option<User>) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let open = open_groups(user)
+    let catalogue = all_models()?
+    let makers: Vec<str> = []
+    let own = sql"SELECT ${sql.unsafe_raw(VENDOR_COLUMNS)} FROM vendors ORDER BY id".query_as<Vendor>()?
+    for m in own {
+        makers.push("{\"id\":${m.id},\"name\":${jstr(m.name)},\"description\":${jstr(m.description)},\"icon\":${jstr(m.icon)}}")
+    }
+    let guessed: Vec<i64> = []
+    let listed: Vec<str> = []
+    let items: Vec<str> = []
+    let formats: Vec<str> = []
+    for o in offers(open)? {
+        let about = ""
+        let tags = ""
+        let icon = ""
+        let maker: i64 = 0
+        let ends = o.ends.clone()
+        if entry_for(catalogue, o.name) is .Some(i) {
+            let m = catalogue[i]
+            if m.status != 1 { continue }
+            about = m.description.clone()
+            tags = m.tags.clone()
+            icon = m.icon.clone()
+            maker = m.vendor_id
+            let set = endpoint_names(m.endpoints)
+            if !set.is_empty() { ends = set }
+        } else {
+            let low = std.text.ascii_lower_str(o.name)
+            for i in 0..MAKERS.len() {
+                if maker != 0 || !low.contains(MAKERS[i].0) { continue }
+                for m in own { if m.name == MAKERS[i].1 { maker = m.id } }
+                if maker == 0 {
+                    // The first entry of a maker stands for all of its entries.
+                    let first = i
+                    for k in 0..i { if first == i && MAKERS[k].1 == MAKERS[i].1 { first = k } }
+                    maker = -1001 - first.to_i64()
+                    if !guessed.contains(maker) {
+                        guessed.push(maker)
+                        makers.push("{\"id\":$maker,\"name\":${jstr(MAKERS[i].1)},\"icon\":${jstr(MAKERS[i].2)}}")
+                    }
+                }
+            }
+        }
+        for e in ends { if !formats.contains(e) { formats.push(e.clone()) } }
+        listed.push(o.name.clone())
+        let p = price_in_force(o.name) ?? Price { per_call: -1.0, model: 37.5, completion: 1.0, cache: 1.0 }
+        let kind: i64 = if p.per_call >= 0.0 { 1 } else { 0 }
+        let line = "{\"model_name\":${jstr(o.name)},\"description\":${jstr(about)},\"icon\":${jstr(icon)},\"tags\":${jstr(tags)},\"vendor_id\":$maker,\"quota_type\":$kind,"
+        line.push("\"model_ratio\":${jnum(p.model)},\"model_price\":${jnum(std.num.max(p.per_call, 0.0))},\"completion_ratio\":${jnum(p.completion)},")
+        if p.cache != 1.0 { line.push("\"cache_ratio\":${jnum(p.cache)},") }
+        line.push("\"owner_by\":\"\",\"enable_groups\":${names(o.groups)},\"supported_endpoint_types\":${names(ends)}}")
+        items.push(line)
+    }
+    let ratios: Vec<str> = []
+    let usable: Vec<str> = []
+    for g in open {
+        ratios.push("${jstr(g.name)}:${jnum(g.factor())}")
+        usable.push("${jstr(g.name)}:${jstr(if g.description.is_empty() { g.name } else { g.description })}")
+    }
+    let paths: Vec<str> = []
+    for e in formats { paths.push("${jstr(e)}:{\"path\":${jstr(path_of(e))},\"method\":\"POST\"}") }
+
+    let days = setting_int("model_square_setting.sort_days")
+    let requests = by_usage(listed, days, false)?
+    let tokens = by_usage(listed, days, true)?
+    let mode = setting("model_square_setting.sort_mode")
+    let recommended: Vec<str> = []
+    if mode != "usage" {
+        for name in setting("model_square_setting.sort_models").replace("\n", ",").split(",") {
+            let n = name.trim()
+            if listed.contains(n) && !recommended.contains(n) { recommended.push(n.clone()) }
+        }
+    }
+    if mode != "manual" {
+        let used = if setting("model_square_setting.sort_metric") == "requests" { requests.clone() } else { tokens.clone() }
+        for n in used { if !recommended.contains(n) { recommended.push(n.clone()) } }
+    }
+    let auto = if usable.is_empty() { "[]" } else { "[\"default\"]" }
+    let out = "{\"success\":true,\"auto_groups\":$auto,\"data\":${jlist(items)},\"vendors\":${jlist(makers)},"
+    out.push("\"group_ratio\":${jobject(ratios)},\"usable_group\":${jobject(usable)},\"supported_endpoint\":${jobject(paths)},")
+    out.push("\"model_order\":{\"recommended\":${names(recommended)},\"requests\":${names(requests)},\"tokens\":${names(tokens)}}}")
+    json_reply(200, out)
+}
+
+priv fn jobject(fields: [str]) -> str {
+    let list = jlist(fields)
+    "{${list[1..list.len() - 1]}}"
+}
+
+/// The formats a catalogue entry names, as a JSON list or as the keys of a JSON object.
+priv fn endpoint_names(text: str) -> Vec<str> {
+    let known: [str; 8] = ["openai", "openai-response", "anthropic", "gemini", "jina-rerank", "image-generation", "embeddings", "openai-video"]
+    let out: Vec<str> = []
+    for k in known { if text.contains("\"$k\"") { out.push(k.clone()) } }
+    out
+}
+
+// ── Performance ──────────────────────────────────────────────────────────────
+
+/// Adds one finished request to its model's record. Calls the provider turned down because of what
+/// was asked say nothing about its health, so they are left out.
+pub fn record_health(f: Flight, tokens: u64, ended_ns: u64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if !setting_on("perf_metrics_setting.enabled") { return }
+    match f.status { 0 | 400 | 405 | 409 | 413 | 415 | 422 => return, _ => {} }
+    let width: i64 = match setting("perf_metrics_setting.bucket_time") { "minute" => 60, "5min" => 300, _ => 3600 }
+    let now = now_s()
+    let bucket = now - now % width
+    let ok: i64 = if f.status == 200 { 1 } else { 0 }
+    let took = ((ended_ns - f.started_ns) / 1_000_000).to_i64()
+    let first: i64 = if f.stream && f.first_ns > 0 { ((f.first_ns - f.started_ns) / 1_000_000).to_i64() } else { -1 }
+    let writing = if first >= 0 && took > first { took - first } else { took }
+    let said = if ok == 1 { tokens.to_i64() } else { 0 }
+    let waited = std.num.max(first, 0)
+    let heard: i64 = if first >= 0 { 1 } else { 0 }
+    let _ = sql"INSERT INTO perf_metrics(model_name, \"group\", bucket_ts, request_count, success_count, total_latency_ms, ttft_sum_ms, ttft_count, output_tokens, generation_ms) VALUES(${f.model}, ${f.group}, $bucket, 1, $ok, $took, $waited, $heard, $said, $writing) ON CONFLICT(model_name, \"group\", bucket_ts) DO UPDATE SET request_count = request_count + 1, success_count = success_count + excluded.success_count, total_latency_ms = total_latency_ms + excluded.total_latency_ms, ttft_sum_ms = ttft_sum_ms + excluded.ttft_sum_ms, ttft_count = ttft_count + excluded.ttft_count, output_tokens = output_tokens + excluded.output_tokens, generation_ms = generation_ms + excluded.generation_ms".exec()?
+    let days = setting_int("perf_metrics_setting.retention_days")
+    if days > 0 { let _ = sql"DELETE FROM perf_metrics WHERE bucket_ts < ${now - days * 86_400}".exec()? }
+}
+
+@derive(sql.Row)
+priv struct Health { name: str, ts: i64, requests: i64, good: i64, latency: i64, ttft: i64, ttfts: i64, tokens: i64, writing: i64 }
+
+priv fn Health.none(name: str) -> Health { Health { name: name.clone(), ts: 0, requests: 0, good: 0, latency: 0, ttft: 0, ttfts: 0, tokens: 0, writing: 0 } }
+
+priv fn Health.add(mut h: Health, o: Health) {
+    h.requests += o.requests
+    h.good += o.good
+    h.latency += o.latency
+    h.ttft += o.ttft
+    h.ttfts += o.ttfts
+    h.tokens += o.tokens
+    h.writing += o.writing
+}
+
+priv fn Health.rate(h: Health) -> f64 { if h.requests > 0 { h.good.to_f64() / h.requests.to_f64() * 100.0 } else { 0.0 } }
+
+priv fn two_places(x: f64) -> f64 { (x * 100.0 + 0.5).to_i64().to_f64() / 100.0 }
+
+/// The averages, as fields of a JSON object.
+priv fn Health.json(h: Health, with_first: bool) -> str {
+    let tps = if h.writing > 0 { h.tokens.to_f64() / (h.writing.to_f64() / 1000.0) } else { 0.0 }
+    let wait = if h.ttfts > 0 { h.ttft / h.ttfts } else { 0 }
+    let first = if with_first { "\"avg_ttft_ms\":$wait," } else { "" }
+    let latency = if h.requests > 0 { h.latency / h.requests } else { 0 }
+    "$first\"avg_latency_ms\":$latency,\"success_rate\":${jnum(two_places(h.rate()))},\"avg_tps\":${jnum(two_places(tps))}"
+}
+
+priv const HEALTH_SUMS: str = "sum(request_count) AS requests, sum(success_count) AS good, sum(total_latency_ms) AS latency, sum(ttft_sum_ms) AS ttft, sum(ttft_count) AS ttfts, sum(output_tokens) AS tokens, sum(generation_ms) AS writing"
+
+/// Start and end of the window: this hour and the full hours before it.
+priv fn window_of(query: str) -> (i64, i64) needs { std.sys.Clock } {
+    let asked = query_int(query, "hours", 24)
+    let hours = std.num.min(if asked <= 0 { 24 } else { asked }, 720)
+    let now = now_s()
+    (now - now % 3600 - (hours - 1) * 3600, now)
+}
+
+/// The groups whose records may be shown, as a list for `IN`.
+priv fn group_filter(open: [Group]) -> sql.Query {
+    let parts: Vec<sql.Query> = [sql"0"]
+    for g in open { parts.push(sql"\"group\" = ${g.name}") }
+    sql.join_queries(parts, " OR ")
+}
+
+/// `GET /api/perf-metrics/summary`: every model's averages.
+pub fn health_summary(query: str, user: Option<User>) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let (from, to) = window_of(query)
+    let rows = sql"SELECT model_name AS name, bucket_ts - bucket_ts % 3600 AS ts, ${sql.unsafe_raw(HEALTH_SUMS)} FROM perf_metrics WHERE bucket_ts >= $from AND (${group_filter(open_groups(user))}) GROUP BY 1, 2 ORDER BY 1, 2".query_as<Health>()?
+    let all = Health.none("")
+    let models: Vec<Health> = []
+    let series: Vec<str> = []
+    for r in rows {
+        all.add(r)
+        if models.is_empty() || models[models.len() - 1].name != r.name {
+            models.push(Health.none(r.name))
+            series.push("")
+        }
+        let last = models.len() - 1
+        models[last].add(r)
+        if !series[last].is_empty() { series[last].push(",") }
+        series[last].push("{\"ts\":${r.ts},\"success_rate\":${jnum(two_places(r.rate()))}}")
+    }
+    let items: Vec<str> = []
+    for i in 0..models.len() { items.push("{\"model_name\":${jstr(models[i].name)},${models[i].json(false)},\"recent_success_series\":[${series[i]}]}") }
+    ok_data("{\"summary\":{${all.json(false)}},\"window_start\":$from,\"window_end\":$to,\"models\":${jlist(items)}}")
+}
+
+/// `GET /api/perf-metrics?model=`: one model's averages, by group and by hour.
+pub fn health_of(query: str, user: Option<User>) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let model = query_value(query, "model")
+    if model.is_empty() { return json_reply(400, "{\"success\":false,\"message\":\"model is required\"}") }
+    let (from, to) = window_of(query)
+    let mine = group_filter(open_groups(user))
+    let rows = sql"SELECT \"group\" AS name, bucket_ts AS ts, ${sql.unsafe_raw(HEALTH_SUMS)} FROM perf_metrics WHERE model_name = $model AND bucket_ts >= $from AND ($mine) GROUP BY 1, 2 ORDER BY 1, 2".query_as<Health>()?
+    let times = sql"SELECT '' AS name, bucket_ts AS ts, ${sql.unsafe_raw(HEALTH_SUMS)} FROM perf_metrics WHERE model_name = $model AND bucket_ts >= $from AND ($mine) GROUP BY 2 ORDER BY 2".query_as<Health>()?
+    let all = Health.none("")
+    let line: Vec<str> = []
+    for t in times {
+        all.add(t)
+        line.push("{\"ts\":${t.ts},${t.json(true)}}")
+    }
+    let groups: Vec<Health> = []
+    let series: Vec<Vec<str>> = []
+    for r in rows {
+        if groups.is_empty() || groups[groups.len() - 1].name != r.name {
+            groups.push(Health.none(r.name))
+            series.push([])
+        }
+        let last = groups.len() - 1
+        groups[last].add(r)
+        series[last].push("{\"ts\":${r.ts},${r.json(true)}}")
+    }
+    let items: Vec<str> = []
+    for i in 0..groups.len() { items.push("{\"group\":${jstr(groups[i].name)},${groups[i].json(true)},\"series\":${jlist(series[i])}}") }
+    ok_data("{\"model_name\":${jstr(model)},\"summary\":{${all.json(false)}},\"window_start\":$from,\"window_end\":$to,\"series\":${jlist(line)},\"groups\":${jlist(items)}}")
+}

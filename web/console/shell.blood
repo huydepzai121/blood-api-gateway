@@ -15,6 +15,7 @@ priv fn draw_page(s: State, mut v: web.View<Msg>) {
         match s.route {
             .Setup => draw_setup(s, mut v),
             .SignUp => draw_sign_up(s, mut v),
+            .Square | .SquareModel => draw_square_page(s, mut v),
             .About => if s.auth == Auth.In { draw_shell(s, mut v) } else { draw_about(mut v) },
             _ => draw_sign_in(s, mut v),
         }
@@ -78,8 +79,8 @@ priv fn draw_shell(s: State, mut v: web.View<Msg>) {
     draw_layers(s, mut v)
 }
 
-priv fn draw_layers(s: State, mut v: web.View<Msg>) {
-    if s.nav_open && s.mobile {
+pub fn draw_layers(s: State, mut v: web.View<Msg>) {
+    if s.nav_open && s.mobile && !is_square(s.route) {
         draw_nav_sheet(s, mut v)
     }
     match s.sheet {
@@ -91,6 +92,8 @@ priv fn draw_layers(s: State, mut v: web.View<Msg>) {
         .Code(id) => draw_code_sheet(s, id, mut v),
         .Model => draw_model_sheet(s, mut v),
         .Vendor(id) => draw_vendor_sheet(s, id, mut v),
+        .SquareFilters => draw_square_filters(s, mut v),
+        .SquareModel => draw_square_drawer(s, mut v),
     }
     match s.dialog {
         .None => {},
@@ -116,7 +119,10 @@ priv fn draw_layers(s: State, mut v: web.View<Msg>) {
         menu_backdrop(mut v)
         match s.menu {
             .None => {},
-            .Account => draw_account_menu(s, mut v),
+            .Account | .AccountPhone => draw_account_menu(s, mut v),
+            .Theme | .ThemePhone => draw_theme_menu(s, mut v),
+            .SquareSort => draw_square_sorts(s, mut v),
+            .SquareHead => draw_square_head(s, mut v),
             .PageSize => draw_page_sizes(s, mut v),
             .KeyRow(id) => draw_key_menu(s, id, mut v),
             .KeyStatus => draw_key_statuses(s, mut v),
@@ -223,7 +229,7 @@ priv fn draw_header(s: State, mut v: web.View<Msg>) {
                         if !s.hides("nav.pricing") {
                             v.a("/pricing") { v =>
                                 v.class(TOP_LINK)
-                                v.on_click(.Unavailable)
+                                v.on_click(.Go(.Square))
                                 v.text("Model Square")
                             }
                         }

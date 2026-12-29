@@ -29,6 +29,10 @@ pub struct Site {
     pub logo: str = ""
     pub docs_link: str = "https://docs.newapi.pro"
     pub register_enabled: bool = true
+    /// What a dollar of quota costs here, and the exchange rate, both in the local currency.
+    pub price: f64 = 1.0
+    pub usd_exchange_rate: f64 = 1.0
+    pub server_address: str = ""
     pub default_collapse_sidebar: bool = false
     pub hidden: Vec<str> = []
     pub announcements: Vec<Announcement> = []

@@ -22,6 +22,9 @@ pub const CHAT_LIST: str = "chat-list"
 pub const FILE_SAVER: str = "file-saver"
 priv const TIMER_THOUGHT: u32 = 800_000_000
 priv const STORE_LANG: u32 = 12
+priv const STORE_THEME: u32 = 15
+priv const MEDIA_DARK: u32 = 16
+priv const THEME_KEY: str = "newapi:theme:v1:mode"
 priv const LANG_KEY: str = "i18nextLng"
 /// Request number of the translations, away from the numbers of the API calls.
 priv const FETCH_TEXTS: u32 = 900_000_000
@@ -39,6 +42,9 @@ priv const REFRESH_MS: u32 = 600_000
 
 @derive(Copy, Eq, Show)
 pub enum Ask {
+    Catalog
+    HealthAll
+    HealthOne
     ChatGroups
     ChatModels
     KeepLang
@@ -114,7 +120,7 @@ pub struct Call {
 
 priv fn is_list(ask: Ask) -> bool {
     match ask {
-        .Keys | .Channels | .Logs | .Stat | .Users | .Groups | .Codes | .Me | .Sessions | .Usage | .Models | .Vendors | .Options => true,
+        .Catalog | .HealthAll | .HealthOne | .Keys | .Channels | .Logs | .Stat | .Users | .Groups | .Codes | .Me | .Sessions | .Usage | .Models | .Vendors | .Options => true,
         _ => false,
     }
 }
@@ -182,6 +188,8 @@ pub fn init(mut s: State, mut cmds: web.Cmds<Msg>) {
     cmds.subscribe(SUB_KEYS, "keydown")
     cmds.subscribe(SUB_RESIZE, "resize")
     cmds.match_media(MEDIA_PHONE, "(max-width: 767px)")
+    cmds.match_media(MEDIA_DARK, "(prefers-color-scheme: dark)")
+    cmds.storage_get(STORE_THEME, THEME_KEY)
     cmds.clock(CLOCK_ID)
     cmds.storage_get(STORE_PREFS, PREFS_KEY)
     cmds.storage_get(STORE_LANG, LANG_KEY)
@@ -218,12 +226,12 @@ priv fn visit(mut s: State, to: Route, mut cmds: web.Cmds<Msg>) {
     s.auth_error = ""
     s.show_password = false
     cmds.set_title(s.site.system_name)
-    if s.auth == Auth.In { load(mut s, mut cmds) }
+    if s.auth == Auth.In || is_square(s.route) { load(mut s, mut cmds) }
 }
 
 priv fn go(mut s: State, to: Route, mut cmds: web.Cmds<Msg>) {
     visit(mut s, to, mut cmds)
-    cmds.push_state(route_path(s.route))
+    cmds.push_state(s.path())
 }
 
 /// Sort names of the user list, by column number.
@@ -233,6 +241,11 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
     cmds.clock(CLOCK_ID)
     let page = "p=${s.paging.page}&page_size=${s.paging.size}"
     match s.route {
+        .Square | .SquareModel => {
+            send(mut s, .Catalog, "GET", "/api/pricing", "", mut cmds)
+            send(mut s, .HealthAll, "GET", "/api/perf-metrics/summary?hours=24", "", mut cmds)
+            if s.route == Route.SquareModel { load_health(mut s, mut cmds) }
+        }
         .Playground => {
             send(mut s, .ChatGroups, "GET", "/api/user/self/groups", "", mut cmds)
             chat_models(mut s, mut cmds)
@@ -347,6 +360,24 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
 }
 
 priv const DAY: i64 = 86_400
+
+/// Asks for the measurements of the open model.
+priv fn load_health(mut s: State, mut cmds: web.Cmds<Msg>) {
+    s.square.detail = HealthData {}
+    send(mut s, .HealthOne, "GET", "/api/perf-metrics?hours=24&model=${web.percent_encode(s.square.open)}", "", mut cmds)
+}
+
+/// Back to the first page after the list of models changed.
+priv fn State.recount(mut s: State) {
+    s.square.card_page = 1
+    s.paging.page = 1
+    s.paging.total = s.square.listed().len().to_i64()
+}
+
+priv fn use_theme(s: State, mut cmds: web.Cmds<Msg>) {
+    let dark = s.theme == "dark" || (s.theme == "system" && s.device_dark)
+    cmds.set_doc_attr("class", if dark { "font-inter dark" } else { "font-inter light" })
+}
 
 priv fn chat_models(mut s: State, mut cmds: web.Cmds<Msg>) {
     send(mut s, .ChatModels, "GET", "/api/user/models?group=${web.percent_encode(s.play.group)}", "", mut cmds)
@@ -575,6 +606,7 @@ pub fn LogFilter.is_default(f: LogFilter) -> bool {
 pub fn State.field_text(s: State, field: Field) -> str {
     match field {
         .ChatDraft => s.play.draft.clone(),
+        .SquareWord => s.square.word.clone(),
         .ChatWord => s.play.word.clone(),
         .ChatEdit => s.play.edit_text.clone(),
         .ChatKnob(i) => s.play.values[i.to_u64()].clone(),
@@ -648,6 +680,10 @@ pub fn State.field_text(s: State, field: Field) -> str {
 priv fn typed(mut s: State, field: Field, move text: str, mut cmds: web.Cmds<Msg>) {
     match field {
         .ChatDraft => s.play.draft = text,
+        .SquareWord => {
+            s.square.word = text
+            s.recount()
+        }
         .ChatWord => s.play.word = text,
         .ChatEdit => s.play.edit_text = text,
         .ChatKnob(i) => {
@@ -896,10 +932,15 @@ priv fn signed_out(mut s: State, mut cmds: web.Cmds<Msg>) {
     let origin = s.origin.clone()
     let now = s.now
     let tz = s.tz_min
-    s = State { route: here, auth: .Out, mobile: phone, narrow: thin, last_call: last, now, tz_min: tz, origin, site, seen }
+    let theme = s.theme.clone()
+    let device_dark = s.device_dark
+    let square = s.square.clone()
+    let lang = s.lang.clone()
+    let texts = s.texts.clone()
+    s = State { theme, device_dark, square, lang, texts, route: here, auth: .Out, mobile: phone, narrow: thin, last_call: last, now, tz_min: tz, origin, site, seen }
     s.toast.id = toast_id
     visit(mut s, here, mut cmds)
-    cmds.replace_state(route_path(s.route))
+    cmds.replace_state(s.path())
 }
 
 // ── Keys ─────────────────────────────────────────────────────────────────────
@@ -1319,6 +1360,11 @@ priv fn menu_selector(m: Menu, s_mobile: bool) -> str {
         .ChatModels => if s_mobile { "#menu-chat-models-phone" } else { "#menu-chat-models" },
         .ChatMore(id) => "#menu-chat-$id",
         .Account => "#menu-account",
+        .AccountPhone => "#menu-account-phone",
+        .Theme => "#menu-theme",
+        .ThemePhone => "#menu-theme-phone",
+        .SquareSort => "#menu-square-sort",
+        .SquareHead => "#menu-square-head",
         .PageSize => "#menu-page-size",
         .KeyRow(id) => "#menu-key-$id",
         .KeyStatus => "#menu-key-status",
@@ -1379,6 +1425,68 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
         }
         .ToggleSidebar => if s.mobile { s.nav_open = !s.nav_open } else { s.collapsed = !s.collapsed },
         .CloseNav => s.nav_open = false,
+        .TogglePublicNav => s.nav_open = !s.nav_open,
+        .UseTheme(i) => {
+            s.menu = .None
+            s.theme = THEMES[i].0.clone()
+            cmds.storage_set(THEME_KEY, s.theme)
+            use_theme(s, mut cmds)
+        }
+        .SquareClearWord => {
+            s.square.word = ""
+            s.recount()
+            cmds.focus_sel("#square-search")
+        }
+        .SquarePick(part, i) => {
+            let chips = s.square.chips(part)
+            if i >= chips.len() { return false }
+            s.square.pick[part] = chips[i].value.clone()
+            s.recount()
+        }
+        .SquareFold(part) => {
+            let left: Vec<u32> = []
+            for p in s.square.folded { if p != part { left.push(p) } }
+            if left.len() == s.square.folded.len() { left.push(part) }
+            s.square.folded = left
+        }
+        .SquareReset(word) => {
+            s.square.pick = ["", "", "", "", ""]
+            if word { s.square.word = "" }
+            s.recount()
+        }
+        .SquareRecharge(on) => s.square.recharge = on,
+        .SquarePerK(on) => s.square.per_k = on,
+        .SquareSort(n) => {
+            s.menu = .None
+            s.square.sort = n
+            s.recount()
+        }
+        .SquareTable(on) => s.square.table = on,
+        .SquareCards(n) => s.square.card_page = std.num.max(n, 1),
+        .SquareOpen(i) => {
+            s.square.open = s.square.all.data[i].model_name.clone()
+            s.square.tab = 0
+            s.square.end = 0
+            s.menu = .None
+            s.sheet = .SquareModel
+            load_health(mut s, mut cmds)
+            cmds.focus_sel("[role=dialog]")
+        }
+        .SquareCopy(i) => {
+            cmds.clipboard_write(s.square.all.data[i].model_name)
+            toast(mut s, true, "Copied to clipboard", mut cmds)
+        }
+        .SquareCopyOpen => {
+            cmds.clipboard_write(s.square.open)
+            toast(mut s, true, "Copied to clipboard", mut cmds)
+        }
+        .SquareTab(n) => s.square.tab = n,
+        .SquareEnd(n) => s.square.end = n,
+        .SquareLang(n) => s.square.lang = n,
+        .SquareCopyCode => if s.square.find(s.square.open) is .Some(o) {
+            cmds.clipboard_write(s.sample_now(o))
+            toast(mut s, true, "Copied to clipboard", mut cmds)
+        },
         .OpenMenu(m) => {
             if s.menu == m {
                 s.menu = .None
@@ -2012,7 +2120,7 @@ priv fn open_sheet(mut s: State, sheet: Sheet, mut cmds: web.Cmds<Msg>) {
             }
             cmds.focus_sel("#name")
         }
-        .Model | .None => {},
+        .Model | .SquareFilters | .SquareModel | .None => {},
     }
     s.sheet = sheet
 }
@@ -2030,6 +2138,15 @@ pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool 
         .Storage(STORE_LANG, text) => if text.is_empty() { return false } else { use_lang(mut s, text, mut cmds) },
         .FetchOk(id, reply) => return answered(mut s, id, reply.status, reply.body, mut cmds),
         .FetchErr(id, _) => return answered(mut s, id, 0, "", mut cmds),
+        .Media(MEDIA_DARK, on) => {
+            s.device_dark = on
+            use_theme(s, mut cmds)
+            return false
+        }
+        .Storage(STORE_THEME, text) => {
+            for t in THEMES { if t.0 == text { s.theme = text.clone() } }
+            use_theme(s, mut cmds)
+        }
         .Media(MEDIA_PHONE, on) => {
             s.mobile = on
             s.menu = .None
@@ -2051,12 +2168,19 @@ pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool 
                 bottom: (r.top + r.height).to_i64(), ready: true,
             }
         }
-        .PopState(path) => visit(mut s, route_of(path), mut cmds),
+        .PopState(path) => {
+            s.square.open = model_in(path)
+            visit(mut s, route_of(path), mut cmds)
+        }
         .WindowResize(_) => {
             if s.menu == Menu.None { return false }
             s.menu = .None
         }
         .WindowKey(_, k) => {
+            if k.key.lower() == "k" && (k.mods & 10) != 0 && is_square(s.route) {
+                cmds.focus_sel("#square-search")
+                return false
+            }
             if k.key != "Escape" { return false }
             if s.menu != Menu.None {
                 s.menu = .None
@@ -2120,6 +2244,29 @@ priv fn worked(mut s: State, r: Reply, done: str, mut cmds: web.Cmds<Msg>) -> bo
 
 priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<Msg>) {
     match ask {
+        .Catalog => {
+            let got = std.json.decode<Catalog>(body) ?? Catalog {}
+            if got.success {
+                s.square.all = got.clone()
+                s.square.ready = true
+                let page = s.paging.page
+                s.recount()
+                if page <= s.paging.pages() { s.paging.page = page }
+            } else if s.auth == Auth.Out {
+                // The administrator keeps the price list for signed-in people.
+                s.after = s.route
+                s.route = .SignIn
+                cmds.replace_state("/sign-in")
+            } else {
+                s.square.ready = true
+                toast(mut s, false, r.message, mut cmds)
+            }
+        }
+        .HealthAll => s.square.health = (std.json.decode<HealthReply>(body) ?? HealthReply {}).data.models.clone(),
+        .HealthOne => {
+            let got = (std.json.decode<HealthReply>(body) ?? HealthReply {}).data
+            if got.model_name == s.square.open { s.square.detail = got.clone() }
+        }
         .Setup => {
             let state = std.json.decode<SetupReply>(body) ?? SetupReply {}
             if !state.data.status {
@@ -2139,7 +2286,7 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
                 if first {
                     let here = s.route
                     visit(mut s, here, mut cmds)
-                    cmds.replace_state(route_path(s.route))
+                    cmds.replace_state(s.path())
                 }
             } else {
                 signed_out(mut s, mut cmds)
@@ -2153,7 +2300,7 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
                 signed_in(mut s, session.clone(), mut cmds)
                 let to = s.after
                 visit(mut s, to, mut cmds)
-                cmds.replace_state(route_path(s.route))
+                cmds.replace_state(s.path())
             } else {
                 s.auth_error = r.message.clone()
                 toast(mut s, false, r.message, mut cmds)

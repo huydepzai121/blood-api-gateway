@@ -24,6 +24,9 @@ pub enum Route {
     Profile
     Security
     About
+    Square
+    /// The details of the model named in `Square.open`.
+    SquareModel
     /// A page of the original that this version does not have yet, by its index in `nav_items`.
     Later(u64)
     NotFound
@@ -48,6 +51,11 @@ pub enum Menu {
     Lang
     LangPick
     Account
+    AccountPhone
+    Theme
+    ThemePhone
+    SquareSort
+    SquareHead
     PageSize
     KeyRow(i64)
     KeyStatus
@@ -99,6 +107,9 @@ pub enum Sheet {
     Model
     /// Vendor being edited, or 0 for a new one.
     Vendor(i64)
+    SquareFilters
+    /// The model named in `Square.open`.
+    SquareModel
 }
 
 @derive(Copy, Eq, Show)
@@ -165,6 +176,7 @@ pub fn Proof.user(p: Proof) -> i64 {
 @derive(Copy, Eq, Show)
 pub enum Field {
     ChatDraft
+    SquareWord
     ChatWord
     ChatEdit
     /// Value of one of `KNOBS`.
@@ -277,6 +289,28 @@ pub enum Msg {
     Go(Route)
     Unavailable
     ToggleSidebar
+    TogglePublicNav
+    /// Place of the theme in `THEMES`.
+    UseTheme(u64)
+    SquareClearWord
+    /// Part of the filter panel, and place of the button in it.
+    SquarePick(u64, u64)
+    SquareFold(u32)
+    /// Clears the filters, and the search too when true.
+    SquareReset(bool)
+    SquareRecharge(bool)
+    SquarePerK(bool)
+    SquareSort(u32)
+    SquareTable(bool)
+    SquareCards(i64)
+    /// Opens the drawer of the model at this place in the catalogue.
+    SquareOpen(u64)
+    SquareCopy(u64)
+    SquareCopyOpen
+    SquareTab(u32)
+    SquareEnd(u64)
+    SquareLang(u32)
+    SquareCopyCode
     CloseNav
     OpenMenu(Menu)
     CloseMenu
@@ -596,6 +630,10 @@ pub struct State {
     pub lang: str = "en"
     pub texts: Map<str, str> = Map.new()
     pub play: Play = Play {}
+    pub square: Square = Square {}
+    /// One of `THEMES`, and whether the device prefers dark.
+    pub theme: str = "system"
+    pub device_dark: bool = false
     pub route: Route = .SignIn
     pub auth: Auth = .Checking
     pub token: str = ""
@@ -739,7 +777,8 @@ pub fn State.open(init_state: str) -> State {
     let form = web.form_parse(init_state)
     let route = route_of(form.get("path") ?? "/")
     let narrow = form.get("narrow") is .Some(_)
-    State { route, paging: first_page(route, narrow), narrow, origin: (form.get("origin") ?? "").clone(), lang: known_lang(form.get("lang") ?? "en") }
+    let square = Square { open: model_in(form.get("path") ?? "/"), word: (form.get("search") ?? "").clone() }
+    State { route, square, paging: first_page(route, narrow), narrow, origin: (form.get("origin") ?? "").clone(), lang: known_lang(form.get("lang") ?? "en") }
 }
 
 /// Logs show 100 lines a page, the admin lists 10 on a phone, and other lists 20.
@@ -805,8 +844,10 @@ pub fn route_of(target: str) -> Route {
         "/profile" => return .Profile,
         "/security" => return .Security,
         "/about" => return .About,
+        "/pricing" => return .Square,
         _ => {},
     }
+    if path.starts_with("/pricing/") { return .SquareModel }
     for i in 0..SECTIONS.len() { if path == "/system-settings/${SECTIONS[i].path}" { return .Settings(i.to_u32()) } }
     let items = nav_items()
     for i in 0..items.len() {
@@ -837,10 +878,26 @@ pub fn route_path(r: Route) -> str {
         .Profile => "/profile",
         .Security => "/security",
         .About => "/about",
+        .Square | .SquareModel => "/pricing",
         .Later(i) => nav_items()[i].path.clone(),
         .NotFound => "/404",
     }
 }
+
+/// The model named by an address such as `/pricing/gpt-4o`, or "".
+pub fn model_in(target: str) -> str {
+    let cut = (try target.find("?")).ok() ?? target.len()
+    if target.starts_with("/pricing/") { web.percent_decode(target[9..cut], false) } else { "" }
+}
+
+pub fn is_square(r: Route) -> bool { r == Route.Square || r == Route.SquareModel }
+
+/// The address of the open page, with the open model when it is about one.
+pub fn State.path(s: State) -> str {
+    if s.route == Route.SquareModel { "/pricing/${web.percent_encode(s.square.open)}" } else { route_path(s.route) }
+}
+
+pub const THEMES: [(str, str); 3] = [("light", "Light"), ("dark", "Dark"), ("system", "System")]
 
 pub fn route_title(r: Route) -> str {
     match r {
@@ -864,6 +921,7 @@ pub fn route_title(r: Route) -> str {
         .Profile => "Profile",
         .Security => "Security & Access",
         .About => "About",
+        .Square | .SquareModel => "Model Square",
         .Later(i) => nav_items()[i].label.clone(),
         .NotFound => "Page not found",
     }
@@ -871,7 +929,7 @@ pub fn route_title(r: Route) -> str {
 
 pub fn is_public(r: Route) -> bool {
     match r {
-        .Setup | .SignIn | .SignUp | .About => true,
+        .Setup | .SignIn | .SignUp | .About | .Square | .SquareModel => true,
         _ => false,
     }
 }

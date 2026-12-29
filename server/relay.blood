@@ -496,6 +496,7 @@ pub fn settle(f: Flight) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
         }
         0
     })?
+    record_health(f, usage.completion, ended)?
 }
 
 /// `GET /v1/models`: the models this key may call.

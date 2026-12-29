@@ -14,7 +14,7 @@
 <body data-theme-font="system" data-theme-content-layout="full">
 <div id="root" data-bw-island="console" data-bw-src="/console.wasm" data-bw-on="load" data-bw-mode="mount"></div>
 <noscript>This console needs JavaScript and WebAssembly.</noscript>
-<script>document.getElementById("root").setAttribute("data-bw-state", "path=" + encodeURIComponent(location.pathname) + "&origin=" + encodeURIComponent(location.origin) + (innerWidth < 640 ? "&narrow=1" : "") + "&lang=" + encodeURIComponent(navigator.language))</script>
+<script>document.getElementById("root").setAttribute("data-bw-state", "path=" + encodeURIComponent(location.pathname) + "&search=" + encodeURIComponent(new URLSearchParams(location.search).get("search") || "") + "&origin=" + encodeURIComponent(location.origin) + (innerWidth < 640 ? "&narrow=1" : "") + "&lang=" + encodeURIComponent(navigator.language))</script>
 <script src="/stream.js"></script>
 <script type="module" src="/blood-dom.min.js"></script>
 </body>

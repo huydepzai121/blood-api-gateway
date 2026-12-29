@@ -494,3 +494,73 @@ test "scales end on a round number" {
     assert money2(381.0) == "$$0.01"
     assert money2(1_250_000.0) == "$$2.50"
 }
+
+/// A small line over time with round marks, one per value, coloured by `inks`.
+pub fn trend(s: State, times: [str], values: [f64], inks: [str], line: str, low: f64, unit: str, mut v: web.View<Msg>) {
+    let high = if low > 0.0 || unit == "%" { 100.0 } else { 0.0 }
+    for x in values { high = std.f64.max(high, x) }
+    let step: f64 = 1.0
+    while step * 7.0 < high - low { step *= 10.0 }
+    // The roundest distance that leaves at most six lines.
+    for part in [10.0f64, 5.0, 4.0, 2.5, 2.0] { if (high - low) / (step / part) <= 5.0 { step /= part; break } }
+    let top = if unit == "%" { 100.0 } else { std.f64.ceil(high / step - 0.0001) * step }
+    if top <= low { top = low + 1.0 }
+    let labels: Vec<str> = []
+    let mark = low
+    while mark <= top + step / 1000.0 {
+        labels.push("${trim_decimal(mark, 3)}$unit")
+        mark += step
+    }
+    let room = 0
+    for l in labels { room = std.num.max(room, l.len()) }
+    let left = room * 6 + 32
+    let ink = "color-mix(in oklab, var(--foreground) 58%, transparent)"
+    box(mut v, "relative size-full") { v =>
+        v.div { v =>
+            v.attr("style", "position: absolute; left: ${left}px; right: 21px; top: 25px; bottom: 38px;")
+            for i in 0..labels.len() {
+                let y = pct(100.0 - i.to_f64() * step / (top - low) * 100.0)
+                v.div { v => v.attr("style", "position: absolute; left: 0; right: 0; top: $y; border-top: 1px ${if i == 0 { "solid" } else { "dashed" }} color-mix(in oklab, var(--foreground) 14%, transparent);") }
+                v.div { v =>
+                    v.attr("style", "position: absolute; right: calc(100% + 12px); top: calc($y - 6px); font-size: 10px; line-height: 12px; color: $ink; white-space: nowrap;")
+                    v.text(labels[i])
+                }
+            }
+            let gap = label_gap(s, times)
+            let xs: Vec<f64> = []
+            let ys: Vec<f64> = []
+            for i in 0..values.len() {
+                let x = (i.to_f64() + 0.5) / values.len().to_f64() * 100.0
+                xs.push(x)
+                ys.push(100.0 - (values[i] - low) / (top - low) * 100.0)
+                if i % gap == 0 {
+                    v.div { v =>
+                        v.attr("style", "position: absolute; left: ${pct(x)}; top: calc(100% + 7px); transform: translateX(-50%); font-size: 10px; line-height: 12px; color: $ink; white-space: nowrap;")
+                        v.text(times[i])
+                    }
+                }
+            }
+            if xs.len() > 1 {
+                v.svg_el("svg") { v =>
+                    v.attr("viewBox", "0 0 100 100")
+                    v.attr("preserveAspectRatio", "none")
+                    v.attr("aria-hidden", "true")
+                    v.attr("style", "position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible;")
+                    v.svg_el("path") { v =>
+                        v.attr("d", smooth_path(xs, ys))
+                        v.attr("fill", "none")
+                        v.attr("stroke", line)
+                        v.attr("stroke-width", "2")
+                        v.attr("vector-effect", "non-scaling-stroke")
+                    }
+                }
+            }
+            for i in 0..xs.len() {
+                v.div { v =>
+                    v.attr("style", "position: absolute; left: ${pct(xs[i])}; top: ${pct(ys[i])}; width: 6px; height: 6px; margin: -3px 0 0 -3px; border-radius: 50%; border: 1.5px solid #fff; background: ${inks[i]};")
+                    v.attr("title", "${times[i]}: ${trim_decimal(values[i], 2)}$unit")
+                }
+            }
+        }
+    }
+}

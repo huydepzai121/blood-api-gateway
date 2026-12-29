@@ -36,6 +36,9 @@ pub fn answer(req: http.Request, path: str, web_dir: str, started: i64, rid: str
         "GET /api/notice" => return ok_data(jstr(setting("Notice"))),
         "GET /api/about" => return ok_data(jstr(setting("About"))),
         "GET /api/home_page_content" => return ok_data(jstr(setting("HomePageContent"))),
+        "GET /api/pricing" => return if may_see(req, "nav.pricing") { price_list(current_user(req))? } else { forbidden() },
+        "GET /api/perf-metrics/summary" => return if may_see(req, "nav.pricing") { health_summary(query, current_user(req))? } else { forbidden() },
+        "GET /api/perf-metrics" => return if may_see(req, "nav.pricing") { health_of(query, current_user(req))? } else { forbidden() },
         "POST /api/user/login" => return sign_in(req)?,
         "POST /api/user/register" => return register(req)?,
         "POST /api/user/auth/refresh" => return refresh_session(req)?,
@@ -149,6 +152,12 @@ pub fn answer(req: http.Request, path: str, web_dir: str, started: i64, rid: str
         }
     }
     missing("${req.method().name()} $path")
+}
+
+/// Whether the caller may open a page of the header menu: some are switched off or need an account.
+priv fn may_see(req: http.Request, page: str) -> bool needs { sql.Db, std.sys.Clock } {
+    if !setting_on(page) { return false }
+    !setting_on("$page.login") || current_user(req).is_some()
 }
 
 pub fn names(list: [str]) -> str {

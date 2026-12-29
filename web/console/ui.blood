@@ -145,57 +145,61 @@ pub fn switch(on: bool, label: str, msg: Msg, mut v: web.View<Msg>) {
 
 /// Bottom paging bar.
 pub fn pager(s: State, mut v: web.View<Msg>) {
+    box(mut v, PAGE_FOOT) { v =>
+        pager_bar(s, mut v)
+    }
+}
+
+pub fn pager_bar(s: State, mut v: web.View<Msg>) {
     let p = s.paging
     let last = p.pages()
-    box(mut v, PAGE_FOOT) { v =>
-        box(mut v, PAGER) { v =>
-            box(mut v, PAGER_ROW) { v =>
-                box(mut v, PAGER_TOTAL) { v =>
-                    leaf(mut v, "span", "text-muted-foreground/80", "Total:")
-                    leaf(mut v, "span", "text-foreground tabular-nums", "${p.total}")
-                }
-                box(mut v, "flex shrink-0 items-center gap-1.5 @lg/pagination:gap-2") { v =>
-                    leaf(mut v, "p", PAGER_LABEL, "Rows per page")
-                    v.button { v =>
-                        v.class(PAGE_SIZE)
-                        v.attr("type", "button")
-                        v.attr("id", "menu-page-size")
-                        v.attr("role", "combobox")
-                        v.attr("aria-label", "Rows per page")
-                        v.attr("aria-expanded", if s.menu == Menu.PageSize { "true" } else { "false" })
-                        v.attr("data-slot", "select-trigger")
-                        v.attr("data-size", "default")
-                        v.on_click(.OpenMenu(.PageSize))
-                        v.span { v =>
-                            v.class("flex flex-1 text-left")
-                            v.attr("data-slot", "select-value")
-                            v.text("${p.size}")
-                        }
-                        icon(mut v, "caret", "24", "text-muted-foreground pointer-events-none size-4")
+    box(mut v, PAGER) { v =>
+        box(mut v, PAGER_ROW) { v =>
+            box(mut v, PAGER_TOTAL) { v =>
+                leaf(mut v, "span", "text-muted-foreground/80", "Total:")
+                leaf(mut v, "span", "text-foreground tabular-nums", "${p.total}")
+            }
+            box(mut v, "flex shrink-0 items-center gap-1.5 @lg/pagination:gap-2") { v =>
+                leaf(mut v, "p", PAGER_LABEL, "Rows per page")
+                v.button { v =>
+                    v.class(PAGE_SIZE)
+                    v.attr("type", "button")
+                    v.attr("id", "menu-page-size")
+                    v.attr("role", "combobox")
+                    v.attr("aria-label", "Rows per page")
+                    v.attr("aria-expanded", if s.menu == Menu.PageSize { "true" } else { "false" })
+                    v.attr("data-slot", "select-trigger")
+                    v.attr("data-size", "default")
+                    v.on_click(.OpenMenu(.PageSize))
+                    v.span { v =>
+                        v.class("flex flex-1 text-left")
+                        v.attr("data-slot", "select-value")
+                        v.text("${p.size}")
                     }
+                    icon(mut v, "caret", "24", "text-muted-foreground pointer-events-none size-4")
                 }
-                box(mut v, PAGER_BUTTONS) { v =>
-                    pager_step(PAGER_END, 1, p.page <= 1, "Go to first page", "chevrons-left", mut v)
-                    pager_step(PAGER_STEP, p.page - 1, p.page <= 1, "Go to previous page", "chevron-left", mut v)
-                    box(mut v, "flex items-center") { v =>
-                        for n in pages_near(p.page, last) {
-                            if n == 0 {
-                                leaf(mut v, "span", "text-muted-foreground px-1 text-sm", "...")
-                            } else {
-                                v.button { v =>
-                                    v.class(if n == p.page { PAGER_ON } else { PAGER_STEP })
-                                    v.attr("type", "button")
-                                    v.attr("data-slot", "button")
-                                    v.attr("aria-label", "Go to page $n")
-                                    v.on_click(.PageGo(n))
-                                    v.text("$n")
-                                }
+            }
+            box(mut v, PAGER_BUTTONS) { v =>
+                pager_step(PAGER_END, 1, p.page <= 1, "Go to first page", "chevrons-left", mut v)
+                pager_step(PAGER_STEP, p.page - 1, p.page <= 1, "Go to previous page", "chevron-left", mut v)
+                box(mut v, "flex items-center") { v =>
+                    for n in pages_near(p.page, last) {
+                        if n == 0 {
+                            leaf(mut v, "span", "text-muted-foreground px-1 text-sm", "...")
+                        } else {
+                            v.button { v =>
+                                v.class(if n == p.page { PAGER_ON } else { PAGER_STEP })
+                                v.attr("type", "button")
+                                v.attr("data-slot", "button")
+                                v.attr("aria-label", "Go to page $n")
+                                v.on_click(.PageGo(n))
+                                v.text("$n")
                             }
                         }
                     }
-                    pager_step(PAGER_STEP, p.page + 1, p.page >= last, "Go to next page", "chevron-right", mut v)
-                    pager_step(PAGER_END, last, p.page >= last, "Go to last page", "chevrons-right", mut v)
                 }
+                pager_step(PAGER_STEP, p.page + 1, p.page >= last, "Go to next page", "chevron-right", mut v)
+                pager_step(PAGER_END, last, p.page >= last, "Go to last page", "chevrons-right", mut v)
             }
         }
     }

@@ -55,6 +55,10 @@ CREATE TABLE IF NOT EXISTS vendors(
   status INTEGER NOT NULL DEFAULT 1, created_time INTEGER NOT NULL DEFAULT 0, updated_time INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS model_prices(
   model_name TEXT PRIMARY KEY, per_call REAL NOT NULL, input REAL NOT NULL, completion REAL NOT NULL, cache REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS perf_metrics(
+  model_name TEXT NOT NULL, "group" TEXT NOT NULL, bucket_ts INTEGER NOT NULL, request_count INTEGER NOT NULL,
+  success_count INTEGER NOT NULL, total_latency_ms INTEGER NOT NULL, ttft_sum_ms INTEGER NOT NULL, ttft_count INTEGER NOT NULL,
+  output_tokens INTEGER NOT NULL, generation_ms INTEGER NOT NULL, PRIMARY KEY(model_name, "group", bucket_ts));
 CREATE TABLE IF NOT EXISTS relay_hits(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, at INTEGER NOT NULL, ok INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_relay_hits ON relay_hits(user_id, at);
 CREATE TABLE IF NOT EXISTS security_proofs(
