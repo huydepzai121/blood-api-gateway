@@ -909,29 +909,98 @@ priv fn special_part(s: State, name: str, mut v: web.View<Msg>) {
             }
         }
         "clean-logs" => {
+            let running = s.cleaning()
+            let off = s.busy || running
             v.div { v =>
-                v.class("flex flex-wrap items-center gap-2")
-                v.attr("data-settings-form-span", "full")
-                for (days, label) in [(1i64, "24 hours ago"), (7, "7 days ago"), (30, "30 days ago")] {
-                    v.button { v =>
-                        v.class(if s.clean_days == days { BTN_SMALL_PICKED } else { BTN_SMALL })
-                        v.attr("type", "button")
-                        v.attr("data-slot", "button")
-                        v.attr("aria-pressed", if s.clean_days == days { "true" } else { "false" })
-                        v.on_click(.CleanDays(days))
-                        v.text(label)
+                v.class("flex min-w-0 flex-col gap-4")
+                v.attr("role", "group")
+                box(mut v, "") { v =>
+                    leaf(mut v, "h4", "font-medium", "Clean history logs")
+                    leaf(mut v, "p", "text-muted-foreground mt-1 text-xs", "Remove all log entries created before the selected timestamp.")
+                }
+                box(mut v, "flex gap-2") { v =>
+                    v.input { v =>
+                        v.class("$INPUT flex-1")
+                        v.attr("id", "clean-day")
+                        v.attr("type", "date")
+                        v.attr("data-slot", "input")
+                        v.attr("aria-label", "Date")
+                        v.prop_str("value", if s.clean_at == 0 { "" } else { clock_text(s, s.clean_at, "%Y-%m-%d") })
+                        v.on_input(.Type(.CleanDay))
+                    }
+                    v.input { v =>
+                        v.class(EXPIRY_TIME)
+                        v.attr("id", "clean-time")
+                        v.attr("type", "time")
+                        v.attr("step", "1")
+                        v.attr("data-slot", "input")
+                        v.attr("aria-label", "Time")
+                        v.prop_str("value", if s.clean_at == 0 { "" } else { clock_text(s, s.clean_at, "%H:%M:%S") })
+                        v.on_input(.Type(.CleanTime))
+                    }
+                    if s.clean_at > 0 {
+                        v.button { v =>
+                            v.class(DATE_CLEAR)
+                            v.attr("type", "button")
+                            v.attr("data-slot", "button")
+                            v.attr("aria-label", "Clear")
+                            v.on_click(.CleanDays(-1))
+                            icon(mut v, "close-thin", "24", "")
+                        }
                     }
                 }
-                v.button { v =>
-                    v.class(BTN_SMALL_DANGER)
-                    v.attr("type", "button")
-                    v.attr("id", "clean-logs")
-                    v.attr("data-slot", "button")
-                    v.disabled(s.busy)
-                    v.on_click(.AskDelete(.CleanLogs))
-                    v.text("Clean logs")
+                box(mut v, "flex flex-wrap gap-3") { v =>
+                    for (days, label) in [(1i64, "24 hours ago"), (7, "7 days ago"), (30, "30 days ago")] {
+                        v.button { v =>
+                            v.class(BTN_OUTLINE)
+                            v.attr("type", "button")
+                            v.attr("data-slot", "button")
+                            v.on_click(.CleanDays(days))
+                            v.text(label)
+                        }
+                    }
+                    v.button { v =>
+                        v.class(BTN_DANGER)
+                        v.attr("type", "button")
+                        v.attr("id", "clean-logs")
+                        v.attr("data-slot", "button")
+                        v.disabled(off)
+                        v.on_click(.AskCleanLogs)
+                        v.text(if running { "Cleaning..." } else { "Clean logs" })
+                    }
                 }
-                leaf(mut v, "p", "text-muted-foreground w-full text-xs", "Entries from before ${clock_text(s, s.now - s.clean_days * 86_400, "%Y-%m-%d %H:%M:%S")} will be removed.")
+                if s.clean_task is .Some(t) {
+                    let x = t.state ?? TaskState {}
+                    v.div { v =>
+                        v.class("rounded-md border p-3")
+                        v.attr("id", "clean-progress")
+                        box(mut v, "mb-2 flex items-center justify-between gap-3 text-sm") { v =>
+                            leaf(mut v, "span", "font-medium", "Log cleanup progress")
+                            leaf(mut v, "span", "text-muted-foreground tabular-nums", "${x.progress}%")
+                        }
+                        v.div { v =>
+                            v.class("flex flex-wrap gap-3")
+                            v.attr("aria-valuemax", "100")
+                            v.attr("aria-valuemin", "0")
+                            v.attr("aria-valuenow", "${x.progress}")
+                            v.attr("role", "progressbar")
+                            v.attr("data-slot", "progress")
+                            v.div { v =>
+                                v.class(PROGRESS_TRACK)
+                                v.attr("data-slot", "progress-track")
+                                v.div { v =>
+                                    v.class("bg-primary h-full transition-all")
+                                    v.attr("data-slot", "progress-indicator")
+                                    v.attr("style", "inset-inline-start: 0px; height: inherit; width: ${x.progress}%;")
+                                }
+                            }
+                        }
+                        leaf(mut v, "div", "text-muted-foreground mt-2 text-xs", s.say("{{processed}} of {{total}} log entries processed.", [("processed", "${x.processed}"), ("total", "${x.total}")]))
+                        if t.status == "failed" && !t.error.is_empty() {
+                            leaf(mut v, "div", "text-destructive mt-2 text-xs", t.error)
+                        }
+                    }
+                }
             }
         }
         "model-pricing" => {

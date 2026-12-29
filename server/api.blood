@@ -1,7 +1,7 @@
 /// Console API dispatch. Every path is matched with and without its trailing slash, as in New API.
 namespace server
 
-priv const VERSION: str = "v0.1.0-blood"
+pub const VERSION: str = "v0.1.0-blood"
 
 priv fn forbidden() -> http.Response {
     json_reply(403, "{\"code\":\"AUTH_FORBIDDEN\",\"message\":\"Forbidden, insufficient privileges\",\"success\":false}")
@@ -132,6 +132,25 @@ priv fn respond(req: http.Request, path: str, web_dir: str, started: i64, rid: s
         let sid = parts[4]
         if route == "DELETE /api/user/sessions/$sid" || route == "POST /api/user/sessions/$sid/revoke" { return end_session(user, sid)? }
     }
+    if parts.len() >= 4 && (parts[2] == "system-task" || parts[2] == "system-info") {
+        if user.role != ROLE_ROOT { return forbidden() }
+        match route {
+            "POST /api/system-task/log-cleanup" => return start_log_cleanup(query)?,
+            "GET /api/system-task/list" => return list_chores(query)?,
+            "DELETE /api/system-task/history" | "POST /api/system-task/history/clear" => return forget_chores(query)?,
+            "GET /api/system-task/current" => return current_chore(query)?,
+            "GET /api/system-info/instances" => return list_nodes()?,
+            "GET /api/system-info/sync" => return node_sync()?,
+            "DELETE /api/system-info/stale-instances" | "POST /api/system-info/stale-instances/clear" => return forget_nodes()?,
+            _ => {},
+        }
+        let last = parts[3]
+        if route == "GET /api/system-task/$last" { return show_chore(last)? }
+        if parts.len() >= 5 {
+            let name = parts[4]
+            if route == "DELETE /api/system-info/instances/$name" || route == "POST /api/system-info/instances/$name/delete" { return forget_node(percent_plain(name))? }
+        }
+    }
     let admin_only = parts.len() >= 3 && match parts[2] {
         "channel" | "log" | "group" | "user" | "redemption" | "data" | "option" | "models" | "vendors" => true,
         _ => false,
@@ -148,6 +167,7 @@ priv fn respond(req: http.Request, path: str, web_dir: str, started: i64, rid: s
         "PUT /api/option/batch" => return if user.role == ROLE_ROOT { save_settings(req, true)? } else { forbidden() },
         "DELETE /api/log" => return if user.role == ROLE_ROOT { clean_logs(query)? } else { forbidden() },
         "GET /api/log" => return list_logs(query, .None)?,
+        "GET /api/channel/test" => return test_all()?,
         "GET /api/log/export" => return export_logs(query, .None)?,
         "GET /api/log/stat" => return log_stat(query, .None)?,
         "GET /api/channel" | "GET /api/channel/search" => return list_channels(query)?,

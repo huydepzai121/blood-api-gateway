@@ -31,6 +31,9 @@ priv const FETCH_WELL_KNOWN: u32 = 19
 priv const TIMER_THOUGHT: u32 = 800_000_000
 priv const TIMER_ORDERS: u32 = 800000001
 priv const TIMER_DEMO: u32 = 800000002
+priv const TIMER_CLEAN: u32 = 800000003
+priv const TIMER_NODES: u32 = 800010000
+priv const TIMER_TASKS: u32 = 800020000
 priv const STORE_LANG: u32 = 12
 priv const STORE_THEME: u32 = 15
 priv const MEDIA_DARK: u32 = 16
@@ -81,6 +84,14 @@ pub enum Ask {
     Logs
     Stat
     Audit
+    Nodes
+    ActiveTasks
+    TaskHistory
+    CleanTasks
+    /// The running removal of old logs, as the server tells it.
+    CleanTask
+    DropNode
+    DropNodes
     Export
     SaveKey(i64)
     MoreKeys(i64)
@@ -170,7 +181,7 @@ pub struct Call {
 
 priv fn is_list(ask: Ask) -> bool {
     match ask {
-        .LinkModels | .Catalog | .HealthAll | .Ranks | .HealthOne | .Keys | .Channels | .Logs | .Audit | .Stat | .Users | .Groups | .Codes | .Me | .Sessions | .Orders | .Quote(_) | .Usage | .Models | .Vendors | .Options | .Uptime | .PageText => true,
+        .CleanTask | .Nodes | .ActiveTasks | .TaskHistory | .LinkModels | .Catalog | .HealthAll | .Ranks | .HealthOne | .Keys | .Channels | .Logs | .Audit | .Stat | .Users | .Groups | .Codes | .Me | .Sessions | .Orders | .Quote(_) | .Usage | .Models | .Vendors | .Options | .Uptime | .PageText => true,
         _ => false,
     }
 }
@@ -504,6 +515,22 @@ priv fn fade_demo(mut s: State, to: u32, mut cmds: web.Cmds<Msg>) {
     cmds.timeout(TIMER_DEMO + s.demo_turn, 220)
 }
 
+priv fn load_nodes(mut s: State, mut cmds: web.Cmds<Msg>) {
+    s.sys.nodes_busy = true
+    send(mut s, .Nodes, "GET", "/api/system-info/instances", "", mut cmds)
+}
+
+priv fn load_active(mut s: State, mut cmds: web.Cmds<Msg>) {
+    s.sys.active_busy = true
+    send(mut s, .ActiveTasks, "GET", "/api/system-task/list?limit=100&scope=active", "", mut cmds)
+}
+
+priv fn load_history(mut s: State, mut cmds: web.Cmds<Msg>) {
+    s.sys.history_busy = true
+    let skip = (s.paging.page - 1) * s.paging.size
+    send(mut s, .TaskHistory, "GET", "/api/system-task/list?scope=history&limit=${s.paging.size}&offset=$skip&type=${s.sys.kind}&status=${s.sys.status}", "", mut cmds)
+}
+
 priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
     cmds.clock(CLOCK_ID)
     let page = "p=${s.paging.page}&page_size=${s.paging.size}"
@@ -561,6 +588,10 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
             send(mut s, .Logs, "GET", "$base/?$page&$query", "", mut cmds)
             send(mut s, .Stat, "GET", "$base/stat?$query", "", mut cmds)
         }
+        .System => {
+            load_nodes(mut s, mut cmds)
+            load_active(mut s, mut cmds)
+        }
         .Audit => {
             s.loading = true
             let base = if s.is_admin() && !s.audit.mine { "/api/audit/" } else { "/api/audit/self" }
@@ -594,6 +625,11 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
         }
         .Settings(n) => {
             let items = settings_items(SECTIONS[n.to_u64()].path)
+            if SECTIONS[n.to_u64()].path == "operations/logs" {
+                s.clean_at = s.now - 30 * 86_400
+                s.clean_task = .None
+                send(mut s, .CleanTask, "GET", "/api/system-task/current?type=log_cleanup", "", mut cmds)
+            }
             let keys = ""
             for item in items {
                 let key = item.option()
@@ -1009,6 +1045,9 @@ pub fn State.field_text(s: State, field: Field) -> str {
         .LogUser => s.log.user.clone(),
         .LogChannel => s.log.channel.clone(),
         .LogRequest => s.log.request.clone(),
+        .CleanDay | .CleanTime => "",
+        .TaskKind => s.sys.kind.clone(),
+        .TaskStatus => s.sys.status.clone(),
         .AuditToken => s.audit.token.clone(),
         .AuditRequest => s.audit.request.clone(),
         .AuditUser => s.audit.user.clone(),
@@ -1225,6 +1264,24 @@ priv fn typed(mut s: State, field: Field, move text: str, mut cmds: web.Cmds<Msg
         .LogUser => s.log.user = text,
         .LogChannel => s.log.channel = text,
         .LogRequest => s.log.request = text,
+        .CleanDay => {
+            let time = if s.clean_at == 0 { "00:00:00" } else { clock_text(s, s.clean_at, "%H:%M:%S") }
+            s.clean_at = s.moment("${text}T$time")
+        }
+        .CleanTime => if s.clean_at > 0 {
+            let at = s.moment("${clock_text(s, s.clean_at, "%Y-%m-%d")}T$text")
+            if at > 0 { s.clean_at = at }
+        },
+        .TaskKind => {
+            s.sys.kind = text
+            s.paging.page = 1
+            load_history(mut s, mut cmds)
+        }
+        .TaskStatus => {
+            s.sys.status = text
+            s.paging.page = 1
+            load_history(mut s, mut cmds)
+        }
         .AuditToken => {
             s.audit.token = text
             cmds.timeout(TIMER_SEARCH, 350)
@@ -1916,6 +1973,7 @@ priv fn menu_selector(m: Menu, s_mobile: bool) -> str {
         .LogType => "#menu-log-type",
         .AuditResult => "#menu-audit-result",
         .AuditCategory => "#menu-audit-category",
+        .NodeHint(i) => "#menu-node-$i",
         .Dates => "#menu-dates",
         .ExportDates => "#menu-export-dates",
         .Columns => "#menu-columns",
@@ -2560,7 +2618,13 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                     send(mut s, .FinishOrder, "POST", "/api/user/topup/complete", json_object([("trade_no", json_text(no))]), mut cmds)
                 }
                 .PayConfirm | .Transfer | .BindEmail | .BindGo => s.busy = false,
-                .CleanLogs => send(mut s, .CleanLogs, "DELETE", "/api/log/?target_timestamp=${s.now - s.clean_days * 86_400}", "", mut cmds),
+                .CleanTasks => send(mut s, .CleanTasks, "DELETE", "/api/system-task/history?type=${s.sys.kind}&status=${s.sys.status}", "", mut cmds),
+                .DropNodes => send(mut s, .DropNodes, "DELETE", "/api/system-info/stale-instances", "", mut cmds),
+                .DropNode(i) => if i < s.sys.nodes.len() {
+                    let name = web.percent_encode(s.sys.nodes[i].node_name)
+                    send(mut s, .DropNode, "DELETE", "/api/system-info/instances/$name", "", mut cmds)
+                },
+                .CleanLogs => send(mut s, .CleanLogs, "POST", "/api/system-task/log-cleanup?target_timestamp=${s.clean_at}", "", mut cmds),
                 .DeleteModel(id) => {
                     let how = "remove_from_channels=${s.drop_from_channels}&remove_pricing=${s.drop_price}"
                     send(mut s, .DropModel, "DELETE", "/api/models/$id?$how", "", mut cmds)
@@ -2571,6 +2635,14 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
         .LogMine(on) => {
             s.log.mine = on
             reload_first(mut s, mut cmds)
+        }
+        .NodesReload => if !s.sys.nodes_busy { load_nodes(mut s, mut cmds) },
+        .TasksReload => if !s.sys.active_busy { load_active(mut s, mut cmds) },
+        .TasksReset => {
+            s.sys.kind = ""
+            s.sys.status = ""
+            s.paging.page = 1
+            load_history(mut s, mut cmds)
         }
         .AuditMine(on) => {
             s.audit = AuditBook { mine: on }
@@ -2987,7 +3059,8 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             let at = (try s.open_groups.index_of(g)).ok()
             if at is .Some(i) { let _ = try s.open_groups.remove(i) } else { s.open_groups.push(g) }
         }
-        .CleanDays(n) => s.clean_days = n,
+        .CleanDays(n) => s.clean_at = if n < 0 { 0 } else { s.now - n * 86_400 },
+        .AskCleanLogs => if s.clean_at > 0 { s.dialog = .CleanLogs } else { toast(mut s, false, "Select a timestamp before clearing logs.", mut cmds) },
         .AgreeTerms => s.agree = !s.agree,
         .ConfirmTerms => {
             if s.busy || !s.agree { return false }
@@ -3173,6 +3246,14 @@ pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool 
             }
             if id == TIMER_SECOND {
                 second_passed(mut s, mut cmds)
+            } else if id >= TIMER_TASKS && id < TIMER_TASKS + 10_000 {
+                if id != TIMER_TASKS + s.sys.active_turn || s.route != Route.System { return false }
+                load_active(mut s, mut cmds)
+            } else if id >= TIMER_NODES && id < TIMER_NODES + 10_000 {
+                if id != TIMER_NODES + s.sys.nodes_turn || s.route != Route.System { return false }
+                load_nodes(mut s, mut cmds)
+            } else if id == TIMER_CLEAN {
+                if s.clean_task is .Some(t) { send(mut s, .CleanTask, "GET", "/api/system-task/${t.task_id}", "", mut cmds) }
             } else if id == TIMER_SEARCH {
                 reload_first(mut s, mut cmds)
             } else if id >= TIMER_DEMO && id < TIMER_DEMO + 1000 {
@@ -3435,6 +3516,55 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
                 toast(mut s, false, got.message, mut cmds)
             }
         }
+        .Nodes => {
+            cmds.clock(CLOCK_ID)
+            s.sys.nodes_busy = false
+            s.sys.nodes_ready = true
+            let got = std.json.decode<NodesReply>(body) ?? NodesReply { message: r.message.clone() }
+            s.sys.nodes_error = ""
+            if got.data is .Some(list) { s.sys.nodes = list.clone() } else { s.sys.nodes_error = got.message.clone() }
+            s.sys.nodes_turn = (s.sys.nodes_turn + 1) % 10_000
+            cmds.timeout(TIMER_NODES + s.sys.nodes_turn, 30_000)
+        }
+        .ActiveTasks => {
+            cmds.clock(CLOCK_ID)
+            s.sys.active_busy = false
+            s.sys.active_ready = true
+            let got = std.json.decode<TasksReply>(body) ?? TasksReply { message: r.message.clone() }
+            s.sys.active_error = ""
+            if got.data is .Some(list) { s.sys.active = list.clone() } else { s.sys.active_error = got.message.clone() }
+            s.sys.active_turn = (s.sys.active_turn + 1) % 10_000
+            if !s.sys.active.is_empty() { cmds.timeout(TIMER_TASKS + s.sys.active_turn, 8000) }
+            // What just finished belongs in the history on the same refresh.
+            load_history(mut s, mut cmds)
+        }
+        .TaskHistory => {
+            s.sys.history_busy = false
+            s.sys.history_ready = true
+            let got = std.json.decode<TasksReply>(body) ?? TasksReply { message: r.message.clone() }
+            if got.data is .Some(list) {
+                s.sys.history = list.clone()
+                s.paging.total = got.total
+                if s.paging.page > s.paging.pages() {
+                    s.paging.page = s.paging.pages()
+                    load_history(mut s, mut cmds)
+                }
+            } else { toast(mut s, false, got.message, mut cmds) }
+        }
+        .CleanTasks | .DropNodes => {
+            let count = if (std.json.decode<DeletedReply>(body) ?? DeletedReply {}).data is .Some(d) { d.deleted_count } else { 0 }
+            if worked(mut s, r, if ask == Ask.CleanTasks { "Deleted $count historical system tasks" } else { "Deleted $count stale instances" }, mut cmds) {
+                s.dialog = .None
+                if ask == Ask.CleanTasks {
+                    s.paging.page = 1
+                    load_history(mut s, mut cmds)
+                } else { load_nodes(mut s, mut cmds) }
+            }
+        }
+        .DropNode => {
+            if worked(mut s, r, "Deleted stale instance", mut cmds) { s.dialog = .None }
+            load_nodes(mut s, mut cmds)
+        }
         .Audit => {
             s.loading = false
             let got = std.json.decode<AuditPageReply>(body) ?? AuditPageReply { message: r.message.clone() }
@@ -3586,8 +3716,19 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
             }
         }
         .CleanLogs => {
-            let _ = worked(mut s, r, "Old log entries removed", mut cmds)
+            if worked(mut s, r, "Log cleanup task started.", mut cmds) {
+                s.clean_task = (std.json.decode<TaskReply>(body) ?? TaskReply {}).data
+                cmds.timeout(TIMER_CLEAN, 1000)
+            }
             s.dialog = .None
+        }
+        .CleanTask => if (std.json.decode<TaskReply>(body) ?? TaskReply {}).data is .Some(t) {
+            let was = s.cleaning()
+            let count = (t.state ?? TaskState {}).processed
+            s.clean_task = .Some(t.clone())
+            if s.cleaning() { cmds.timeout(TIMER_CLEAN, 1000) } else if was && t.status == "failed" {
+                toast(mut s, false, if t.error.is_empty() { "Failed to clean logs" } else { t.error }, mut cmds)
+            } else if was { toast(mut s, true, if count > 0 { "$count log entries removed." } else { "No log entries matched the selected time." }, mut cmds) }
         }
         .ConfirmTerms => {
             if worked(mut s, r, "Compliance confirmed successfully", mut cmds) { load(mut s, mut cmds) }

@@ -153,3 +153,10 @@ pub fn like_any(text: str) -> str {
 
 /// Shows an f64 without losing the plain integer form that Go's encoder prints.
 pub fn jnum(x: f64) -> str { std.json.encode<f64>(x) }
+
+/// Undoes %XX in a part of a path.
+pub fn percent_plain(text: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, text)
+    out
+}

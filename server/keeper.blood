@@ -14,7 +14,14 @@ pub struct Desk {
     asked: i64 = 0,
     /// The status pages asked last, so that a change shows at once.
     pages: str = "",
+    /// The running test of all channels.
+    round: Option<Round> = .None,
+    reported: i64 = 0,
 }
+
+priv struct Round { id: i64, total: i64, done: i64 = 0, ok: i64 = 0, bad: i64 = 0, off: i64 = 0, on: i64 = 0 }
+
+priv enum Finding { Fine, Bad, Off, On }
 
 priv enum Job {
     Test { flight: Flight, call: http.ClientRequest, mode: str }
@@ -63,9 +70,11 @@ priv fn do_job(move job: Job) -> News needs { http.Client, std.sys.Clock } {
 }
 
 /// Once a second: files the news and gives out the jobs that are due.
-pub layer Ticker.Keeper(desk: std.sync.Shared<std.sync.Mutex<Desk>>, outbox: std.sync.Shared<std.sync.Mutex<Outbox>>): http.Ticker needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+pub layer Ticker.Keeper(desk: std.sync.Shared<std.sync.Mutex<Desk>>, pulse: std.sync.Shared<std.sync.Mutex<Pulse>>, outbox: std.sync.Shared<std.sync.Mutex<Outbox>>): http.Ticker needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     fn on_tick(_now_ms: u64) -> http.TickAction {
         post_mails(outbox) catch { e => std.sys.Stdio.eprintln("the mail queue could not be read: $e") }
+        report(desk, pulse) catch { e => std.sys.Stdio.eprintln("the state of this server could not be noted: $e") }
+        do_chores() catch { e => std.sys.Stdio.eprintln("a system task failed: $e") }
         look_around(desk) catch { e => std.sys.Stdio.eprintln("background work failed: $e") }
         .Continue
     }
@@ -77,6 +86,16 @@ priv fn post_mails(outbox: std.sync.Shared<std.sync.Mutex<Outbox>>) needs { sql.
     std.sync.Shared.with_mutex(outbox, { mut b => for m in move mails { b.mails.push(move m) } })
 }
 
+priv fn report(desk: std.sync.Shared<std.sync.Mutex<Desk>>, pulse: std.sync.Shared<std.sync.Mutex<Pulse>>) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_s()
+    let p = std.sync.Shared.with_mutex(pulse, { p => p.clone() })
+    // The first report waits for the first measurement.
+    let due = std.sync.Shared.with_mutex(desk, { mut d =>
+        if now - d.reported < 30 || (p.total == 0 && d.reported == 0 && now - d.tested < 5) { false } else { d.reported = now; true }
+    })
+    if due { report_in(p)? }
+}
+
 priv fn look_around(desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error } {
     let now = now_s()
     let news = std.sync.Shared.with_mutex(desk, { mut d =>
@@ -86,17 +105,31 @@ priv fn look_around(desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { sql.Db,
     for n in move news {
         match move n {
             .Pages(text) => set_option("kept.uptime", text)?,
-            .Tested { channel, mode, ms, status, reply, problem } => file_test(channel, mode, ms, status, reply, problem)?,
+            .Tested { channel, mode, ms, status, reply, problem } => {
+                let found = file_test(channel, mode, ms, status, reply, problem)?
+                let round = std.sync.Shared.with_mutex(desk, { mut d =>
+                    if d.round is .Some(r) { let next = r.clone(); next.count(found); d.round = .Some(next) }
+                    d.round
+                })
+                if round is .Some(r) {
+                    note_progress(r.id, r.done, r.total)?
+                    if r.done >= r.total { r.close()? }
+                }
+            },
         }
     }
     let (waiting, tested, asked, known) = std.sync.Shared.with_mutex(desk, { d => (d.waiting, d.tested, d.asked, d.pages.clone()) })
     if waiting > 0 { return }
     let jobs: Vec<Job> = []
-    if !setting_on("monitor_setting.auto_test_channel_enabled") {
+    let round: Option<Round> = .None
+    let asked_for = active_chore("channel_test")?
+    if asked_for is .None && !setting_on("monitor_setting.auto_test_channel_enabled") {
         tested = now
-    } else if (now - tested).to_f64() >= std.num.max(std.num.parse_f64(setting("monitor_setting.auto_test_channel_minutes").trim()) ?? 10.0, 0.1) * 60.0 {
+    } else if asked_for is .Some(_) || (now - tested).to_f64() >= std.num.max(std.num.parse_f64(setting("monitor_setting.auto_test_channel_minutes").trim()) ?? 10.0, 0.1) * 60.0 {
         tested = now
-        let mode = setting("monitor_setting.channel_test_mode")
+        let chore = asked_for ?? queue_chore("channel_test", "")?.0
+        let wish = chore.ask().mode
+        let mode = if wish.is_empty() { setting("monitor_setting.channel_test_mode") } else { wish }
         for c in all_channels()? {
             if !covered(c, mode) || c.speech().is_none() { continue }
             if test_flight(c, "", "", new_request_id()) is .Ok(pair) {
@@ -104,6 +137,10 @@ priv fn look_around(desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { sql.Db,
                 jobs.push(.Test { flight, call, mode: mode.clone() })
             }
         }
+        let r = Round { id: chore.id, total: jobs.len().to_i64() }
+        begin_chore(r.id)?
+        note_progress(r.id, 0, r.total)?
+        if r.total == 0 { r.close()? } else { round = .Some(r) }
     }
     let list = if setting_on("console_setting.uptime_kuma_enabled") { setting("list.uptime") } else { "" }
     if list != known || (now - asked >= 60 && !list.is_empty()) {
@@ -114,9 +151,24 @@ priv fn look_around(desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { sql.Db,
         d.tested = tested
         d.asked = asked
         d.pages = move list
+        d.round = round
         d.waiting = jobs.len().to_i64()
         d.jobs = move jobs
     })
+}
+
+priv fn Round.count(mut r: Round, found: Finding) {
+    r.done += 1
+    match found {
+        .Fine => r.ok += 1,
+        .Bad => r.bad += 1,
+        .Off => { r.bad += 1; r.off += 1 },
+        .On => { r.ok += 1; r.on += 1 },
+    }
+}
+
+priv fn Round.close(r: Round) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    end_chore(r.id, "{\"tested\":${r.total},\"succeeded\":${r.ok},\"failed\":${r.bad},\"disabled\":${r.off},\"enabled\":${r.on}}", "")?
 }
 
 /// Whether a scheduled test in `mode` covers the channel. Those turned off by hand are left alone.
@@ -130,26 +182,32 @@ priv fn covered(c: Channel, mode: str) -> bool {
 }
 
 /// Notes how a channel did and turns it on or off when the settings ask for it.
-priv fn file_test(id: i64, mode: str, ms: i64, status: u16, reply: str, problem: str) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+priv fn file_test(id: i64, mode: str, ms: i64, status: u16, reply: str, problem: str) -> Finding needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
     let _ = sql"UPDATE channels SET test_time = ${now_s()}, response_time = $ms WHERE id = $id".exec()?
-    let .Some(c) = Channel.find(id) else { return }
+    let .Some(c) = Channel.find(id) else { return .Fine }
     let may_ban = mode != "passive_recovery"
     if !problem.is_empty() {
         if may_ban { ban_channel(id, status, reply)? }
-        return
+        let off = c.status == CHANNEL_ENABLED && (sql"SELECT status FROM channels WHERE id = $id".scalar<i64>()?) != CHANNEL_ENABLED
+        return if off { .Off } else { .Bad }
     }
     if c.status == CHANNEL_AUTO_OFF {
         if setting_on("AutomaticEnableChannelEnabled") {
             let _ = sql"UPDATE channels SET status = $CHANNEL_ENABLED WHERE id = $id AND status = $CHANNEL_AUTO_OFF".exec()?
             std.sys.Stdio.eprintln("channel #$id works again and was turned on")
+            return .On
         }
-        return
+        return .Fine
     }
     let most = setting_int("ChannelDisableThreshold")
     if may_ban && most > 0 && ms > most * 1000 && setting_on("AutomaticDisableChannelEnabled") {
         let n = sql"UPDATE channels SET status = $CHANNEL_AUTO_OFF WHERE id = $id AND auto_ban = 1 AND status = $CHANNEL_ENABLED".exec()?
-        if n > 0 { std.sys.Stdio.eprintln("channel #$id took $ms ms to answer and was turned off") }
+        if n > 0 {
+            std.sys.Stdio.eprintln("channel #$id took $ms ms to answer and was turned off")
+            return .Off
+        }
     }
+    .Fine
 }
 
 // ── Status pages ─────────────────────────────────────────────────────────────

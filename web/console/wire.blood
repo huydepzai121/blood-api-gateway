@@ -308,6 +308,78 @@ pub struct LogRow {
 pub struct LogPage { pub total: i64 = 0, pub items: Vec<LogRow> = [] }
 
 @derive(std.Json)
+pub struct NodeName { pub name: str = "", pub should_configure_manually: bool = false }
+
+@derive(std.Json)
+pub struct NodeRole { pub is_master: bool = false }
+
+@derive(std.Json)
+pub struct NodeRuntime { pub version: str = "", pub goos: str = "", pub goarch: str = "" }
+
+@derive(std.Json)
+pub struct NodeHost { pub hostname: str = "" }
+
+@derive(std.Json)
+pub struct NodeUsage { pub usage_percent: f64 = 0.0 }
+
+@derive(std.Json)
+pub struct NodeStorage { pub total_bytes: i64 = 0, pub used_bytes: i64 = 0, pub free_bytes: i64 = 0, pub used_percent: f64 = 0.0 }
+
+@derive(std.Json)
+pub struct NodeResources { pub cpu: NodeUsage = NodeUsage {}, pub memory: NodeUsage = NodeUsage {}, pub storage: NodeStorage = NodeStorage {} }
+
+@derive(std.Json)
+pub struct NodeInfo {
+    pub node: NodeName = NodeName {}
+    pub role: NodeRole = NodeRole {}
+    pub runtime: NodeRuntime = NodeRuntime {}
+    pub host: NodeHost = NodeHost {}
+    pub resources: NodeResources = NodeResources {}
+}
+
+/// A server that reports to this gateway's database.
+@derive(std.Json)
+pub struct NodeRow {
+    pub node_name: str = ""
+    pub status: str = ""
+    pub started_at: i64 = 0
+    pub last_seen_at: i64 = 0
+    pub info: NodeInfo = NodeInfo {}
+}
+
+@derive(std.Json)
+pub struct NodesReply { pub success: bool = false, pub message: str = "", pub data: Option<Vec<NodeRow>> = .None }
+
+@derive(std.Json)
+pub struct TaskState { pub progress: i64 = 0, pub processed: i64 = 0, pub total: i64 = 0 }
+
+/// A run of a background task.
+@derive(std.Json)
+pub struct TaskRow {
+    pub id: i64 = 0
+    pub task_id: str = ""
+    @std.Json(rename: "type")
+    pub kind: str = ""
+    pub status: str = ""
+    pub state: Option<TaskState> = .None
+    pub error: str = ""
+    pub locked_by: str = ""
+    pub updated_at: i64 = 0
+}
+
+@derive(std.Json)
+pub struct TasksReply { pub success: bool = false, pub message: str = "", pub data: Option<Vec<TaskRow>> = .None, pub total: i64 = 0 }
+
+@derive(std.Json)
+pub struct TaskReply { pub success: bool = false, pub message: str = "", pub data: Option<TaskRow> = .None }
+
+@derive(std.Json)
+pub struct DeletedCount { pub deleted_count: i64 = 0 }
+
+@derive(std.Json)
+pub struct DeletedReply { pub data: Option<DeletedCount> = .None }
+
+@derive(std.Json)
 pub struct LogsReply { pub success: bool = false, pub message: str = "", pub data: Option<LogPage> = .None }
 
 @derive(std.Json)

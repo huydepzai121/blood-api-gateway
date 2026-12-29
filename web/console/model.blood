@@ -38,6 +38,7 @@ pub enum Route {
     Keys
     Logs
     Audit
+    System
     Users
     Codes
     Wallet
@@ -107,6 +108,8 @@ pub enum Menu {
     LogType
     AuditResult
     AuditCategory
+    /// How to name a server, by its place in the list.
+    NodeHint(u64)
     /// The time range and the columns of a log page.
     Dates
     ExportDates
@@ -183,6 +186,9 @@ pub enum Dialog {
     DeleteModel(i64)
     DeleteVendor(i64)
     CleanLogs
+    CleanTasks
+    DropNode(u64)
+    DropNodes
     /// An entry of the audit log by its place on the page, and its filters on a phone.
     AuditEntry(u64)
     AuditFilters
@@ -345,6 +351,10 @@ pub enum Field {
     LogChannel
     LogRequest
     AuditToken
+    TaskKind
+    TaskStatus
+    CleanDay
+    CleanTime
     DatesFrom
     DatesUntil
     AuditRequest
@@ -538,6 +548,9 @@ pub enum Msg {
     ConfirmDelete
     LogMine(bool)
     AuditMine(bool)
+    NodesReload
+    TasksReload
+    TasksReset
     AuditExpand
     AuditSearch
     AuditReset
@@ -654,6 +667,7 @@ pub enum Msg {
     SaveSettings
     ToggleGroup(u32)
     CleanDays(i64)
+    AskCleanLogs
     AgreeTerms
     ConfirmTerms
     BellTab(u32)
@@ -999,6 +1013,7 @@ pub struct State {
     pub log: LogFilter = LogFilter {}
     pub hide_names: bool = false
     pub audit: AuditBook = AuditBook {}
+    pub sys: SystemPage = SystemPage {}
     /// The time range being typed, as the date fields write it.
     pub dates_from: str = ""
     pub dates_until: str = ""
@@ -1071,7 +1086,9 @@ pub struct State {
     /// Cells of the page's list, line by line.
     pub option_rows: Vec<Vec<str>> = []
     pub open_groups: Vec<u32> = []
-    pub clean_days: i64 = 30
+    /// Usage logs from before this moment are to be removed; the running or last cleanup.
+    pub clean_at: i64 = 0
+    pub clean_task: Option<TaskRow> = .None
     pub agree: bool = false
 
     /// `https://host` of this page, for links to it.
@@ -1208,6 +1225,7 @@ pub fn route_of(target: str) -> Route {
         "/keys" => return .Keys,
         "/usage-logs" | "/usage-logs/common" => return .Logs,
         "/usage-logs/audit" => return .Audit,
+        "/system-info" => return .System,
         "/users" => return .Users,
         "/redemption-codes" => return .Codes,
         "/playground" => return .Playground,
@@ -1258,6 +1276,7 @@ pub fn route_path(r: Route) -> str {
         .Keys => "/keys",
         .Logs => "/usage-logs/common",
         .Audit => "/usage-logs/audit",
+        .System => "/system-info",
         .Users => "/users",
         .Codes => "/redemption-codes",
         .Playground => "/playground",
@@ -1315,6 +1334,7 @@ pub fn route_title(r: Route) -> str {
         .Keys => "API Keys",
         .Logs => "Common Logs",
         .Audit => "Audit Logs",
+        .System => "System Info",
         .Users => "Users",
         .Codes => "Redemption Codes",
         .Playground => "Playground",
@@ -1329,6 +1349,36 @@ pub fn route_title(r: Route) -> str {
         .Later(i) => nav_items()[i].label.clone(),
         .NotFound => "Page not found",
     }
+}
+
+/// The page "System Info".
+pub struct SystemPage {
+    pub nodes: Vec<NodeRow> = []
+    pub nodes_ready: bool = false
+    pub nodes_busy: bool = false
+    pub nodes_error: str = ""
+    pub active: Vec<TaskRow> = []
+    pub active_ready: bool = false
+    pub active_busy: bool = false
+    pub active_error: str = ""
+    pub history: Vec<TaskRow> = []
+    pub history_ready: bool = false
+    pub history_busy: bool = false
+    pub kind: str = ""
+    pub status: str = ""
+    /// Numbers of the running refresh timers; older ones are ignored.
+    pub nodes_turn: u32 = 0
+    pub active_turn: u32 = 0
+}
+
+pub fn State.cleaning(s: State) -> bool {
+    if s.clean_task is .Some(t) { t.status == "pending" || t.status == "running" } else { false }
+}
+
+pub fn SystemPage.stale(p: SystemPage) -> i64 {
+    let n: i64 = 0
+    for one in p.nodes { if one.status == "stale" { n += 1 } }
+    n
 }
 
 pub fn is_public(r: Route) -> bool {

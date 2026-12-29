@@ -227,7 +227,7 @@ pub fn Audit.of(req: http.Request, path: str) -> Option<Audit> needs { sql.Db, s
         "POST /api/subscription/admin/plans" => a.listed("subscription.plan_create"),
         "PUT /api/subscription/admin/plans/:id" => a.listed("subscription.plan_update"),
         "POST /api/subscription/admin/bind" => a.listed("subscription.bind"),
-        "DELETE /api/log" => a.listed("log.cleanup_start"),
+        "DELETE /api/log" | "POST /api/system-task/log-cleanup" => a.listed("log.cleanup_start"),
         _ => {},
     }
     .Some(a)

@@ -25,6 +25,7 @@ pub fn main() -> u8 {
                 set_option("kept.stripe_url", std.os.env("STRIPE_URL") ?? "")?
                 set_option("kept.everywhere", if everywhere { "1" } else { "" })?
                 set_option("kept.turnstile_url", std.os.env("TURNSTILE_URL") ?? "")?
+                introduce(std.os.env("NODE_NAME") ?? "", std.sys.Env.hostname() ?? "localhost", match std.os.host_cpu() { .X86_64 => "amd64", .Aarch64 => "arm64" })?
                 let options = http.ServeOptions {
                     addr: if everywhere { http.ANY_ADDR } else { http.LOOPBACK },
                     config: http.Config { max_body: MAX_REQUEST_BYTES },
@@ -37,13 +38,17 @@ pub fn main() -> u8 {
                 defer std.sync.Shared.release_mutex(move flights)
                 let desk: std.sync.Shared<std.sync.Mutex<Desk>> = std.sync.Shared.new_mutex<Desk>(Desk { tested: now_s() })
                 defer std.sync.Shared.release_mutex(move desk)
+                let pulse: std.sync.Shared<std.sync.Mutex<Pulse>> = std.sync.Shared.new_mutex<Pulse>(Pulse {})
+                defer std.sync.Shared.release_mutex(move pulse)
                 let outbox: std.sync.Shared<std.sync.Mutex<Outbox>> = std.sync.Shared.new_mutex<Outbox>(Outbox {})
                 defer std.sync.Shared.release_mutex(move outbox)
-                provide { http.DnsLookup, http.HostLookup.Cached(300_000_000_000), http.SseHub.None, Ticker.Keeper(desk, outbox), http.WorkerLane.None, http.PipeLane.Live(pipe), PipeLane.Retry(flights), Exchange.Gateway(web, now_s(), flights) } {
+                provide { http.DnsLookup, http.HostLookup.Cached(300_000_000_000), http.SseHub.None, Ticker.Keeper(desk, pulse, outbox), http.WorkerLane.None, http.PipeLane.Live(pipe), PipeLane.Retry(flights), Exchange.Gateway(web, now_s(), flights) } {
                     provide { std.tasks.PoolTasks, http.Client.Reactor(pipe.client) } {
                         scope {
                             let watch = fork { run_errands(desk) }
                             defer std.tasks.Task.cancel(move watch)
+                            let beat = fork { run_pulse(pulse) }
+                            defer std.tasks.Task.cancel(move beat)
                             let post = fork { run_mail(outbox, resend) }
                             defer std.tasks.Task.cancel(move post)
                             http.serve_exchange(port.to_u16(), options)?
