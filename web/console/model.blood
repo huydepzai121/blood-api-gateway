@@ -19,6 +19,11 @@ pub enum Route {
     Setup
     SignIn
     SignUp
+    Forgot
+    /// Sets a new password with the link from an e-mail.
+    Reset
+    /// Where a sign-in service of `SERVICES` sends people back to.
+    Callback(u32)
     Overview
     Dash
     DashUsers
@@ -170,6 +175,9 @@ pub enum Dialog {
     DeleteVendor(i64)
     CleanLogs
     PayConfirm
+    BindEmail
+    /// The identity check passed; the next click opens the service in a new window.
+    BindGo
     /// Moves invitation rewards into the balance.
     Transfer
     Orders
@@ -242,6 +250,10 @@ pub enum Proof {
     DeleteUser(i64)
     SaveUser(i64)
     AddAdmin
+    /// Binds the address in `State.binding`.
+    BindEmail
+    /// Links an account of a service of `SERVICES`.
+    Bind(u32)
 }
 
 /// The account a change is about, or 0.
@@ -255,6 +267,11 @@ pub fn Proof.user(p: Proof) -> i64 {
 /// Every text input, so one message handles typing anywhere.
 @derive(Copy, Eq, Show)
 pub enum Field {
+    Email
+    MailCode
+    BindEmail
+    BindNew
+    BindOld
     CcName
     CcModel(u64)
     ChatDraft
@@ -421,6 +438,22 @@ pub enum Msg {
     ShowPassword
     SubmitSignIn
     SubmitSignUp
+    SendCode
+    SubmitForgot
+    SubmitReset
+    CopyNewPassword
+    /// Signs in with a service of `SERVICES`.
+    UseService(u32)
+    OpenBindEmail
+    /// Starts binding the typed address, or finishes with the typed codes.
+    SubmitBindEmail
+    ResendBindCodes
+    RestartBindEmail
+    /// Opens the service that was asked for in a new window.
+    BindGo
+    OptionTab(u32)
+    /// Copies the callback address (true) or the address of this site.
+    CopyGuide(bool)
     SignOut
     SetupNext
     SetupBack
@@ -738,7 +771,50 @@ pub struct Toast {
     pub text: str = ""
 }
 
+/// Sign-in services: the name in addresses, and the name people know.
+pub const SERVICES: [(str, str); 4] = [("github", "GitHub"), ("discord", "Discord"), ("oidc", "OIDC"), ("linuxdo", "LinuxDO")]
+
+/// The pages before signing in, beyond a name and a password.
+pub struct Door {
+    pub email: str = ""
+    pub code: str = ""
+    /// Seconds until another e-mail may be asked for, or the reset sent again.
+    pub wait: i64 = 0
+    pub sending: bool = false
+    /// What the address of the page brought: the token of a reset link, or the answer of a service.
+    pub token: str = ""
+    pub answer: str = ""
+    /// The page is a window that another page opened to link an account.
+    pub linking: bool = false
+    pub new_password: str = ""
+    /// The service being opened, or 99.
+    pub leaving: u32 = 99
+}
+
+/// Binding an address, or an account of a service.
+pub struct Binding {
+    pub email: str = ""
+    pub new_code: str = ""
+    pub old_code: str = ""
+    pub flow: MailFlow = MailFlow {}
+    /// Seconds until the codes can be sent again, and until they stop working.
+    pub wait: i64 = 0
+    pub life: i64 = 0
+    pub ended: bool = false
+    /// Which box `problem` belongs to: 0 address, 1 new code, 2 old code.
+    pub part: u32 = 0
+    pub problem: str = ""
+    pub service: u32 = 0
+    pub state: str = ""
+}
+
 pub struct State {
+    pub door: Door = Door {}
+    pub binding: Binding = Binding {}
+    /// The one-second timer runs.
+    pub ticking: bool = false
+    /// The open tab of the settings for sign-in services.
+    pub option_tab: u32 = 0
     /// Interface language, and its texts by their English wording (empty for English).
     pub lang: str = "en"
     pub texts: Map<str, str> = Map.new()
@@ -927,9 +1003,14 @@ pub fn State.open(init_state: str) -> State {
     let narrow = form.get("narrow") is .Some(_)
     let square = Square { open: model_in(form.get("path") ?? "/"), word: (form.get("search") ?? "").clone() }
     if form.get("vendor") is .Some(name) { square.pick[BY_MAKER] = name.clone() }
+    let answer = ""
+    for name in ["code", "state", "error", "error_description"] {
+        if form.get(name) is .Some(text) { answer.push("${if answer.is_empty() { "" } else { "&" }}$name=${web.percent_encode(text)}") }
+    }
+    let door = Door { email: if route == Route.Reset { (form.get("email") ?? "").clone() } else { "" }, token: (form.get("token") ?? "").clone(), answer, linking: form.get("linking") is .Some(_) }
     let rank_period: u32 = 1
     for i in 0..RANK_PERIODS.len() { if RANK_PERIODS[i].0 == (form.get("period") ?? "") { rank_period = i.to_u32() } }
-    State { route, square, paging: first_page(route, narrow), narrow, origin: (form.get("origin") ?? "").clone(), came_by: (form.get("aff") ?? "").clone(), lang: known_lang(form.get("lang") ?? "en"), rank_period, demo_still: form.get("still") is .Some(_) }
+    State { route, door, square, paging: first_page(route, narrow), narrow, origin: (form.get("origin") ?? "").clone(), came_by: (form.get("aff") ?? "").clone(), lang: known_lang(form.get("lang") ?? "en"), rank_period, demo_still: form.get("still") is .Some(_) }
 }
 
 /// Logs show 100 lines a page, the admin lists 10 on a phone, and other lists 20.
@@ -982,6 +1063,8 @@ pub fn route_of(target: str) -> Route {
         "/setup" => return .Setup,
         "/sign-in" | "/login" => return .SignIn,
         "/sign-up" | "/register" => return .SignUp,
+        "/forgot-password" => return .Forgot,
+        "/reset" | "/user/reset" => return .Reset,
         "/channels" => return .Channels,
         "/system-settings" | "/system-settings/site" => return .Settings(0),
         "/models" | "/models/metadata" => return .Models,
@@ -1008,6 +1091,7 @@ pub fn route_of(target: str) -> Route {
         return .Chat(if n >= 0 && n < 9999 { n.to_u32() } else { 9999 })
     }
     if path.starts_with("/pricing/") { return .SquareModel }
+    for i in 0..SERVICES.len() { if path == "/oauth/${SERVICES[i].0}" { return .Callback(i.to_u32()) } }
     for i in 0..SECTIONS.len() { if path == "/system-settings/${SECTIONS[i].path}" { return .Settings(i.to_u32()) } }
     let items = nav_items()
     for i in 0..items.len() {
@@ -1021,6 +1105,9 @@ pub fn route_path(r: Route) -> str {
         .Setup => "/setup",
         .SignIn => "/sign-in",
         .SignUp => "/sign-up",
+        .Forgot => "/forgot-password",
+        .Reset => "/user/reset",
+        .Callback(i) => "/oauth/${SERVICES[i.to_u64()].0}",
         .Home => "/",
         .Rankings => "/rankings",
         .Overview => "/dashboard/overview",
@@ -1073,6 +1160,9 @@ pub fn route_title(r: Route) -> str {
         .Setup => "Setup",
         .SignIn => "Sign in",
         .SignUp => "Create an account",
+        .Forgot => "Forgot password",
+        .Reset => "Reset password",
+        .Callback(_) => "Sign in",
         .Home => "Home",
         .Rankings => "Rankings",
         .Overview => "Overview",
@@ -1103,7 +1193,7 @@ pub fn route_title(r: Route) -> str {
 
 pub fn is_public(r: Route) -> bool {
     match r {
-        .Home | .Rankings | .Setup | .SignIn | .SignUp | .About | .Agreement | .Privacy | .Square | .SquareModel => true,
+        .Home | .Rankings | .Setup | .SignIn | .SignUp | .Forgot | .Reset | .Callback(_) | .About | .Agreement | .Privacy | .Square | .SquareModel => true,
         _ => false,
     }
 }
@@ -1167,6 +1257,38 @@ pub fn State.preset(s: State, i: u32) -> Option<Preset> {
 pub fn State.has_side_chat(s: State) -> bool {
     for p in s.site.chat_presets { if !p.url.trim().is_empty() && link_kind(p.url) != LinkKind.Fluent { return true } }
     false
+}
+
+/// Whether people can sign in with this service, and the name to show for it.
+pub fn State.service_on(s: State, i: u32) -> bool {
+    match i {
+        0 => s.site.github_oauth,
+        1 => s.site.discord_oauth,
+        2 => s.site.oidc_enabled,
+        _ => s.site.linuxdo_oauth,
+    }
+}
+
+pub fn State.service_name(s: State, i: u32) -> str {
+    if i == 2 && !s.site.oidc_display_name.trim().is_empty() { s.site.oidc_display_name.trim().clone() } else { SERVICES[i.to_u64()].1 }
+}
+
+pub fn State.any_service(s: State) -> bool {
+    for i in 0u32..4u32 { if s.service_on(i) { return true } }
+    false
+}
+
+/// The page of the service that asks for permission, coming back with `state`.
+pub fn State.service_url(s: State, i: u32, state: str) -> str {
+    let site = s.site
+    let back = web.percent_encode("${s.origin}/oauth/${SERVICES[i.to_u64()].0}")
+    let state = web.percent_encode(state)
+    match i {
+        0 => "https://github.com/login/oauth/authorize?client_id=${web.percent_encode(site.github_client_id)}&state=$state&scope=user:email",
+        1 => "https://discord.com/oauth2/authorize?client_id=${web.percent_encode(site.discord_client_id)}&redirect_uri=$back&response_type=code&scope=identify+openid&state=$state",
+        2 => "${site.oidc_authorization_endpoint}?client_id=${web.percent_encode(site.oidc_client_id)}&redirect_uri=$back&response_type=code&scope=openid%20profile%20email&state=$state",
+        _ => "https://connect.linux.do/oauth2/authorize?response_type=code&client_id=${web.percent_encode(site.linuxdo_client_id)}&state=$state",
+    }
 }
 
 pub fn State.home(s: State) -> Route { .Overview }

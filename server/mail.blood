@@ -167,6 +167,8 @@ priv fn mail_way() -> Option<MailWay> needs { sql.Db } {
     if setting("EmailProvider") == "resend" {
         let key = setting("ResendApiKey").trim().clone()
         let from = setting("ResendFrom").trim().clone()
+        let own = setting("ResendSenderName").trim().clone()
+        if !own.is_empty() { name = own }
         return if key.is_empty() || from.is_empty() { .None } else { .Some(.Resend { key, from, name }) }
     }
     let server = setting("SMTPServer").trim().clone()

@@ -34,37 +34,38 @@ pub fn draw_sign_in(s: State, mut v: web.View<Msg>) {
                     v.form { v =>
                         v.class("grid gap-4")
                         v.on_submit(.SubmitSignIn)
-                        text_field(s, .Username, "username", "Username or Email", "Enter your username or email", "username", mut v)
-                        v.div { v =>
-                            v.class("grid gap-2 relative")
-                            v.attr("data-slot", "form-item")
-                            v.label { v =>
-                                v.class(LABEL)
-                                v.attr("data-slot", "form-label")
-                                v.attr("for", "password")
-                                v.text("Password")
-                            }
-                            password_input(s, .Password, "password", "Enter password", "current-password", mut v)
-                            v.a("/forgot-password") { v =>
-                                v.class(FORGOT_LINK)
-                                v.on_click(.Unavailable)
-                                v.text("Forgot password?")
-                            }
+                        if s.any_service() {
+                            service_buttons(s, "space-y-3", mut v)
                         }
-                        if !s.auth_error.is_empty() {
-                            v.p { v =>
-                                v.class("sr-only")
-                                v.attr("role", "alert")
-                                v.text(s.auth_error)
+                        if s.site.password_login_enabled {
+                            text_field(s, .Username, "username", "Username or Email", "Enter your username or email", "username", mut v)
+                            v.div { v =>
+                                v.class("grid gap-2 relative")
+                                v.attr("data-slot", "form-item")
+                                v.label { v =>
+                                    v.class(LABEL)
+                                    v.attr("data-slot", "form-label")
+                                    v.attr("for", "password")
+                                    v.text("Password")
+                                }
+                                password_input(s, .Password, "password", "Enter password", "current-password", mut v)
+                                go_link(.Forgot, FORGOT_LINK, "Forgot password?", mut v)
                             }
-                        }
-                        v.button { v =>
-                            v.class(AUTH_SUBMIT)
-                            v.attr("type", "submit")
-                            v.attr("data-slot", "button")
-                            v.disabled(s.busy)
-                            icon(mut v, if s.busy { "loader-circle" } else { "log-in" }, "24", if s.busy { "animate-spin" } else { "" })
-                            v.text("Sign in")
+                            if !s.auth_error.is_empty() {
+                                v.p { v =>
+                                    v.class("sr-only")
+                                    v.attr("role", "alert")
+                                    v.text(s.auth_error)
+                                }
+                            }
+                            v.button { v =>
+                                v.class(AUTH_SUBMIT)
+                                v.attr("type", "submit")
+                                v.attr("data-slot", "button")
+                                v.disabled(s.busy)
+                                icon(mut v, if s.busy { "loader-circle" } else { "log-in" }, "24", if s.busy { "animate-spin" } else { "" })
+                                v.text("Sign in")
+                            }
                         }
                         consent(s, "mt-1", mut v)
                     }
@@ -93,42 +94,319 @@ pub fn draw_sign_up(s: State, mut v: web.View<Msg>) {
                     v.form { v =>
                         v.class("grid gap-4")
                         v.on_submit(.SubmitSignUp)
-                        text_field(s, .Username, "username", "Username", "Enter your username", "username", mut v)
-                        v.div { v =>
-                            v.class("grid gap-2")
-                            v.attr("data-slot", "form-item")
-                            v.label { v =>
-                                v.class(LABEL)
-                                v.attr("data-slot", "form-label")
-                                v.attr("for", "password")
-                                v.text("Password")
+                        if s.site.password_register_enabled {
+                            text_field(s, .Username, "username", "Username", "Enter your username", "username", mut v)
+                            v.div { v =>
+                                v.class("grid gap-2")
+                                v.attr("data-slot", "form-item")
+                                v.label { v =>
+                                    v.class(LABEL)
+                                    v.attr("data-slot", "form-label")
+                                    v.attr("for", "password")
+                                    v.text("Password")
+                                }
+                                password_input(s, .Password, "password", "Enter password (8–128 characters)", "new-password", mut v)
+                                password_strength(s.password, mut v)
                             }
-                            password_input(s, .Password, "password", "Enter password (8–128 characters)", "new-password", mut v)
-                            password_strength(s.password, mut v)
-                        }
-                        v.div { v =>
-                            v.class("grid gap-2")
-                            v.attr("data-slot", "form-item")
-                            v.label { v =>
-                                v.class(LABEL)
-                                v.attr("data-slot", "form-label")
-                                v.attr("for", "confirmPassword")
-                                v.text("Confirm password")
+                            v.div { v =>
+                                v.class("grid gap-2")
+                                v.attr("data-slot", "form-item")
+                                v.label { v =>
+                                    v.class(LABEL)
+                                    v.attr("data-slot", "form-label")
+                                    v.attr("for", "confirmPassword")
+                                    v.text("Confirm password")
+                                }
+                                password_input(s, .Password2, "confirmPassword", "Confirm password", "new-password", mut v)
+                                password_match(s.password, s.password2, mut v)
                             }
-                            password_input(s, .Password2, "confirmPassword", "Confirm password", "new-password", mut v)
-                            password_match(s.password, s.password2, mut v)
+                            if s.site.email_verification {
+                                text_field(s, .Email, "email", "Email (required for verification)", "name@example.com", "email", mut v)
+                                box(mut v, "flex items-end gap-2") { v =>
+                                    box(mut v, "flex-1") { v =>
+                                        v.input { v =>
+                                            v.class(INPUT)
+                                            v.attr("id", "mail-code")
+                                            v.attr("type", "text")
+                                            v.attr("placeholder", "Verification code")
+                                            v.attr("autocomplete", "one-time-code")
+                                            v.attr("data-slot", "input")
+                                            v.prop_str("value", s.door.code)
+                                            v.on_input(.Type(.MailCode))
+                                        }
+                                    }
+                                    let wait = s.door.sending || s.door.wait > 0 || s.door.email.trim().is_empty()
+                                    v.button { v =>
+                                        v.class(BTN_OUTLINE)
+                                        v.attr("type", "button")
+                                        v.attr("id", "send-code")
+                                        v.attr("data-slot", "button")
+                                        v.disabled(wait)
+                                        v.on_click(.SendCode)
+                                        v.text(if s.door.wait > 0 { "Resend (${s.door.wait}s)" } else { "Send code" })
+                                    }
+                                }
+                            }
+                        } else {
+                            v.div { v =>
+                                v.class(ALERT)
+                                v.attr("role", "alert")
+                                v.attr("data-slot", "alert")
+                                v.div { v =>
+                                    v.class(ALERT_TEXT)
+                                    v.attr("data-slot", "alert-description")
+                                    v.text("Password registration has been disabled by administrator, please use third-party account verification")
+                                }
+                            }
                         }
                         consent(s, "mt-1", mut v)
                         let off = s.busy || (!s.agree && (s.site.user_agreement_enabled || s.site.privacy_policy_enabled))
-                        v.button { v =>
-                            v.class(AUTH_SUBMIT)
-                            v.attr("type", "submit")
-                            v.attr("data-slot", "button")
-                            v.disabled(off)
-                            v.text("Create account")
+                        if s.site.password_register_enabled {
+                            v.button { v =>
+                                v.class(AUTH_SUBMIT)
+                                v.attr("type", "submit")
+                                v.attr("data-slot", "button")
+                                v.disabled(off)
+                                v.text("Create account")
+                            }
+                        }
+                        if s.any_service() {
+                            service_buttons(s, "space-y-3 pt-2", mut v)
                         }
                     }
                     consent_note(s, "By creating an account, you agree to our", mut v)
+                }
+            }
+        }
+    }
+}
+
+/// One button for each service people can sign in with.
+priv fn service_buttons(s: State, class: str, mut v: web.View<Msg>) {
+    let off = s.busy || s.door.leaving != 99 || (!s.agree && (s.site.user_agreement_enabled || s.site.privacy_policy_enabled))
+    box(mut v, class) { v =>
+        box(mut v, "relative") { v =>
+            box(mut v, "absolute inset-0 flex items-center") { v =>
+                leaf(mut v, "span", "w-full border-t", "")
+            }
+            box(mut v, "relative flex justify-center text-xs uppercase") { v =>
+                leaf(mut v, "span", "bg-background text-muted-foreground px-2", "Or continue with")
+            }
+        }
+        box(mut v, "flex flex-col gap-2") { v =>
+            for i in 0u32..4u32 {
+                if s.service_on(i) {
+                    v.button { v =>
+                        v.class(OAUTH_BUTTON)
+                        v.attr("type", "button")
+                        v.attr("data-slot", "button")
+                        v.disabled(off)
+                        v.on_click(.UseService(i))
+                        service_icon(i, "h-4 w-4", false, mut v)
+                        v.text({if i == 0 && s.door.leaving == 0 { "Redirecting to GitHub..." } else { "Continue with ${s.service_name(i)}" }})
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The mark of a service. A generic one has a shield, where `always` asks for something.
+pub fn service_icon(i: u32, size: str, always: bool, mut v: web.View<Msg>) {
+    match i {
+        0 => icon(mut v, "brand-github", "24", "[&>path]:stroke-current $size"),
+        1 => icon(mut v, "brand-discord", "24", "[&>path]:stroke-current $size"),
+        2 => if always { icon(mut v, "shield", "24", size) },
+        _ => icon(mut v, "brand-linuxdo", "16", size),
+    }
+}
+
+pub fn draw_forgot(s: State, mut v: web.View<Msg>) {
+    let wait = s.busy || s.door.wait > 0
+    box(mut v, "relative grid h-svh max-w-none") { v =>
+        auth_frame_brand(s, mut v)
+        box(mut v, "container flex items-center pt-16 sm:pt-0") { v =>
+            box(mut v, AUTH_BOX) { v =>
+                box(mut v, "w-full space-y-8") { v =>
+                    box(mut v, "space-y-3") { v =>
+                        leaf(mut v, "h2", AUTH_TITLE_TEXT, "Forgot password")
+                        leaf(mut v, "p", "text-muted-foreground text-left text-sm sm:text-base", "Enter your registered email and we will send you a link to reset your password.")
+                        v.p { v =>
+                            v.class("text-muted-foreground text-left text-sm sm:text-base")
+                            v.text("Don't have an account? ")
+                            go_link(.SignUp, "hover:text-primary font-medium underline underline-offset-4", "Sign up", mut v)
+                            v.text(".")
+                        }
+                    }
+                    v.form { v =>
+                        v.class("grid gap-2 space-y-0")
+                        v.on_submit(.SubmitForgot)
+                        v.div { v =>
+                            v.class("grid gap-2")
+                            v.attr("data-slot", "form-item")
+                            v.label { v =>
+                                v.class(LABEL)
+                                v.attr("data-slot", "form-label")
+                                v.attr("for", "email")
+                                v.text("Email")
+                            }
+                            v.input { v =>
+                                v.class(INPUT)
+                                v.attr("id", "email")
+                                v.attr("name", "email")
+                                v.attr("type", "text")
+                                v.attr("placeholder", "name@example.com")
+                                v.attr("autocomplete", "email")
+                                v.attr("data-slot", "form-control")
+                                v.prop_str("value", s.door.email)
+                                v.on_input(.Type(.Email))
+                            }
+                            field_error(s.auth_error, mut v)
+                        }
+                        v.button { v =>
+                            v.class(FORGOT_SUBMIT)
+                            v.attr("type", "submit")
+                            v.attr("data-slot", "button")
+                            v.disabled(wait)
+                            v.text({if s.door.wait > 0 { "Resend (${s.door.wait}s)" } else { "Send reset email" }})
+                            icon(mut v, if s.busy { "loader-circle" } else { "arrow-right" }, "24", if s.busy { "animate-spin" } else { "" })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_reset(s: State, mut v: web.View<Msg>) {
+    let d = s.door
+    let good = !d.email.is_empty() && !d.token.is_empty()
+    let done = !d.new_password.is_empty()
+    let wait = !done && (s.busy || d.wait > 0 || !good)
+    box(mut v, "relative grid h-svh max-w-none") { v =>
+        auth_frame_brand(s, mut v)
+        box(mut v, "container flex items-center pt-16 sm:pt-0") { v =>
+            box(mut v, AUTH_BOX) { v =>
+                box(mut v, "w-full space-y-8") { v =>
+                    box(mut v, "space-y-2") { v =>
+                        leaf(mut v, "h2", AUTH_TITLE_TEXT, "Reset password")
+                        leaf(mut v, "p", "text-muted-foreground text-left text-sm sm:text-base", if done { "Your password has been reset successfully" } else { "Confirm the reset request to generate a new password." })
+                    }
+                    box(mut v, "space-y-4") { v =>
+                        if !good {
+                            v.div { v =>
+                                v.class(ALERT_BAD)
+                                v.attr("data-slot", "alert")
+                                v.attr("role", "alert")
+                                v.div { v =>
+                                    v.class(ALERT_TEXT)
+                                    v.attr("data-slot", "alert-description")
+                                    v.text("Invalid reset link, please request a new password reset.")
+                                }
+                            }
+                        }
+                        box(mut v, "space-y-2") { v =>
+                            v.label { v =>
+                                v.class(LABEL_LINE)
+                                v.attr("data-slot", "label")
+                                v.attr("for", "email")
+                                v.text("Email")
+                            }
+                            v.input { v =>
+                                v.class(INPUT)
+                                v.attr("id", "email")
+                                v.attr("type", "email")
+                                v.disabled(true)
+                                if true { v.attr("data-disabled", "") }
+                                v.attr("data-slot", "input")
+                                v.attr("placeholder", "Waiting for email...")
+                                v.prop_str("value", d.email)
+                            }
+                        }
+                        if done {
+                            box(mut v, "space-y-2") { v =>
+                                v.label { v =>
+                                    v.class(LABEL_LINE)
+                                    v.attr("data-slot", "label")
+                                    v.attr("for", "password")
+                                    v.text("New password")
+                                }
+                                box(mut v, "flex gap-2") { v =>
+                                    v.input { v =>
+                                        v.class("$INPUT font-mono")
+                                        v.attr("id", "password")
+                                        v.attr("type", "text")
+                                        v.disabled(true)
+                                        if true { v.attr("data-disabled", "") }
+                                        v.attr("data-slot", "input")
+                                        v.prop_str("value", d.new_password)
+                                    }
+                                    v.button { v =>
+                                        v.class(BTN_OUTLINE_ICON)
+                                        v.attr("type", "button")
+                                        v.attr("data-slot", "button")
+                                        v.attr("aria-label", "Copy")
+                                        v.on_click(.CopyNewPassword)
+                                        icon(mut v, if s.copied == 1 { "check" } else { "copy" }, "24", "h-4 w-4")
+                                    }
+                                }
+                                leaf(mut v, "p", "text-muted-foreground text-xs", "Password has been copied to clipboard")
+                            }
+                        }
+                        v.button { v =>
+                            v.class(BTN_WIDE)
+                            v.attr("type", "button")
+                            v.attr("id", "reset-go")
+                            v.attr("data-slot", "button")
+                            v.disabled(wait)
+                            v.on_click(.SubmitReset)
+                            v.text(if done { "Return to login" } else if d.wait > 0 { "Retry (${d.wait}s)" } else { "Confirm reset password" })
+                        }
+                        if !done {
+                            v.button { v =>
+                                v.class(LINK_WIDE)
+                                v.attr("type", "button")
+                                v.attr("data-slot", "button")
+                                v.on_click(.Go(.SignIn))
+                                v.text("Back to login")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Shown while the answer of a sign-in service is checked.
+pub fn draw_callback(s: State, i: u32, mut v: web.View<Msg>) {
+    let name = if i == 1 { "account" } else { SERVICES[i.to_u64()].1 }
+    box(mut v, "relative grid h-svh max-w-none") { v =>
+        auth_frame_brand(s, mut v)
+        box(mut v, "container flex items-center pt-16 sm:pt-0") { v =>
+            box(mut v, AUTH_BOX) { v =>
+                box(mut v, "w-full space-y-8") { v =>
+                    box(mut v, "flex flex-col items-center space-y-4 text-center") { v =>
+                        box(mut v, "bg-muted flex h-16 w-16 items-center justify-center rounded-2xl") { v =>
+                            if i == 1 {
+                                icon(mut v, "user-round", "24", "h-8 w-8")
+                            } else {
+                                service_icon(i, "h-8 w-8", true, mut v)
+                            }
+                        }
+                        box(mut v, "space-y-2") { v =>
+                            leaf(mut v, "h2", "text-center text-2xl font-semibold tracking-tight", if s.door.linking { "Binding your $name account" } else { "Signing you in with $name" })
+                            leaf(mut v, "p", "text-muted-foreground text-sm sm:text-base", if s.door.linking { "Hang tight while we securely link this account to your profile." } else { "Hang tight while we finish connecting your account." })
+                        }
+                    }
+                    box(mut v, "space-y-4 text-center") { v =>
+                        box(mut v, "flex items-center justify-center gap-2 text-sm font-medium") { v =>
+                            icon(mut v, "loader-circle", "24", "h-4 w-4 animate-spin")
+                            leaf(mut v, "span", "", "Processing OAuth response...")
+                        }
+                        leaf(mut v, "p", "text-muted-foreground text-sm", if s.door.linking { "Return to the original window to continue." } else { "You'll be redirected automatically. You can return to the previous page if nothing happens after a few seconds." })
+                        leaf(mut v, "p", "text-muted-foreground text-xs", "This may take a few moments while we validate the request and update your session.")
+                    }
                 }
             }
         }

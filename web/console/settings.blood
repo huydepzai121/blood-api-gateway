@@ -47,16 +47,43 @@ priv fn State.may_confirm(s: State) -> bool { s.agree && !s.busy }
 
 priv fn add_name(item: Item) -> str { item.options[0..(try item.options.find("|")).ok() ?? 0].clone() }
 
+/// Whether the part of the page that `item` opens belongs to the chosen tab, or to the chosen value of a setting.
+priv fn State.shows_part(s: State, item: Item) -> bool {
+    if item.key == "tab" { return item.label == "${s.option_tab}" }
+    for i in 0..s.option_items.len() { if s.option_items[i].key == item.key && !(s.option_items[i].part is .When) { return s.option_text(i) == item.label } }
+    false
+}
+
 /// Draws every line of the page; `Open` and `End` lines hold the others in boxes.
 priv fn draw_items(s: State, mut v: web.View<Msg>) {
+    // Counts the boxes opened inside a part that is not shown now.
+    let hidden: u32 = 0
+    // Whether each open part has a box of its own.
+    let boxed: Vec<bool> = []
     for i in 0..s.option_items.len() {
-        match s.option_items[i].part {
+        let item = s.option_items[i]
+        if hidden > 0 {
+            if item.part is .Open || item.part is .When { hidden += 1 } else if item.part is .End { hidden -= 1 }
+            continue
+        }
+        match item.part {
+            .When => if s.shows_part(item) && item.options.is_empty() {
+                boxed.push(false)
+            } else if s.shows_part(item) {
+                boxed.push(true)
+                let _ = v.open("div")
+                v.class(item.options)
+                v.attr("data-settings-form-span", "full")
+            } else {
+                hidden = 1
+            },
             .Open => {
+                boxed.push(true)
                 let _ = v.open("div")
                 v.class(s.option_items[i].options)
                 v.attr("data-settings-form-span", "full")
             }
-            .End => v.close(),
+            .End => if (try boxed.pop()).ok() ?? true { v.close() },
             _ => draw_item(s, s.option_items[i], i, mut v),
         }
     }
@@ -117,7 +144,7 @@ priv fn draw_item(s: State, item: Item, i: u64, mut v: web.View<Msg>) {
     let value = s.option_text(i)
     let id = "opt-$i"
     match item.part {
-        .Open | .End => {},
+        .Open | .End | .When => {},
         .Rule => {
             v.div { v =>
                 v.class("bg-border shrink-0 h-px w-full")
@@ -208,7 +235,11 @@ priv fn draw_item(s: State, item: Item, i: u64, mut v: web.View<Msg>) {
             option_table(s, item, i, mut v)
         }
         .Special => {
-            special_part(s, item.key, mut v)
+            if item.key.starts_with("guide-") {
+                setup_guide(s, item.key.replace("guide-", ""), mut v)
+            } else {
+                special_part(s, item.key, mut v)
+            }
         }
     }
 }
@@ -702,6 +733,71 @@ priv fn cell_hint(name: str, label: str) -> str {
 
 // ── Parts that are not plain settings ────────────────────────────────────────
 
+/// The addresses to enter at a sign-in service.
+priv fn setup_guide(s: State, name: str, mut v: web.View<Msg>) {
+    let site = if s.site.server_address.trim().is_empty() { "Site URL" } else { s.site.server_address.trim().clone() }
+    let short = name == "telegram" || name == "linuxdo"
+    v.div { v =>
+        v.class(GUIDE_BOX)
+        v.attr("data-slot", "alert")
+        v.attr("role", "alert")
+        v.div { v =>
+            v.class(ALERT_HEADING)
+            v.attr("data-slot", "alert-title")
+            v.text("Setup guide")
+        }
+        v.div { v =>
+            v.class(GUIDE_TEXT)
+            v.attr("data-slot", "alert-description")
+            if name == "oidc" {
+                box(mut v, "space-y-1") { v =>
+                    leaf(mut v, "p", "", "Set these values in the provider application before enabling login.")
+                    leaf(mut v, "p", "", "OIDC discovery can fill the endpoint fields automatically when the provider supports it.")
+                }
+            } else if name == "telegram" {
+                leaf(mut v, "div", "", "In BotFather, open Login Widget, register this callback URL, and copy the Client ID and Client Secret. Existing Telegram bindings will continue to work after configuration.")
+            } else {
+                leaf(mut v, "div", "", "Set these values in the provider application before enabling login.")
+            }
+            box(mut v, "space-y-2") { v =>
+                if !short {
+                    guide_line("Homepage URL", site, "Copy homepage URL", mut v)
+                }
+                guide_line(if name == "oidc" { "Redirect URL" } else { "Authorization callback URL" }, "$site/oauth/$name", if name == "oidc" { "Copy redirect URL" } else { "Copy callback URL" }, mut v)
+            }
+            if name == "linuxdo" {
+                v.a("https://connect.linux.do/") { v =>
+                    v.class("text-primary underline underline-offset-4")
+                    v.attr("target", "_blank")
+                    v.attr("rel", "noreferrer")
+                    v.text("Manage your LinuxDO OAuth app")
+                }
+            }
+        }
+    }
+}
+
+priv fn guide_line(label: str, value: str, hint: str, mut v: web.View<Msg>) {
+    box(mut v, "flex min-w-0 flex-col gap-1.5 sm:flex-row sm:items-center sm:justify-between") { v =>
+        leaf(mut v, "span", "text-muted-foreground shrink-0", label)
+        span(mut v, "flex min-w-0 items-center gap-2") { v =>
+            v.code { v =>
+                v.class("bg-muted text-foreground min-w-0 rounded px-1.5 py-0.5 text-xs break-all")
+                v.attr("data-copy", value)
+                v.text(value)
+            }
+            v.button { v =>
+                v.class(COPY_CODE)
+                v.attr("type", "button")
+                v.attr("aria-label", hint)
+                v.attr("title", hint)
+                v.on_click(.CopyGuide(value.contains("/oauth/")))
+                icon(mut v, "copy", "24", "")
+            }
+        }
+    }
+}
+
 priv fn special_part(s: State, name: str, mut v: web.View<Msg>) {
     match name {
         "oauth-tabs" => {
@@ -718,15 +814,16 @@ priv fn special_part(s: State, name: str, mut v: web.View<Msg>) {
                     v.attr("data-slot", "tabs-list")
                     v.attr("data-variant", "default")
                     v.attr("style", "width: 100%;")
-                    for label in ["GitHub", "Discord", "OIDC", "Telegram", "LinuxDO", "WeChat"] {
+                    for i in 0u32..6u32 {
+                        let label = ["GitHub", "Discord", "OIDC", "Telegram", "LinuxDO", "WeChat"][i.to_u64()]
                         v.button { v =>
                             v.class(TAB_WIDE)
                             v.attr("type", "button")
                             v.attr("role", "tab")
-                            v.attr("aria-selected", if label == "GitHub" { "true" } else { "false" })
-                            if label == "GitHub" { v.attr("data-active", "") }
+                            v.attr("aria-selected", if i == s.option_tab { "true" } else { "false" })
+                            if i == s.option_tab { v.attr("data-active", "") }
                             v.attr("data-slot", "tabs-trigger")
-                            v.on_click(.Unavailable)
+                            v.on_click(.OptionTab(i))
                             v.text(label)
                         }
                     }

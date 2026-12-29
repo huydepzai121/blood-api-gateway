@@ -17,6 +17,9 @@ priv fn draw_page(s: State, mut v: web.View<Msg>) {
             .Rankings => draw_rankings(s, mut v),
             .Home => draw_home(s, mut v),
             .SignUp => draw_sign_up(s, mut v),
+            .Forgot => draw_forgot(s, mut v),
+            .Reset => draw_reset(s, mut v),
+            .Callback(i) => draw_callback(s, i, mut v),
             .Square | .SquareModel => draw_square_page(s, mut v),
             .About => if s.auth == Auth.In { draw_shell(s, mut v) } else { draw_text_page(s, mut v) },
             .Agreement | .Privacy => draw_text_page(s, mut v),
@@ -30,6 +33,11 @@ priv fn draw_page(s: State, mut v: web.View<Msg>) {
         draw_lang_menu(s, mut v)
     }
     toaster(s, mut v)
+    v.span { v =>
+        v.attr("id", LINK_OPENER)
+        v.attr("hidden", "")
+        v.attr("data-bw-hook", "open")
+    }
 }
 
 priv fn draw_shell(s: State, mut v: web.View<Msg>) {
@@ -80,11 +88,6 @@ priv fn draw_shell(s: State, mut v: web.View<Msg>) {
             }
         }
     }
-    v.span { v =>
-        v.attr("id", LINK_OPENER)
-        v.attr("hidden", "")
-        v.attr("data-bw-hook", "open")
-    }
     draw_layers(s, mut v)
 }
 
@@ -122,6 +125,8 @@ pub fn draw_layers(s: State, mut v: web.View<Msg>) {
         .DeleteModel(id) => draw_delete_model(s, id, mut v),
         .DeleteVendor(id) => draw_delete_vendor(s, id, mut v),
         .PayConfirm => draw_pay_confirm(s, mut v),
+        .BindEmail => draw_bind_email(s, mut v),
+        .BindGo => draw_bind_go(s, mut v),
         .Orders => draw_orders(s, mut v),
         .Transfer => draw_transfer(s, mut v),
         .CcSwitch => draw_cc_switch(s, mut v),

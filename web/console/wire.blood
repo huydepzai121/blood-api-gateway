@@ -34,6 +34,19 @@ pub struct Site {
     pub demo_site_enabled: bool = false
     pub docs_link: str = "https://docs.newapi.pro"
     pub register_enabled: bool = true
+    pub password_login_enabled: bool = true
+    pub password_register_enabled: bool = true
+    pub email_verification: bool = false
+    pub github_oauth: bool = false
+    pub github_client_id: str = ""
+    pub discord_oauth: bool = false
+    pub discord_client_id: str = ""
+    pub linuxdo_oauth: bool = false
+    pub linuxdo_client_id: str = ""
+    pub oidc_enabled: bool = false
+    pub oidc_client_id: str = ""
+    pub oidc_authorization_endpoint: str = ""
+    pub oidc_display_name: str = ""
     pub user_agreement_enabled: bool = false
     pub privacy_policy_enabled: bool = false
     pub enable_data_export: bool = true
@@ -148,9 +161,39 @@ pub struct User {
     pub aff_count: i64 = 0
     pub aff_quota: i64 = 0
     pub aff_history_quota: i64 = 0
+    pub email: str = ""
+    pub github_id: str = ""
+    pub discord_id: str = ""
+    pub oidc_id: str = ""
+    pub linux_do_id: str = ""
+    pub has_password: bool = true
     /// The person's own choices, as JSON.
     pub setting: str = ""
 }
+
+/// Codes on their way to a new address, and to the old one when there is one.
+@derive(std.Json)
+pub struct MailFlow {
+    pub flow_token: str = ""
+    pub email: str = ""
+    pub current_email: str = ""
+    pub old_email_required: bool = false
+    pub expires_at: i64 = 0
+    pub resend_at: i64 = 0
+}
+
+@derive(std.Json)
+pub struct MailFlowReply { pub success: bool = false, pub code: str = "", pub data: Option<MailFlow> = .None }
+
+@derive(std.Json)
+pub struct ServiceFlow { pub flow_token: str = "" }
+
+@derive(std.Json)
+pub struct ServiceFlowReply { pub success: bool = false, pub data: Option<ServiceFlow> = .None }
+
+/// What a service answered in the window opened to link an account.
+@derive(std.Json)
+pub struct LinkAnswer { pub query: str = "" }
 
 @derive(std.Json)
 pub struct GroupsReply { pub success: bool = false, pub data: Map<str, GroupNote> = Map.new() }
@@ -426,6 +469,7 @@ pub struct LoginSession {
     pub current: bool = false
     pub ip: str = ""
     pub user_agent: str = ""
+    pub login_method: str = ""
     pub last_active_at: i64 = 0
     pub expires_at: i64 = 0
 }

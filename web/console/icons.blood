@@ -245,9 +245,9 @@ pub fn icon(mut v: web.View<Msg>, name: str, size: str, class: str) {
         v.attr("xmlns", "http://www.w3.org/2000/svg")
         v.attr("width", size)
         v.attr("height", size)
-        v.attr("viewBox", "0 0 24 24")
+        v.attr("viewBox", if name == "brand-linuxdo" { "0 0 16 16" } else { "0 0 24 24" })
         v.attr("aria-hidden", "true")
-        if name.starts_with("brand-") {
+        if name.starts_with("brand-") && name != "brand-github" && name != "brand-discord" {
             v.attr("style", "flex: 0 0 auto; line-height: 1;")
             if mark_uses_text_colour(name) {
                 v.attr("fill", "currentColor")

@@ -71,10 +71,47 @@
 
   // Port message: {url} opens a link to another program or page in a new tab, {go} opens a page here, and
   // {fluent} hands a key to the FluentRead extension, answered with fluent "sent" or "missing".
+  // {link: {url, state}} opens a sign-in service in its own window, answered with linked {query} or with unlinked
+  // "blocked", "closed" or "late"; {linked: {ok, why}} then tells that window how it went.
+  let link = null;
+  const drop = (why) => {
+    if (!link) return;
+    clearInterval(link.watch);
+    if (why) { link.ctx.push("unlinked", why); link.win?.close(); link = null; }
+  };
+  addEventListener("message", (e) => {
+    if (!link || e.origin !== location.origin || e.source !== link.win || e.data?.type !== "new-api:link" || e.data.state !== link.state) return;
+    drop();
+    link.ctx.push("linked", JSON.stringify({ query: String(e.data.query) }));
+  });
+  const openLink = ({ url, state }, ctx) => {
+    if (!/^https?:\/\//i.test(url)) return;
+    drop("closed");
+    const win = window.open("", "_blank");
+    if (!win) return ctx.push("unlinked", "blocked");
+    link = { win, state, ctx, until: Date.now() + 600000 };
+    link.watch = setInterval(() => { if (win.closed) drop("closed"); else if (Date.now() > link.until) drop("late"); }, 500);
+    // The new window starts at this origin, so the mark is there when the service sends it back.
+    win.sessionStorage.setItem("new-api:link", state);
+    win.location.replace(url);
+  };
+  // In that window: hand the service's answer to the page that opened it.
+  const back = new URLSearchParams(location.search);
+  if (window.opener && location.pathname.startsWith("/oauth/") && back.get("state") && sessionStorage.getItem("new-api:link") === back.get("state")) {
+    const root = document.getElementById("root");
+    root.setAttribute("data-bw-state", `${root.getAttribute("data-bw-state")}&linking=1`);
+    window.opener.postMessage({ type: "new-api:link", state: back.get("state"), query: location.search.slice(1) }, location.origin);
+  }
+
   hooks.open = {
     onPort(_el, message, ctx) {
-      const { url, go, fluent } = JSON.parse(message);
-      if (fluent) {
+      const { url, go, fluent, link: open, linked } = JSON.parse(message);
+      if (open) {
+        openLink(open, ctx);
+      } else if (linked) {
+        link?.win?.close();
+        link = null;
+      } else if (fluent) {
         const box = document.getElementById("fluent-new-api-container");
         box?.dispatchEvent(new CustomEvent("fluent:prefill", { detail: fluent }));
         ctx.push("fluent", box ? "sent" : "missing");

@@ -1010,6 +1010,7 @@ priv fn proof_text(s: State) -> (str, str) {
         .DeleteUser(_) => ("Verify to delete user", "Confirm your identity before permanently deleting the account $name."),
         .SaveUser(_) => ("Verify to update user credentials", change),
         .AddAdmin => ("Verify to create administrator", "Confirm your identity before creating an administrator account."),
+        .BindEmail | .Bind(_) => ("Security verification", "Confirm your identity before accessing this sensitive action."),
     }
 }
 

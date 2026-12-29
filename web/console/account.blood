@@ -1251,25 +1251,10 @@ pub fn draw_security(s: State, mut v: web.View<Msg>) {
                                 v.ul { v =>
                                     v.class("grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3")
                                     v.attr("aria-label", "Account Bindings")
-                                    v.li { v =>
-                                        v.class("flex min-w-0 items-center justify-between gap-2 rounded-lg border px-2.5 py-2")
-                                        box(mut v, "flex min-w-0 items-center gap-2") { v =>
-                                            box(mut v, "bg-muted shrink-0 rounded-md p-1.5") { v =>
-                                                icon(mut v, "mail", "24", "h-4 w-4")
-                                            }
-                                            box(mut v, "min-w-0") { v =>
-                                                box(mut v, "flex items-center gap-1.5") { v =>
-                                                    leaf(mut v, "p", "truncate text-sm font-medium", "Email")
-                                                }
-                                                leaf(mut v, "p", "text-muted-foreground truncate text-xs", "Not bound")
-                                            }
-                                        }
-                                        v.button { v =>
-                                            v.class(BIND_BUTTON)
-                                            v.attr("type", "button")
-                                            v.attr("data-slot", "button")
-                                            v.on_click(.Unavailable)
-                                            v.text("Bind")
+                                    bound_line(s, 99, "Email", s.user.email, .OpenBindEmail, mut v)
+                                    for i in 0u32..4u32 {
+                                        if s.service_on(i) {
+                                            bound_line(s, i, SERVICES[i.to_u64()].1, s.linked_to(i), .AskProof(.Bind(i)), mut v)
                                         }
                                     }
                                 }
@@ -1296,18 +1281,17 @@ pub fn draw_security(s: State, mut v: web.View<Msg>) {
                                     v.attr("data-slot", "card-description")
                                     v.text("Review and sign out devices currently using your account.")
                                 }
-                                if s.sessions.len() > 1 {
-                                    v.div { v =>
-                                        v.class("col-start-2 row-span-2 row-start-1 self-start justify-self-end")
-                                        v.attr("data-slot", "card-action")
-                                        v.button { v =>
-                                            v.class(BTN_SMALL)
-                                            v.attr("type", "button")
-                                            v.attr("data-slot", "button")
-                                            v.on_click(.AskDelete(.EndOthers))
-                                            icon(mut v, "svg-bb3a", "24", "")
-                                            v.text("Sign out other sessions")
-                                        }
+                                v.div { v =>
+                                    v.class("col-start-2 row-span-2 row-start-1 self-start justify-self-end")
+                                    v.attr("data-slot", "card-action")
+                                    v.button { v =>
+                                        v.class(BTN_SMALL)
+                                        v.attr("type", "button")
+                                        v.attr("data-slot", "button")
+                                        v.disabled(s.sessions.len() < 2)
+                                        v.on_click(.AskDelete(.EndOthers))
+                                        icon(mut v, "svg-bb3a", "24", "")
+                                        v.text("Sign out other sessions")
                                     }
                                 }
                             }
@@ -1474,6 +1458,265 @@ pub fn draw_security(s: State, mut v: web.View<Msg>) {
     }
 }
 
+/// An address or an account of a service, and the button to bind it. 99 stands for the address.
+priv fn bound_line(s: State, i: u32, label: str, value: str, msg: Msg, mut v: web.View<Msg>) {
+    let on = !value.is_empty()
+    let off = s.busy || (on && i != 99)
+    v.li { v =>
+        v.class("flex min-w-0 items-center justify-between gap-2 rounded-lg border px-2.5 py-2")
+        box(mut v, "flex min-w-0 items-center gap-2") { v =>
+            box(mut v, "bg-muted shrink-0 rounded-md p-1.5") { v =>
+                if i == 99 {
+                    icon(mut v, "mail", "24", "h-4 w-4")
+                } else {
+                    service_icon(i, "h-4 w-4", true, mut v)
+                }
+            }
+            box(mut v, "min-w-0") { v =>
+                box(mut v, "flex items-center gap-1.5") { v =>
+                    v.p { v =>
+                        v.class("truncate text-sm font-medium")
+                        v.attr("title", label)
+                        v.text(label)
+                    }
+                    if on {
+                        v.span { v =>
+                            v.class(BADGE_BOUND)
+                            v.attr("data-slot", "status-badge")
+                            v.attr("title", "Bound")
+                            leaf(mut v, "span", "min-w-0 truncate leading-normal", "Bound")
+                        }
+                    }
+                }
+                leaf(mut v, "p", "text-muted-foreground truncate text-xs", if on { value } else { "Not bound" })
+            }
+        }
+        v.button { v =>
+            v.class(BIND_BUTTON)
+            v.attr("type", "button")
+            v.attr("id", "bind-$i")
+            v.attr("data-slot", "button")
+            v.disabled(off)
+            v.on_click(msg)
+            v.text(if !on { "Bind" } else if i == 99 { "Change" } else { "Bound" })
+        }
+    }
+}
+
+/// The account of service `i` that is linked, or "".
+pub fn State.linked_to(s: State, i: u32) -> str {
+    let u = s.user
+    match i {
+        0 => u.github_id.clone(),
+        1 => u.discord_id.clone(),
+        2 => u.oidc_id.clone(),
+        _ => u.linux_do_id.clone(),
+    }
+}
+
+pub fn draw_bind_go(s: State, mut v: web.View<Msg>) {
+    let title = "Continue account binding"
+    v.div { v =>
+        v.class(OVERLAY_DIALOG)
+        if true { v.attr("data-open", "") }
+        v.attr("role", "presentation")
+        v.attr("data-slot", "alert-dialog-overlay")
+        v.on_click(.CloseDialog)
+    }
+    v.div { v =>
+        v.class(DIALOG)
+        if true { v.attr("data-open", "") }
+        v.attr("role", "alertdialog")
+        v.attr("aria-modal", "true")
+        v.attr("aria-label", title)
+        v.attr("tabindex", "-1")
+        v.attr("data-slot", "alert-dialog-content")
+        v.attr("data-size", "default")
+        v.div { v =>
+            v.class(DIALOG_HEAD)
+            v.attr("data-slot", "alert-dialog-header")
+            v.h2 { v =>
+                v.class(DIALOG_TITLE)
+                v.attr("data-slot", "alert-dialog-title")
+                v.text(title)
+            }
+            v.div { v =>
+                v.class(DIALOG_TEXT)
+                v.attr("data-slot", "alert-dialog-description")
+                v.text("Your identity has been verified. Continue to the provider to finish linking your account.")
+            }
+        }
+        v.div { v =>
+            v.class(DIALOG_FOOT)
+            v.attr("data-slot", "alert-dialog-footer")
+            v.button { v =>
+                v.class(BTN_OUTLINE)
+                v.attr("type", "button")
+                v.attr("data-slot", "alert-dialog-cancel")
+                v.on_click(.CloseDialog)
+                v.text("Cancel")
+            }
+            v.button { v =>
+                v.class(BTN_PRIMARY)
+                v.attr("type", "button")
+                v.attr("id", "dialog-ok")
+                v.attr("data-slot", "button")
+                v.on_click(.BindGo)
+                v.text("Continue")
+            }
+        }
+    }
+}
+
+pub fn draw_bind_email(s: State, mut v: web.View<Msg>) {
+    let b = s.binding
+    let sent = !b.flow.flow_token.is_empty()
+    let off = s.busy || b.ended
+    let fixed = s.busy || sent
+    let early = off || b.wait > 0
+    v.div { v =>
+        v.class(OVERLAY_DIALOG)
+        if true { v.attr("data-open", "") }
+        v.attr("role", "presentation")
+        v.attr("data-slot", "dialog-overlay")
+        v.on_click(.CloseDialog)
+    }
+    v.div { v =>
+        v.class(DIALOG_FORM)
+        if true { v.attr("data-open", "") }
+        v.attr("role", "dialog")
+        v.attr("aria-modal", "true")
+        v.attr("aria-label", "Bind Email")
+        v.attr("tabindex", "-1")
+        v.attr("data-slot", "dialog-content")
+        v.attr("style", "--dialog-content-height: auto;")
+        v.div { v =>
+            v.class("flex flex-col gap-2 flex-shrink-0 text-start")
+            v.attr("data-slot", "dialog-header")
+            v.h2 { v =>
+                v.class("text-base leading-none font-medium")
+                v.attr("data-slot", "dialog-title")
+                v.text("Bind Email")
+            }
+            v.p { v =>
+                v.class("text-muted-foreground *:[a]:hover:text-foreground text-sm *:[a]:underline *:[a]:underline-offset-3")
+                v.attr("data-slot", "dialog-description")
+                v.text(if s.user.email.is_empty() { "Bind an email address to your account." } else { "Current email: ${s.user.email}. Enter a new email to change." })
+            }
+        }
+        box(mut v, "-mx-1 min-h-0 overflow-x-hidden overflow-y-auto overscroll-contain h-[var(--dialog-content-height)]") { v =>
+            box(mut v, DIALOG_BODY) { v =>
+                v.form { v =>
+                    v.class("space-y-4")
+                    v.on_submit(.SubmitBindEmail)
+                    v.div { v =>
+                        v.class("grid gap-2")
+                        v.attr("data-slot", "form-item")
+                        v.label { v =>
+                            v.class(LABEL)
+                            v.attr("data-slot", "form-label")
+                            v.attr("for", "bind-email")
+                            v.text("Email Address")
+                        }
+                        v.input { v =>
+                            v.class(INPUT)
+                            v.attr("id", "bind-email")
+                            v.attr("type", "text")
+                            v.attr("inputmode", "email")
+                            v.attr("autocomplete", "email")
+                            v.attr("placeholder", "Enter your email")
+                            v.disabled(fixed)
+                            v.attr("data-slot", "form-control")
+                            v.prop_str("value", b.email)
+                            v.on_input(.Type(.BindEmail))
+                        }
+                        if b.part == 0 {
+                            field_error(b.problem, mut v)
+                        }
+                    }
+                    if sent {
+                        leaf(mut v, "p", "text-muted-foreground text-sm", if b.flow.old_email_required { "Confirm both your current and new email addresses to finish this change." } else { "Confirm the verification code sent to your new email address." })
+                        v.div { v =>
+                            v.class("grid gap-2")
+                            v.attr("data-slot", "form-item")
+                            v.label { v =>
+                                v.class(LABEL)
+                                v.attr("data-slot", "form-label")
+                                v.attr("for", "bind-new")
+                                v.text("New email verification code")
+                            }
+                            v.input { v =>
+                                v.class(INPUT)
+                                v.attr("id", "bind-new")
+                                v.attr("type", "text")
+                                v.attr("inputmode", "numeric")
+                                v.attr("autocomplete", "one-time-code")
+                                v.attr("maxlength", "6")
+                                v.disabled(off)
+                                v.attr("data-slot", "form-control")
+                                v.prop_str("value", b.new_code)
+                                v.on_input(.Type(.BindNew))
+                            }
+                            if b.part == 1 {
+                                field_error(b.problem, mut v)
+                            }
+                        }
+                        if b.flow.old_email_required {
+                            v.div { v =>
+                                v.class("grid gap-2")
+                                v.attr("data-slot", "form-item")
+                                v.label { v =>
+                                    v.class(LABEL)
+                                    v.attr("data-slot", "form-label")
+                                    v.attr("for", "bind-old")
+                                    v.text("Current email verification code")
+                                }
+                                leaf(mut v, "p", "text-muted-foreground text-xs", b.flow.current_email)
+                                v.input { v =>
+                                    v.class(INPUT)
+                                    v.attr("id", "bind-old")
+                                    v.attr("type", "text")
+                                    v.attr("inputmode", "numeric")
+                                    v.attr("autocomplete", "one-time-code")
+                                    v.attr("maxlength", "6")
+                                    v.disabled(off)
+                                    v.attr("data-slot", "form-control")
+                                    v.prop_str("value", b.old_code)
+                                    v.on_input(.Type(.BindOld))
+                                }
+                                if b.part == 2 {
+                                    field_error(b.problem, mut v)
+                                }
+                            }
+                        }
+                        if b.ended {
+                            v.p { v =>
+                                v.class("text-destructive text-sm")
+                                v.attr("role", "alert")
+                                v.text("Email verification has ended. Start again to continue.")
+                            }
+                        }
+                        v.button { v =>
+                            v.class(BTN_OUTLINE)
+                            v.attr("type", "button")
+                            v.attr("id", "bind-again")
+                            v.attr("data-slot", "button")
+                            v.disabled(early)
+                            v.on_click(.ResendBindCodes)
+                            v.text(if b.wait > 0 { "Resend in ${b.wait}s" } else { "Resend codes" })
+                        }
+                    }
+                }
+            }
+        }
+        if b.ended {
+            dialog_bar(.CloseDialog, "Start again", .RestartBindEmail, false, mut v)
+        } else {
+            dialog_bar(.CloseDialog, if sent { "Confirm email" } else { "Continue" }, .SubmitBindEmail, s.busy, mut v)
+        }
+    }
+}
+
 priv fn factor_card(title: str, text: str, icon_class: str, icon_name: str, name: str, hint: str, action: str, mut v: web.View<Msg>) {
     v.div { v =>
         v.class(PANEL)
@@ -1563,7 +1806,7 @@ priv fn session_item(s: State, i: u64, mut v: web.View<Msg>) {
                         }
                     }
                 }
-                leaf(mut v, "p", "text-muted-foreground mt-1 text-xs", "IP: ${if one.ip.is_empty() { "-" } else { one.ip.clone() }} · Method: Password")
+                leaf(mut v, "p", "text-muted-foreground mt-1 text-xs", "IP: ${if one.ip.is_empty() { "-" } else { one.ip.clone() }} · Method: ${method_name(one.login_method)}")
                 leaf(mut v, "p", "text-muted-foreground mt-1 text-xs", "Last active ${long_ago(s.now - one.last_active_at)} · Expires ${clock_text(s, one.expires_at, "%Y-%m-%d %H:%M")}")
             }
             if one.current {
@@ -1597,6 +1840,8 @@ pub fn device_name(agent: str) -> str {
         else if agent.contains("Linux") { "Linux" } else { "" }
     if system.is_empty() { browser } else { "$browser · $system" }
 }
+
+priv fn method_name(how: str) -> str { if how == "oauth" { "OAuth" } else { "Password" } }
 
 /// `44 minutes ago`.
 pub fn long_ago(gap: i64) -> str {

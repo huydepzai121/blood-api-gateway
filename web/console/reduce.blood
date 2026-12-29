@@ -23,6 +23,8 @@ pub const FILE_SAVER: str = "file-saver"
 /// Element that opens links to other programs.
 pub const LINK_OPENER: str = "link-opener"
 pub const PAY_FORM: str = "pay-form"
+priv const TIMER_SECOND: u32 = 9
+priv const FETCH_WELL_KNOWN: u32 = 19
 priv const TIMER_THOUGHT: u32 = 800_000_000
 priv const TIMER_ORDERS: u32 = 800000001
 priv const TIMER_DEMO: u32 = 800000002
@@ -123,6 +125,19 @@ pub enum Ask {
     Transfer
     CleanLogs
     ConfirmTerms
+    MailCode
+    Forgot
+    Reset
+    /// Starts signing in with a service.
+    Service(u32)
+    /// Ends signing in with a service.
+    Entered
+    /// Starts linking an account of a service.
+    LinkService(u32)
+    Linked
+    BindMail
+    BindCodes
+    BindDone
 }
 
 /// A request in flight, kept so it can be sent again with a fresh token.
@@ -218,6 +233,11 @@ pub fn init(mut s: State, mut cmds: web.Cmds<Msg>) {
     cmds.set_title("New API")
     cmds.storage_get(STORE_SEEN, SEEN_KEY)
     send(mut s, .Site, "GET", "/api/status", "", mut cmds)
+    if s.door.linking {
+        // The page that opened this window does the rest.
+        s.auth = .Out
+        return
+    }
     send(mut s, .Setup, "GET", "/api/setup", "", mut cmds)
 }
 
@@ -227,7 +247,7 @@ pub fn init(mut s: State, mut cmds: web.Cmds<Msg>) {
 priv fn visit(mut s: State, to: Route, mut cmds: web.Cmds<Msg>) {
     let next = to
     if s.auth == Auth.In {
-        if to == Route.SignIn || to == Route.SignUp || to == Route.Setup { next = s.home() }
+        if to == Route.SignIn || to == Route.SignUp || to == Route.Forgot || to == Route.Setup { next = s.home() }
         if is_admin_page(to) && !s.is_admin() { next = .Keys }
     } else if !is_public(to) {
         next = .SignIn
@@ -247,7 +267,12 @@ priv fn visit(mut s: State, to: Route, mut cmds: web.Cmds<Msg>) {
     s.auth_error = ""
     s.agree = false
     s.show_password = false
+    s.door.leaving = 99
     cmds.set_title(s.site.system_name)
+    if s.route is .Callback(i) {
+        enter_with(mut s, i, mut cmds)
+        return
+    }
     if s.auth == Auth.In || s.route == Route.Rankings || is_square(s.route) || is_text_page(s.route) { load(mut s, mut cmds) }
 }
 
@@ -345,6 +370,86 @@ priv fn use_key(mut s: State, id: i64, use_as: KeyUse, key: str, mut cmds: web.C
             if s.route == Route.ChatJump { cmds.port(LINK_OPENER, "{\"go\":${json_text(s.chat_src)}}") }
         }
     }
+}
+
+/// Hands the answer of a sign-in service to the gateway.
+priv fn enter_with(mut s: State, i: u32, mut cmds: web.Cmds<Msg>) {
+    let answer = s.door.answer.clone()
+    s.door.answer = ""
+    if !answer.contains("code=") && !answer.contains("error=") {
+        toast(mut s, false, "Missing code", mut cmds)
+        s.route = if s.auth == Auth.In { s.home() } else { .SignIn }
+        cmds.replace_state(s.path())
+        return
+    }
+    send(mut s, .Entered, "GET", "/api/oauth/${SERVICES[i.to_u64()].0}?$answer", "", mut cmds)
+}
+
+/// Runs the one-second timer while something counts down.
+priv fn tick(mut s: State, mut cmds: web.Cmds<Msg>) {
+    if s.ticking || (s.door.wait <= 0 && s.binding.wait <= 0 && s.binding.life <= 0) { return }
+    s.ticking = true
+    cmds.timeout(TIMER_SECOND, 1000)
+}
+
+priv fn second_passed(mut s: State, mut cmds: web.Cmds<Msg>) {
+    s.ticking = false
+    if s.door.wait > 0 { s.door.wait -= 1 }
+    if s.binding.wait > 0 { s.binding.wait -= 1 }
+    if s.binding.life > 0 {
+        s.binding.life -= 1
+        if s.binding.life == 0 { s.binding.ended = true }
+    }
+    tick(mut s, mut cmds)
+}
+
+pub fn looks_like_address(text: str) -> bool {
+    let at = (try text.find("@")).ok() ?? return false
+    let host = text[at + 1..text.len()]
+    at > 0 && host.contains(".") && !host.starts_with(".") && !host.ends_with(".") && !text.contains(" ") && !host.contains("@")
+}
+
+priv fn six_digits(text: str) -> bool {
+    if text.len() != 6 { return false }
+    for i in 0..6 { if text.byte(i) < 48u8 || text.byte(i) > 57u8 { return false } }
+    true
+}
+
+/// Shows the codes' boxes once the gateway has sent the codes.
+priv fn State.follow_mail(mut s: State, move f: MailFlow) {
+    s.binding.wait = std.num.max(1, f.resend_at - s.now)
+    s.binding.life = std.num.max(1, f.expires_at - s.now)
+    s.binding.ended = false
+    s.binding.email = f.email.clone()
+    s.binding.new_code = ""
+    s.binding.old_code = ""
+    s.binding.flow = f
+}
+
+priv fn submit_mail(mut s: State, mut cmds: web.Cmds<Msg>) {
+    if s.busy || s.binding.ended { return }
+    s.binding.problem = ""
+    if s.binding.flow.flow_token.is_empty() {
+        s.binding.email = s.binding.email.trim().lower()
+        if !looks_like_address(s.binding.email) {
+            s.binding.part = 0
+            s.binding.problem = "Please enter a valid email address"
+            return
+        }
+        ask_proof(mut s, .BindEmail, mut cmds)
+        return
+    }
+    let (fresh, old) = (s.binding.new_code.trim().clone(), s.binding.old_code.trim().clone())
+    let second = s.binding.flow.old_email_required
+    if !six_digits(fresh) || (second && !six_digits(old)) {
+        s.binding.part = if six_digits(fresh) { 2 } else { 1 }
+        s.binding.problem = "Enter the 6-digit email verification code."
+        cmds.focus_sel(if s.binding.part == 1 { "#bind-new" } else { "#bind-old" })
+        return
+    }
+    s.busy = true
+    let body = json_object([("flow_token", json_text(s.binding.flow.flow_token)), ("new_code", json_text(fresh)), ("old_code", json_text(old))])
+    send(mut s, .BindDone, "POST", "/api/oauth/email/bind", body, mut cmds)
 }
 
 /// Whether the visitor still has to agree to the legal texts, and says so.
@@ -504,7 +609,10 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
             s.wallet.amount = ""
             send(mut s, .TopupInfo, "GET", "/api/user/topup/info", "", mut cmds)
         }
-        .Security => send(mut s, .Sessions, "GET", "/api/user/sessions", "", mut cmds),
+        .Security => {
+            send(mut s, .Me, "GET", "/api/user/self", "", mut cmds)
+            send(mut s, .Sessions, "GET", "/api/user/sessions", "", mut cmds)
+        }
         .Codes => {
             s.loading = true
             let word = web.percent_encode(s.code_word.trim())
@@ -625,6 +733,20 @@ priv fn chat_news(mut s: State, name: str, data: str, mut cmds: web.Cmds<Msg>) -
             keep_chat(s, mut cmds)
         }
         "data" => if s.play.busy { s.play.hear(ms, rest) } else { return false },
+        "linked" => {
+            // The query a service sent back to the window that was opened.
+            let got = std.json.decode<LinkAnswer>(data) ?? LinkAnswer {}
+            send(mut s, .Linked, "GET", "/api/oauth/${SERVICES[s.binding.service.to_u64()].0}?${got.query}", "", mut cmds)
+        }
+        "unlinked" => {
+            s.busy = false
+            let why = match data {
+                "blocked" => "OAuth pop-up was blocked",
+                "late" => "OAuth authorization timed out. Please try again.",
+                _ => "OAuth authorization was cancelled.",
+            }
+            toast(mut s, false, why, mut cmds)
+        }
         "end" => {
             if !s.play.busy { return false }
             let why = s.play.end(ms, std.num.parse_i64(rest) ?? 0)
@@ -769,6 +891,11 @@ pub fn LogFilter.is_default(f: LogFilter) -> bool {
 
 pub fn State.field_text(s: State, field: Field) -> str {
     match field {
+        .Email => s.door.email.clone(),
+        .MailCode => s.door.code.clone(),
+        .BindEmail => s.binding.email.clone(),
+        .BindNew => s.binding.new_code.clone(),
+        .BindOld => s.binding.old_code.clone(),
         .ChatDraft => s.play.draft.clone(),
         .SquareWord => s.square.word.clone(),
         .ChatWord => s.play.word.clone(),
@@ -848,6 +975,11 @@ pub fn State.field_text(s: State, field: Field) -> str {
 
 priv fn typed(mut s: State, field: Field, move text: str, mut cmds: web.Cmds<Msg>) {
     match field {
+        .Email => s.door.email = text,
+        .MailCode => s.door.code = text,
+        .BindEmail => s.binding.email = text,
+        .BindNew => s.binding.new_code = text,
+        .BindOld => s.binding.old_code = text,
         .ChatDraft => s.play.draft = text,
         .SquareWord => {
             s.square.word = text
@@ -1127,7 +1259,8 @@ priv fn signed_out(mut s: State, mut cmds: web.Cmds<Msg>) {
     let lang = s.lang.clone()
     let texts = s.texts.clone()
     let came_by = s.came_by.clone()
-    s = State { came_by, demo_still: s.demo_still, rank_period: s.rank_period, theme, device_dark, square, lang, texts, route: here, auth: .Out, mobile: phone, narrow: thin, last_call: last, now, tz_min: tz, origin, site, seen }
+    let door = s.door.clone()
+    s = State { door, came_by, demo_still: s.demo_still, rank_period: s.rank_period, theme, device_dark, square, lang, texts, route: here, auth: .Out, mobile: phone, narrow: thin, last_call: last, now, tz_min: tz, origin, site, seen }
     s.toast.id = toast_id
     visit(mut s, here, mut cmds)
     cmds.replace_state(s.path())
@@ -1315,6 +1448,8 @@ priv fn submit_proof(mut s: State, mut cmds: web.Cmds<Msg>) {
         .DeleteUser(id) => ("admin.user.delete", "{\"user_id\":$id}"),
         .SaveUser(id) => ("admin.user.update", "{\"user_id\":$id}"),
         .AddAdmin => ("admin.user.create", "{\"role\":$ROLE_ADMIN}"),
+        .BindEmail => ("account.binding.bind", "{\"provider\":\"email\",\"email\":${json_text(s.binding.email)}}"),
+        .Bind(i) => ("account.binding.bind", "{\"provider\":\"${SERVICES[i.to_u64()].0}\"}"),
     }
     s.busy = true
     let body = json_object([
@@ -1331,6 +1466,14 @@ priv fn proved(mut s: State, mut cmds: web.Cmds<Msg>) {
         .DeleteUser(id) => send(mut s, .DropUser, "POST", "/api/user/$id/delete", "", mut cmds),
         .SaveUser(id) => send_user(mut s, id, mut cmds),
         .AddAdmin => send_user(mut s, 0, mut cmds),
+        .BindEmail => {
+            s.dialog = .BindEmail
+            send(mut s, .BindMail, "POST", "/api/oauth/email/bind/start", "{\"email\":${json_text(s.binding.email)}}", mut cmds)
+        }
+        .Bind(i) => {
+            let body = "{\"provider\":\"${SERVICES[i.to_u64()].0}\",\"intent\":\"bind\"}"
+            send(mut s, .LinkService(i), "POST", "/api/oauth/state", body, mut cmds)
+        }
     }
 }
 
@@ -1508,6 +1651,53 @@ priv fn save_settings(mut s: State, mut cmds: web.Cmds<Msg>) {
         return
     }
     s.busy = true
+    // A new discovery address first tells the other addresses.
+    for i in 0..s.option_values.len() {
+        let at = s.option_now(i).trim().clone()
+        if s.option_items[i].key == "oidc.well_known" && at != s.option_saved[i] && !at.is_empty() {
+            if !at.starts_with("http://") && !at.starts_with("https://") {
+                s.busy = false
+                toast(mut s, false, "Well-Known URL must start with http:// or https://", mut cmds)
+                return
+            }
+            cmds.fetch_get(FETCH_WELL_KNOWN, at)
+            return
+        }
+    }
+    send_options(mut s, list, mut cmds)
+}
+
+@derive(std.Json)
+priv struct WellKnown { authorization_endpoint: str = "", token_endpoint: str = "", userinfo_endpoint: str = "" }
+
+/// Fills in what the provider says about itself, then saves the page.
+priv fn use_well_known(mut s: State, status: u32, body: str, mut cmds: web.Cmds<Msg>) {
+    let got = std.json.decode<WellKnown>(body) ?? WellKnown {}
+    s.busy = false
+    if status != 200 || got.authorization_endpoint.is_empty() {
+        toast(mut s, false, "Failed to fetch OIDC configuration. Please check the URL and network status", mut cmds)
+        return
+    }
+    let list = ""
+    for i in 0..s.option_values.len() {
+        match s.option_items[i].key {
+            "oidc.authorization_endpoint" => s.option_values[i] = got.authorization_endpoint.clone(),
+            "oidc.token_endpoint" => s.option_values[i] = got.token_endpoint.clone(),
+            "oidc.user_info_endpoint" => s.option_values[i] = got.userinfo_endpoint.clone(),
+            _ => {},
+        }
+        let value = s.option_now(i)
+        if value != s.option_saved[i] {
+            if !list.is_empty() { list.push(",") }
+            list.push("{\"key\":${json_text(s.option_items[i].option())},\"value\":${json_text(value)}}")
+        }
+    }
+    s.busy = true
+    toast(mut s, true, "OIDC configuration fetched successfully", mut cmds)
+    send_options(mut s, list, mut cmds)
+}
+
+priv fn send_options(mut s: State, list: str, mut cmds: web.Cmds<Msg>) {
     send(mut s, .SaveOptions, "PUT", "/api/option/batch", "[$list]", mut cmds)
 }
 
@@ -1835,14 +2025,90 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             cmds.prevent_default()
             if s.busy { return false }
             let problem = if s.username.trim().is_empty() { "Please enter your username" } else { password_problem(s) }
+            if problem.is_empty() && s.site.email_verification {
+                if !looks_like_address(s.door.email.trim()) { problem = "Please enter your email" } else if s.door.code.trim().is_empty() { problem = "Please enter the verification code" }
+            }
             if !problem.is_empty() {
                 toast(mut s, false, problem, mut cmds)
                 return true
             }
             if must_agree(mut s, mut cmds) { return true }
             s.busy = true
-            let body = json_object([("username", json_text(s.username.trim())), ("password", json_text(s.password)), ("aff_code", json_text(s.came_by))])
+            let body = json_object([("username", json_text(s.username.trim())), ("password", json_text(s.password)), ("aff_code", json_text(s.came_by)), ("email", json_text(if s.site.email_verification { s.door.email.trim().clone() } else { "" })), ("verification_code", json_text(s.door.code.trim()))])
             send(mut s, .SignUp, "POST", "/api/user/register", body, mut cmds)
+        }
+        .SendCode => {
+            if s.busy || s.door.sending || s.door.wait > 0 { return false }
+            if must_agree(mut s, mut cmds) { return true }
+            if !looks_like_address(s.door.email.trim()) {
+                toast(mut s, false, "Please enter a valid email address", mut cmds)
+                return true
+            }
+            s.door.sending = true
+            send(mut s, .MailCode, "GET", "/api/verification?email=${web.percent_encode(s.door.email.trim())}", "", mut cmds)
+        }
+        .SubmitForgot => {
+            cmds.prevent_default()
+            if s.busy || s.door.wait > 0 { return false }
+            if !looks_like_address(s.door.email.trim()) {
+                s.auth_error = "Please enter a valid email address"
+                return true
+            }
+            s.auth_error = ""
+            s.busy = true
+            send(mut s, .Forgot, "GET", "/api/reset_password?email=${web.percent_encode(s.door.email.trim())}", "", mut cmds)
+        }
+        .SubmitReset => {
+            if !s.door.new_password.is_empty() {
+                s.door = Door {}
+                go(mut s, .SignIn, mut cmds)
+                return true
+            }
+            if s.busy || s.door.wait > 0 || s.door.token.is_empty() || s.door.email.is_empty() { return false }
+            s.busy = true
+            s.door.wait = 30
+            tick(mut s, mut cmds)
+            send(mut s, .Reset, "POST", "/api/user/reset", json_object([("email", json_text(s.door.email)), ("token", json_text(s.door.token))]), mut cmds)
+        }
+        .CopyNewPassword => {
+            cmds.clipboard_write(s.door.new_password)
+            s.copied = 1
+            cmds.timeout(TIMER_COPIED, 2000)
+            toast(mut s, true, "Password copied to clipboard: ${s.door.new_password}", mut cmds)
+        }
+        .UseService(i) => {
+            if s.busy || s.door.leaving != 99 || must_agree(mut s, mut cmds) { return true }
+            s.door.leaving = i
+            let body = json_object([("provider", json_text(SERVICES[i.to_u64()].0)), ("intent", "\"login\""), ("aff", json_text(s.came_by))])
+            send(mut s, .Service(i), "POST", "/api/oauth/state", body, mut cmds)
+        }
+        .OpenBindEmail => {
+            s.binding = Binding {}
+            s.busy = false
+            s.dialog = .BindEmail
+            cmds.focus_sel("#bind-email")
+        }
+        .SubmitBindEmail => {
+            cmds.prevent_default()
+            submit_mail(mut s, mut cmds)
+        }
+        .ResendBindCodes => {
+            if s.busy || s.binding.wait > 0 || s.binding.ended { return false }
+            s.busy = true
+            send(mut s, .BindCodes, "POST", "/api/oauth/email/bind/resend", "{\"flow_token\":${json_text(s.binding.flow.flow_token)}}", mut cmds)
+        }
+        .RestartBindEmail => s.binding = Binding { email: s.binding.email.clone() },
+        .BindGo => {
+            s.dialog = .None
+            s.busy = true
+            let i = s.binding.service
+            cmds.port(LINK_OPENER, "{\"link\":{\"url\":${json_text(s.service_url(i, s.binding.state))},\"state\":${json_text(s.binding.state)}}}")
+        }
+        .OptionTab(n) => s.option_tab = n,
+        .CopyGuide(back) => {
+            let names = ["github", "discord", "oidc", "telegram", "linuxdo", "wechat"]
+            cmds.clipboard_write(if back { "${s.server()}/oauth/${names[s.option_tab.to_u64()]}" } else { s.server() })
+            toast(mut s, true, "Copied to clipboard", mut cmds)
         }
         .SignOut => {
             s.menu = .None
@@ -2017,7 +2283,9 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             }
             forget_passwords(mut s)
             s.cc = CcSwitch {}
-            s.dialog = .None
+            // Giving up the identity check leads back to the address.
+            let again = s.dialog == Dialog.Verify && s.proof == Proof.BindEmail
+            s.dialog = if again { .BindEmail } else { .None }
             s.busy = false
         }
         .ConfirmDelete => {
@@ -2055,7 +2323,7 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                     for o in s.wallet.orders { if o.id == s.wallet.finishing { no = o.trade_no.clone() } }
                     send(mut s, .FinishOrder, "POST", "/api/user/topup/complete", json_object([("trade_no", json_text(no))]), mut cmds)
                 }
-                .PayConfirm | .Transfer => s.busy = false,
+                .PayConfirm | .Transfer | .BindEmail | .BindGo => s.busy = false,
                 .CleanLogs => send(mut s, .CleanLogs, "DELETE", "/api/log/?target_timestamp=${s.now - s.clean_days * 86_400}", "", mut cmds),
                 .DeleteModel(id) => {
                     let how = "remove_from_channels=${s.drop_from_channels}&remove_pricing=${s.drop_price}"
@@ -2502,6 +2770,8 @@ pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool 
             if s.lang != "en" { s.texts = std.json.decode<Map<str, str>>(reply.body) ?? Map.new() }
         }
         .FetchErr(FETCH_TEXTS, _) => return false,
+        .FetchOk(FETCH_WELL_KNOWN, reply) => use_well_known(mut s, reply.status, reply.body, mut cmds),
+        .FetchErr(FETCH_WELL_KNOWN, _) => use_well_known(mut s, 0, "", mut cmds),
         .Storage(STORE_LANG, text) => if text.is_empty() { return false } else { use_lang(mut s, text, mut cmds) },
         .FetchOk(id, reply) => return answered(mut s, id, reply.status, reply.body, mut cmds),
         .FetchErr(id, _) => return answered(mut s, id, 0, "", mut cmds),
@@ -2571,7 +2841,9 @@ pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool 
                 if s.auth == Auth.In { send(mut s, .Refresh, "POST", "/api/user/auth/refresh", "", mut cmds) }
                 return false
             }
-            if id == TIMER_SEARCH {
+            if id == TIMER_SECOND {
+                second_passed(mut s, mut cmds)
+            } else if id == TIMER_SEARCH {
                 reload_first(mut s, mut cmds)
             } else if id >= TIMER_DEMO && id < TIMER_DEMO + 1000 {
                 if id != TIMER_DEMO + s.demo_turn || s.route != Route.Home { return false }
@@ -2612,6 +2884,11 @@ priv fn answered(mut s: State, id: u32, status: u32, body: str, mut cmds: web.Cm
     let r = std.json.decode<Reply>(body) ?? Reply { message: if status == 0 { "Could not reach the server" } else { "The server answered $status" } }
     finish(mut s, call.ask, r, body, mut cmds)
     true
+}
+
+/// Whether binding an address has to start again after this error.
+priv fn is_final(code: str) -> bool {
+    code == "AUTH_FLOW_INVALID" || code == "EMAIL_BINDING_LOCKED" || code == "ACCOUNT_SECURITY_STATE_CHANGED" || code == "EMAIL_BINDING_DELIVERY_FAILED"
 }
 
 /// Shows the server's reason when a change failed. True when it worked.
@@ -2691,6 +2968,85 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
             } else {
                 s.auth_error = r.message.clone()
                 toast(mut s, false, r.message, mut cmds)
+            }
+        }
+        .MailCode => {
+            s.door.sending = false
+            if worked(mut s, r, "If this email is available for registration, we will send a verification code.", mut cmds) {
+                s.door.wait = 30
+                tick(mut s, mut cmds)
+            }
+        }
+        .Forgot => {
+            if worked(mut s, r, "If this email is registered, we will send a password reset link.", mut cmds) {
+                s.door.email = ""
+                s.door.wait = 30
+                tick(mut s, mut cmds)
+            }
+        }
+        .Reset => {
+            let made = (std.json.decode<TextReply>(body) ?? TextReply {}).data.clone()
+            if r.success { cmds.clipboard_write(made) }
+            if worked(mut s, r, "Password reset and copied to clipboard: $made", mut cmds) { s.door.new_password = made }
+        }
+        .Service(i) => {
+            if (std.json.decode<ServiceFlowReply>(body) ?? ServiceFlowReply {}).data is .Some(flow) {
+                cmds.port(LINK_OPENER, "{\"go\":${json_text(s.service_url(i, flow.flow_token))}}")
+            } else {
+                s.door.leaving = 99
+                toast(mut s, false, r.message, mut cmds)
+            }
+        }
+        .Entered => {
+            let got = (std.json.decode<SessionReply>(body) ?? SessionReply {}).data
+            if got is .Some(session) && !session.access_token.is_empty() {
+                signed_in(mut s, session.clone(), mut cmds)
+                let to = s.home()
+                visit(mut s, to, mut cmds)
+                toast(mut s, true, "Signed in successfully!", mut cmds)
+            } else {
+                toast(mut s, false, if r.message.is_empty() { "OAuth failed" } else { r.message.clone() }, mut cmds)
+                let to = if s.auth == Auth.In { s.home() } else { Route.SignIn }
+                visit(mut s, to, mut cmds)
+            }
+            cmds.replace_state(s.path())
+        }
+        .LinkService(i) => {
+            s.busy = false
+            if (std.json.decode<ServiceFlowReply>(body) ?? ServiceFlowReply {}).data is .Some(flow) {
+                s.binding = Binding { service: i, state: flow.flow_token.clone() }
+                s.dialog = .BindGo
+                cmds.focus_sel("#dialog-ok")
+            } else {
+                toast(mut s, false, r.message, mut cmds)
+            }
+        }
+        .Linked => {
+            // The other window shows the outcome too, or closes.
+            cmds.port(LINK_OPENER, "{\"linked\":{\"ok\":${r.success},\"why\":${json_text(r.message)}}}")
+            if worked(mut s, r, "Binding successful!", mut cmds) { send(mut s, .Me, "GET", "/api/user/self", "", mut cmds) }
+        }
+        .BindMail | .BindCodes => {
+            let got = std.json.decode<MailFlowReply>(body) ?? MailFlowReply {}
+            s.busy = false
+            if got.success && got.data is .Some(flow) {
+                s.follow_mail(flow.clone())
+                tick(mut s, mut cmds)
+                if ask == Ask.BindCodes { toast(mut s, true, "Verification code sent! Please check your email.", mut cmds) }
+                cmds.focus_sel("#bind-new")
+            } else {
+                if is_final(got.code) && !s.binding.flow.flow_token.is_empty() { s.binding.ended = true }
+                toast(mut s, false, r.message, mut cmds)
+            }
+        }
+        .BindDone => {
+            let got = std.json.decode<MailFlowReply>(body) ?? MailFlowReply {}
+            if worked(mut s, r, "Email bound successfully!", mut cmds) {
+                s.dialog = .None
+                s.binding = Binding {}
+                send(mut s, .Me, "GET", "/api/user/self", "", mut cmds)
+            } else if is_final(got.code) {
+                s.binding.ended = true
             }
         }
         .SignUp => {

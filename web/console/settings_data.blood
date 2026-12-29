@@ -1,7 +1,7 @@
 /// What each page of the system settings holds, in New API's words and order.
 namespace console
 
-pub enum Part { Open, End, Rule, Words, Toggle, Thin, Field, Number, Counted, Secret, Area, Json, Choice, Radios, Table, Special }
+pub enum Part { Open, End, Rule, Words, Toggle, Thin, Field, Number, Counted, Secret, Area, Json, Choice, Radios, Table, Special, When }
 
 /// One line of a settings page. `options` holds `value=Label` pairs, or the columns of a table, split by `|`.
 pub struct Item {
@@ -70,7 +70,7 @@ pub const SECTIONS: [Section; 39] = [
 ]
 
 /// Settings the gateway or the console acts on. The others are kept, and used by nothing yet.
-pub const WORKING: [str; 83] = [
+pub const WORKING: [str; 116] = [
     "SystemName",
     "list.chats",
     "Footer",
@@ -154,9 +154,44 @@ pub const WORKING: [str; 83] = [
     "legal.user_agreement",
     "legal.privacy_policy",
     "About",
+    "EmailVerificationEnabled",
+    "EmailDomainRestrictionEnabled",
+    "EmailDomainWhitelist",
+    "EmailAliasRestrictionEnabled",
+    "EmailProvider",
+    "ResendFrom",
+    "ResendApiKey",
+    "ResendSenderName",
+    "SMTPServer",
+    "SMTPPort",
+    "SMTPSecurity",
+    "SMTPForceAuthLogin",
+    "SMTPAccount",
+    "SMTPFrom",
+    "SMTPToken",
+    "GitHubOAuthEnabled",
+    "GitHubClientId",
+    "GitHubClientSecret",
+    "discord.enabled",
+    "discord.client_id",
+    "discord.client_secret",
+    "oidc.enabled",
+    "oidc.display_name",
+    "oidc.client_id",
+    "oidc.client_secret",
+    "oidc.well_known",
+    "oidc.authorization_endpoint",
+    "oidc.token_endpoint",
+    "oidc.user_info_endpoint",
+    "LinuxDOOAuthEnabled",
+    "LinuxDOClientId",
+    "LinuxDOClientSecret",
+    "LinuxDOMinimumTrustLevel",
 ]
 
 priv fn open(class: str) -> Item { Item { part: .Open, options: class.clone() } }
+/// A box shown only while tab `value` is open (key `tab`), or while setting `key` is `value`.
+priv fn when(move key: str, move value: str, move class: str) -> Item { Item { part: .When, key, label: value, options: class } }
 priv fn end() -> Item { Item { part: .End } }
 priv fn rule() -> Item { Item { part: .Rule } }
 priv fn words_of(move tag: str, move class: str, move text: str) -> Item { Item { part: .Words, key: tag, options: class, label: text } }
@@ -338,12 +373,43 @@ priv fn auth_basic_auth() -> Vec<Item> {
 priv fn auth_oauth() -> Vec<Item> {
     [
         open(SET_FORM),
-        open("group/tabs flex gap-2 data-horizontal:flex-col"),
+        open("flex flex-col gap-2"),
         special("oauth-tabs"),
-        open("flex-1 text-sm outline-none grid min-w-0 gap-x-5 gap-y-6 lg:grid-cols-2 [&>[data-slot=form-item]]:min-w-0 lg:[&>[data-slot=form-item]:has([data-slot=switch])]:col-span-2"),
+        when("tab", "0", "flex-1 text-sm outline-none grid min-w-0 gap-x-5 gap-y-6 lg:grid-cols-2 [&>[data-slot=form-item]]:min-w-0"),
+        special("guide-github"),
         toggle("GitHubOAuthEnabled", "Enable GitHub OAuth", "Allow users to sign in with GitHub"),
         field("GitHubClientId", "Client ID", "Your GitHub OAuth Client ID", ""),
         secret("GitHubClientSecret", "Client Secret", "Your GitHub OAuth Client Secret", ""),
+        end(),
+        when("tab", "1", "flex-1 text-sm outline-none grid min-w-0 gap-x-5 gap-y-6 lg:grid-cols-2 [&>[data-slot=form-item]]:min-w-0"),
+        special("guide-discord"),
+        toggle("discord.enabled", "Enable Discord OAuth", "Allow users to sign in with Discord"),
+        field("discord.client_id", "Client ID", "Your Discord OAuth Client ID", ""),
+        secret("discord.client_secret", "Client Secret", "Your Discord OAuth Client Secret", ""),
+        end(),
+        when("tab", "2", "flex-1 text-sm outline-none grid min-w-0 gap-x-5 gap-y-6 lg:grid-cols-2 [&>[data-slot=form-item]]:min-w-0"),
+        special("guide-oidc"),
+        toggle("oidc.enabled", "Enable OIDC", "Allow users to sign in with OpenID Connect"),
+        field("oidc.display_name", "OIDC Display Name", "e.g. Company SSO", "Defaults to \"OIDC\" if left blank"),
+        field("oidc.client_id", "Client ID", "OIDC Client ID", ""),
+        secret("oidc.client_secret", "Client Secret", "OIDC Client Secret", ""),
+        field("oidc.well_known", "Well-Known URL", "https://provider.com/.well-known/openid-configuration", "Auto-discovers endpoints from the provider"),
+        field("oidc.authorization_endpoint", "Authorization Endpoint (Optional)", "Override auto-discovered endpoint", ""),
+        field("oidc.token_endpoint", "Token Endpoint (Optional)", "Override auto-discovered endpoint", ""),
+        field("oidc.user_info_endpoint", "User Info Endpoint (Optional)", "Override auto-discovered endpoint", ""),
+        end(),
+        when("tab", "3", "flex-1 text-sm outline-none grid min-w-0 gap-x-5 gap-y-6 lg:grid-cols-2 [&>[data-slot=form-item]]:min-w-0"),
+        words_of("p", "text-muted-foreground text-sm lg:col-span-2", "Telegram sign-in is not part of this version yet."),
+        end(),
+        when("tab", "4", "flex-1 text-sm outline-none grid min-w-0 gap-x-5 gap-y-6 lg:grid-cols-2 [&>[data-slot=form-item]]:min-w-0"),
+        special("guide-linuxdo"),
+        toggle("LinuxDOOAuthEnabled", "Enable LinuxDO OAuth", "Allow users to sign in with LinuxDO"),
+        field("LinuxDOClientId", "Client ID", "LinuxDO Client ID", ""),
+        secret("LinuxDOClientSecret", "Client Secret", "LinuxDO Client Secret", ""),
+        field("LinuxDOMinimumTrustLevel", "Minimum Trust Level", "0", "Minimum LinuxDO trust level required"),
+        end(),
+        when("tab", "5", "flex-1 text-sm outline-none grid min-w-0 gap-x-5 gap-y-6 lg:grid-cols-2 [&>[data-slot=form-item]]:min-w-0"),
+        words_of("p", "text-muted-foreground text-sm lg:col-span-2", "WeChat sign-in is not part of this version yet."),
         end(),
         end(),
         end(),
@@ -727,6 +793,12 @@ priv fn operations_email() -> Vec<Item> {
     [
         open(SET_FORM),
         radios("EmailProvider", "Email sending method", "smtp=SMTP|resend=Resend API", "Only the selected method sends email. The other method keeps its settings.", 2),
+        when("EmailProvider", "resend", ""),
+        field("ResendFrom", "Sender email address", "noreply@example.com", "The domain must be verified in Resend."),
+        field("ResendSenderName", "Sender name", "New API", "The name recipients see. Leave blank to use the site name."),
+        secret("ResendApiKey", "Resend API key", "Enter new token to update", "Leave blank to keep the existing key"),
+        end(),
+        when("EmailProvider", "smtp", ""),
         field("SMTPServer", "SMTP Host", "smtp.example.com", "Hostname or IP of your SMTP provider"),
         open("grid gap-6 md:grid-cols-2"),
         number("SMTPPort", "Port", "587", "Common ports include 25, 465, and 587"),
@@ -737,6 +809,7 @@ priv fn operations_email() -> Vec<Item> {
         field("SMTPAccount", "Username", "noreply@example.com", "Account used when authenticating with the SMTP server"),
         field("SMTPFrom", "From Address", "New API <noreply@example.com>", "Display name and email used in outgoing messages"),
         secret("SMTPToken", "Password / Access Token", "Enter new token to update", "Leave blank to keep the existing credential"),
+        end(),
         open("bg-muted/20 min-w-0 space-y-3 rounded-xl border px-3 py-2.5"),
         toggle("QuotaRemindEnabled", "Low balance reminder", "Remind users through their chosen notification method when their balance drops below the threshold"),
         open("border-border/70 ml-2 min-w-0 border-l pl-3"),
