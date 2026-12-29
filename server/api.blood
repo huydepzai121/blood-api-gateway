@@ -186,8 +186,18 @@ pub fn names(list: [str]) -> str {
     jlist(out)
 }
 
+@derive(std.Json)
+priv struct ChatPreset { name: str = "", url: str = "" }
+
+/// The chat presets in the original's form: one object for each, with the name as its only key.
+priv fn chats_of(presets: str) -> str {
+    let out: Vec<str> = []
+    for p in std.json.decode<Vec<ChatPreset>>(presets) ?? [] { out.push("{${jstr(p.name)}:${jstr(p.url)}}") }
+    jlist(out)
+}
+
 /// Settings this version cannot change yet, at New API's defaults.
-priv const STATUS_DEFAULTS: str = "\"chats\":[{\"Cherry Studio\":\"cherrystudio://providers/api-keys?v=1&data={cherryConfig}\"},{\"AionUI\":\"aionui://provider/add?v=1&data={aionuiConfig}\"},{\"流畅阅读\":\"fluentread\"},{\"CC Switch\":\"ccswitch\"},{\"DeepChat\":\"deepchat://provider/install?v=1&data={deepchatConfig}\"},{\"AQBot\":\"aqbot://providers?{aqbotConfig}\"},{\"Lobe Chat 官方示例\":\"https://chat-preview.lobehub.com/?settings={\\\"keyVaults\\\":{\\\"openai\\\":{\\\"apiKey\\\":\\\"{key}\\\",\\\"baseURL\\\":\\\"{address}/v1\\\"}}}\"},{\"AI as Workspace\":\"https://aiaw.app/set-provider?provider={\\\"type\\\":\\\"openai\\\",\\\"settings\\\":{\\\"apiKey\\\":\\\"{key}\\\",\\\"baseURL\\\":\\\"{address}/v1\\\",\\\"compatibility\\\":\\\"strict\\\"}}\"},{\"AMA 问天\":\"ama://set-api-key?server={address}&key={key}\"},{\"OpenCat\":\"opencat://team/join?domain={address}&token={key}\"}],\"custom_currency_exchange_rate\":1,\"custom_currency_symbol\":\"¤\",\"default_use_auto_group\":false,\"discord_client_id\":\"\",\"enable_batch_update\":false,\"enable_drawing\":true,\"enable_task\":true,\"github_client_id\":\"\",\"linuxdo_client_id\":\"\",\"linuxdo_minimum_trust_level\":0,\"log_export_enabled\":false,\"mj_notify_enabled\":false,\"oidc_authorization_endpoint\":\"\",\"oidc_client_id\":\"\",\"oidc_display_name\":\"OIDC\",\"passkey_allow_insecure\":false,\"passkey_attachment\":\"\",\"passkey_display_name\":\"New API\",\"passkey_rp_id\":\"localhost\",\"passkey_rp_ids\":[\"localhost\"],\"passkey_user_verification\":\"preferred\",\"quota_remind_enabled\":true,\"quota_remind_threshold\":1000,\"telegram_bot_name\":\"\",\"telegram_oauth_configured\":false,\"turnstile_site_key\":\"\",\"wechat_qrcode\":\"\""
+priv const STATUS_DEFAULTS: str = "\"custom_currency_exchange_rate\":1,\"custom_currency_symbol\":\"¤\",\"default_use_auto_group\":false,\"discord_client_id\":\"\",\"enable_batch_update\":false,\"enable_drawing\":true,\"enable_task\":true,\"github_client_id\":\"\",\"linuxdo_client_id\":\"\",\"linuxdo_minimum_trust_level\":0,\"log_export_enabled\":false,\"mj_notify_enabled\":false,\"oidc_authorization_endpoint\":\"\",\"oidc_client_id\":\"\",\"oidc_display_name\":\"OIDC\",\"passkey_allow_insecure\":false,\"passkey_attachment\":\"\",\"passkey_display_name\":\"New API\",\"passkey_rp_id\":\"localhost\",\"passkey_rp_ids\":[\"localhost\"],\"passkey_user_verification\":\"preferred\",\"quota_remind_enabled\":true,\"quota_remind_threshold\":1000,\"telegram_bot_name\":\"\",\"telegram_oauth_configured\":false,\"turnstile_site_key\":\"\",\"wechat_qrcode\":\"\""
 
 /// A list setting as JSON, or an empty list while its switch is off.
 priv fn shown_list(key: str, on: str) -> str needs { sql.Db } { if setting_on(on) { setting(key) } else { "[]" } }
@@ -214,6 +224,8 @@ priv fn status(started: i64) -> http.Response needs { sql.Db } {
     out.push("\"uptime_kuma_enabled\":${setting_on("console_setting.uptime_kuma_enabled")},\"server_address\":${jstr(setting("ServerAddress"))},")
     out.push("\"enable_data_export\":${setting_on("DataExportEnabled")},\"data_export_default_time\":${jstr(setting("DataExportDefaultTime"))},\"log_max_range_days\":${setting_int("log_setting.max_range_days")},")
     out.push("\"hidden\":${jlist(hidden)},")
+    let presets = setting("list.chats")
+    out.push("\"chat_presets\":$presets,\"chats\":${chats_of(presets)},")
     out.push(STATUS_DEFAULTS)
     out.push("}")
     ok_data(out)

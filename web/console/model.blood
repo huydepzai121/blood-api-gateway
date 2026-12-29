@@ -11,6 +11,10 @@ pub const RANK_PERIODS: [(str, str); 4] = [("today", "Today"), ("week", "Week"),
 pub enum Route {
     Rankings
     Home
+    /// A chat preset, by its place in the list of presets.
+    Chat(u32)
+    /// Goes on to the first preset that is a web page.
+    ChatJump
     Playground
     Setup
     SignIn
@@ -51,6 +55,21 @@ pub enum Auth {
 }
 
 /// The one open menu. Row menus carry the row's id.
+/// What an API key is fetched for.
+@derive(Copy, Eq, Show)
+pub enum KeyUse {
+    Copy
+    Info
+    Astr
+    CcSwitch
+    /// A preset picked in the menu of a key.
+    Preset(u32)
+    /// A preset picked in the sidebar.
+    Side(u32)
+    /// The page of a preset.
+    Page
+}
+
 @derive(Copy, Eq, Show)
 pub enum Menu {
     None
@@ -69,6 +88,10 @@ pub enum Menu {
     SquareHead
     PageSize
     KeyRow(i64)
+    /// The chat presets, below the sidebar's Chat button while the sidebar is narrow.
+    SideChat
+    /// The models offered for a line of the CC Switch dialog.
+    CcModel(u64)
     KeyStatus
     ChannelRow(i64)
     ChannelStatus
@@ -126,6 +149,7 @@ pub enum Sheet {
 @derive(Copy, Eq, Show)
 pub enum Dialog {
     None
+    CcSwitch
     ClearChat
     LeaveEdit
     DeleteKey(i64)
@@ -231,6 +255,8 @@ pub fn Proof.user(p: Proof) -> i64 {
 /// Every text input, so one message handles typing anywhere.
 @derive(Copy, Eq, Show)
 pub enum Field {
+    CcName
+    CcModel(u64)
     ChatDraft
     SquareWord
     ChatWord
@@ -356,6 +382,14 @@ pub enum Msg {
     RankModel(RankSpot)
     ToggleSidebar
     TogglePublicNav
+    ToggleSideChat
+    ToggleKeyChat
+    /// Opens a preset of the sidebar in its program.
+    SideChat(u32)
+    KeyFor(i64, KeyUse)
+    CcApp(u32)
+    CcModel(u64, u64)
+    CcOpen
     /// Place of the theme in `THEMES`.
     UseTheme(u64)
     SquareClearWord
@@ -859,6 +893,18 @@ pub struct State {
     pub rank_period: u32 = 1
     pub ranks: Ranks = Ranks {}
     pub rank_ready: bool = false
+    /// The chat presets of the sidebar are folded out.
+    pub side_chat: bool = false
+    /// The chat presets beside the open menu of a key are shown.
+    pub key_chat: bool = false
+    /// The preset waiting for a key, or 9999.
+    pub chat_wait: u32 = 9999
+    /// The address of the open chat page once it is known, or why there is none.
+    pub chat_src: str = ""
+    pub chat_why: str = ""
+    pub cc: CcSwitch = CcSwitch {}
+    /// Models a key can use, for the CC Switch and AstrLink links.
+    pub link_models: Vec<str> = []
     pub demo: u32 = 0
     pub demo_fading: bool = false
     pub demo_step: u32 = 0
@@ -946,6 +992,7 @@ pub fn route_of(target: str) -> Route {
         "/users" => return .Users,
         "/redemption-codes" => return .Codes,
         "/playground" => return .Playground,
+        "/chat2link" => return .ChatJump,
         "/wallet" => return .Wallet,
         "/profile" => return .Profile,
         "/security" => return .Security,
@@ -955,6 +1002,10 @@ pub fn route_of(target: str) -> Route {
         "/privacy-policy" => return .Privacy,
         "/pricing" => return .Square,
         _ => {},
+    }
+    if path.starts_with("/chat/") {
+        let n = std.num.parse_i64(path[6..path.len()]) ?? return .Overview
+        return .Chat(if n >= 0 && n < 9999 { n.to_u32() } else { 9999 })
     }
     if path.starts_with("/pricing/") { return .SquareModel }
     for i in 0..SECTIONS.len() { if path == "/system-settings/${SECTIONS[i].path}" { return .Settings(i.to_u32()) } }
@@ -985,6 +1036,8 @@ pub fn route_path(r: Route) -> str {
         .Users => "/users",
         .Codes => "/redemption-codes",
         .Playground => "/playground",
+        .Chat(n) => "/chat/$n",
+        .ChatJump => "/chat2link",
         .Wallet => "/wallet",
         .Profile => "/profile",
         .Security => "/security",
@@ -1035,6 +1088,7 @@ pub fn route_title(r: Route) -> str {
         .Users => "Users",
         .Codes => "Redemption Codes",
         .Playground => "Playground",
+        .Chat(_) | .ChatJump => "Chat",
         .Wallet => "Wallet",
         .Profile => "Profile",
         .Security => "Security & Access",
@@ -1098,6 +1152,21 @@ pub fn State.news(s: State) -> str {
     let out = s.notice.trim().clone()
     for a in s.site.announcements { out.push("|${a.content}") }
     out
+}
+
+/// The server's address as other programs should use it.
+pub fn State.server(s: State) -> str { if s.site.server_address.trim().is_empty() { s.origin.clone() } else { s.site.server_address.trim().clone() } }
+
+/// A chat preset by its place in the list, or none.
+pub fn State.preset(s: State, i: u32) -> Option<Preset> {
+    let at = i.to_u64()
+    if at < s.site.chat_presets.len() && !s.site.chat_presets[at].url.trim().is_empty() { .Some(s.site.chat_presets[at].clone()) } else { .None }
+}
+
+/// Whether the sidebar has a preset to show. FluentRead is only offered in the menu of a key.
+pub fn State.has_side_chat(s: State) -> bool {
+    for p in s.site.chat_presets { if !p.url.trim().is_empty() && link_kind(p.url) != LinkKind.Fluent { return true } }
+    false
 }
 
 pub fn State.home(s: State) -> Route { .Overview }

@@ -20,6 +20,8 @@ priv const CHAT_CHOICE_KEY: str = "playground_config"
 pub const CHAT_WIRE: str = "chat-wire"
 pub const CHAT_LIST: str = "chat-list"
 pub const FILE_SAVER: str = "file-saver"
+/// Element that opens links to other programs.
+pub const LINK_OPENER: str = "link-opener"
 pub const PAY_FORM: str = "pay-form"
 priv const TIMER_THOUGHT: u32 = 800_000_000
 priv const TIMER_ORDERS: u32 = 800000001
@@ -65,7 +67,12 @@ pub enum Ask {
     SaveKey(i64)
     MoreKeys(i64)
     KeyStatus(i64, i64)
-    Secret(i64)
+    Secret(i64, KeyUse)
+    /// The key list, to take the first enabled key from.
+    FirstKey(KeyUse)
+    LinkModels
+    /// The models for an AstrLink link; the key comes after them.
+    AstrModels(i64)
     DropKey
     SaveChannel(i64)
     ChannelStatus(i64)
@@ -132,7 +139,7 @@ pub struct Call {
 
 priv fn is_list(ask: Ask) -> bool {
     match ask {
-        .Catalog | .HealthAll | .Ranks | .HealthOne | .Keys | .Channels | .Logs | .Stat | .Users | .Groups | .Codes | .Me | .Sessions | .Orders | .Quote(_) | .Usage | .Models | .Vendors | .Options | .Uptime | .PageText => true,
+        .LinkModels | .Catalog | .HealthAll | .Ranks | .HealthOne | .Keys | .Channels | .Logs | .Stat | .Users | .Groups | .Codes | .Me | .Sessions | .Orders | .Quote(_) | .Usage | .Models | .Vendors | .Options | .Uptime | .PageText => true,
         _ => false,
     }
 }
@@ -235,11 +242,109 @@ priv fn visit(mut s: State, to: Route, mut cmds: web.Cmds<Msg>) {
     s.sheet = .None
     s.dialog = .None
     s.nav_open = false
+    s.key_chat = false
+    if is_chat(next) { s.side_chat = true }
     s.auth_error = ""
     s.agree = false
     s.show_password = false
     cmds.set_title(s.site.system_name)
     if s.auth == Auth.In || s.route == Route.Rankings || is_square(s.route) || is_text_page(s.route) { load(mut s, mut cmds) }
+}
+
+pub fn is_chat(r: Route) -> bool { r == Route.ChatJump || r is .Chat(_) }
+
+/// The preset the open chat page is about.
+pub fn State.open_preset(s: State) -> Option<Preset> {
+    match s.route {
+        .Chat(n) => s.preset(n),
+        .ChatJump => {
+            for p in s.site.chat_presets { if link_kind(p.url) == LinkKind.Web { return .Some(p.clone()) } }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// Works out the address of the open chat page, asking for a key when its preset needs one.
+priv fn load_chat(mut s: State, mut cmds: web.Cmds<Msg>) {
+    s.chat_src = ""
+    s.chat_why = ""
+    if s.auth != Auth.In || s.site.version.is_empty() { return }
+    let .Some(p) = s.open_preset() else {
+        if s.route == Route.ChatJump && !s.site.chat_presets.is_empty() { toast(mut s, false, "No available Web chat links", mut cmds) }
+        return
+    }
+    if link_kind(p.url) != LinkKind.Web { return }
+    if s.route == Route.ChatJump || needs_key(p.url) { first_key(mut s, .Page, mut cmds) } else { s.chat_src = chat_url(p.url, s.server(), "") }
+}
+
+priv fn first_key(mut s: State, use_as: KeyUse, mut cmds: web.Cmds<Msg>) {
+    send(mut s, .FirstKey(use_as), "GET", "/api/token/?p=1&page_size=50", "", mut cmds)
+}
+
+/// Says why a key could not be had.
+priv fn no_key(mut s: State, use_as: KeyUse, why: str, mut cmds: web.Cmds<Msg>) {
+    s.chat_wait = 9999
+    if use_as == KeyUse.Page {
+        s.chat_why = why.clone()
+        if s.route != Route.ChatJump { return }
+        go(mut s, .Keys, mut cmds)
+    }
+    toast(mut s, false, why, mut cmds)
+}
+
+/// Opens a preset in its program, or a new tab for a web page.
+priv fn open_preset_link(mut s: State, i: u32, key: str, mut cmds: web.Cmds<Msg>) {
+    let .Some(p) = s.preset(i) else { return }
+    if link_kind(p.url) == LinkKind.Fluent {
+        cmds.port(LINK_OPENER, "{\"fluent\":{\"id\":\"new-api\",\"baseUrl\":${json_text(s.server())},\"apiKey\":${json_text(key)}}}")
+    } else {
+        cmds.port(LINK_OPENER, "{\"url\":${json_text(chat_url(p.url, s.server(), key))}}")
+    }
+}
+
+/// Does what the key of row `id` was fetched for.
+priv fn use_key(mut s: State, id: i64, use_as: KeyUse, key: str, mut cmds: web.Cmds<Msg>) {
+    match use_as {
+        .Copy => {
+            cmds.clipboard_write(key)
+            s.copied = id
+            cmds.timeout(TIMER_COPIED, 2000)
+            toast(mut s, true, "Copied to clipboard", mut cmds)
+        }
+        .Info => {
+            cmds.clipboard_write(connection_info(s.server(), key))
+            toast(mut s, true, "Copied", mut cmds)
+        }
+        .Astr => {
+            let name = ""
+            for k in s.keys { if k.id == id { name = k.name.clone() } }
+            let to = astrlink_url(s.server(), s.site.system_name, name, key, s.link_models)
+            if to.is_empty() {
+                toast(mut s, false, "Invalid AstrLink import link. Please contact your administrator.", mut cmds)
+            } else {
+                cmds.port(LINK_OPENER, "{\"url\":${json_text(to)}}")
+            }
+        }
+        .CcSwitch => {
+            s.cc = CcSwitch { key: key.clone() }
+            s.dialog = .CcSwitch
+            s.link_models = []
+            send(mut s, .LinkModels, "GET", "/api/user/models", "", mut cmds)
+            cmds.focus_sel("[role=dialog]")
+        }
+        .Preset(i) => open_preset_link(mut s, i, key, mut cmds),
+        .Side(i) => {
+            s.chat_wait = 9999
+            s.nav_open = false
+            open_preset_link(mut s, i, key, mut cmds)
+        }
+        .Page => {
+            let .Some(p) = s.open_preset() else { return }
+            s.chat_src = chat_url(p.url, s.server(), key)
+            if s.route == Route.ChatJump { cmds.port(LINK_OPENER, "{\"go\":${json_text(s.chat_src)}}") }
+        }
+    }
 }
 
 /// Whether the visitor still has to agree to the legal texts, and says so.
@@ -293,6 +398,7 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
             s.rank_ready = false
             send(mut s, .Ranks, "GET", "/api/rankings?period=${RANK_PERIODS[s.rank_period.to_u64()].0}", "", mut cmds)
         }
+        .Chat(_) | .ChatJump => load_chat(mut s, mut cmds),
         .Square | .SquareModel => {
             send(mut s, .Catalog, "GET", "/api/pricing", "", mut cmds)
             send(mut s, .HealthAll, "GET", "/api/perf-metrics/summary?hours=24", "", mut cmds)
@@ -511,6 +617,9 @@ priv fn chat_news(mut s: State, name: str, data: str, mut cmds: web.Cmds<Msg>) -
     let ms = std.num.parse_i64(data[0..cut]) ?? 0
     let rest = if cut < data.len() { data[cut + 1..data.len()].clone() } else { "" }
     match name {
+        "fluent" => {
+            if data == "sent" { toast(mut s, true, "Sent the API key to FluentRead.", mut cmds) } else { toast(mut s, false, "FluentRead extension not detected. Please ensure it is installed and active.", mut cmds) }
+        }
         "open" => {
             for i in 0..s.play.log.len() { if s.play.log[i].at == 0 { s.play.log[i].at = ms } }
             keep_chat(s, mut cmds)
@@ -709,6 +818,8 @@ pub fn State.field_text(s: State, field: Field) -> str {
         .RedeemCode => s.redeem_text.clone(),
         .TopupAmount => s.wallet.amount.clone(),
         .TransferAmount => s.transfer.clone(),
+        .CcName => s.cc.name.clone(),
+        .CcModel(i) => s.cc.model(i),
         .OrderSearch => s.wallet.word.clone(),
         .OldPassword => s.old_password.clone(),
         .DashFromDay => s.dash_form.from_day.clone(),
@@ -763,6 +874,15 @@ priv fn typed(mut s: State, field: Field, move text: str, mut cmds: web.Cmds<Msg
         }
         .RedeemCode => s.redeem_text = text,
         .TransferAmount => s.transfer = text,
+        .CcName => s.cc.name = text,
+        .CcModel(i) => {
+            s.cc.set_model(i, text)
+            if s.menu != Menu.CcModel(i) {
+                s.menu = .CcModel(i)
+                s.anchor = Anchor {}
+                cmds.measure(MEASURE_ID, menu_selector(s.menu, s.mobile))
+            }
+        }
         .TopupAmount => {
             s.wallet.amount = text
             s.wallet.preset = 0
@@ -1438,6 +1558,8 @@ priv fn menu_selector(m: Menu, s_mobile: bool) -> str {
         .SquareHead => "#menu-square-head",
         .PageSize => "#menu-page-size",
         .KeyRow(id) => "#menu-key-$id",
+        .SideChat => "#menu-side-chat",
+        .CcModel(i) => "#menu-cc-$i",
         .KeyStatus => "#menu-key-status",
         .ChannelRow(id) => "#menu-channel-$id",
         .ChannelStatus => "#menu-channel-status",
@@ -1607,6 +1729,7 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             toast(mut s, true, "Copied to clipboard", mut cmds)
         },
         .OpenMenu(m) => {
+            s.key_chat = false
             if s.menu == m {
                 s.menu = .None
             } else {
@@ -1784,7 +1907,56 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
         }
         .KeyCopy(id) => {
             s.menu = .None
-            send(mut s, .Secret(id), "POST", "/api/token/$id/key", "", mut cmds)
+            send(mut s, .Secret(id, .Copy), "POST", "/api/token/$id/key", "", mut cmds)
+        }
+        .KeyFor(id, use_as) => {
+            s.menu = .None
+            if use_as == KeyUse.Astr {
+                s.link_models = []
+                let group = s.user.group.clone()
+                for k in s.keys {
+                    if k.id != id { continue }
+                    if k.model_limits_enabled { s.link_models = words(k.model_limits) }
+                    if !k.group.is_empty() { group = k.group.clone() }
+                }
+                if s.link_models.is_empty() {
+                    send(mut s, .AstrModels(id), "GET", "/api/user/models?group=${web.percent_encode(group)}", "", mut cmds)
+                    return true
+                }
+            }
+            send(mut s, .Secret(id, use_as), "POST", "/api/token/$id/key", "", mut cmds)
+        }
+        .ToggleSideChat => s.side_chat = !s.side_chat,
+        .ToggleKeyChat => s.key_chat = !s.key_chat,
+        .SideChat(i) => {
+            let .Some(p) = s.preset(i) else { return false }
+            s.menu = .None
+            if !needs_key(p.url) {
+                s.nav_open = false
+                open_preset_link(mut s, i, "", mut cmds)
+            } else if s.chat_wait == 9999 {
+                s.chat_wait = i
+                first_key(mut s, .Side(i), mut cmds)
+            } else {
+                toast(mut s, true, "Preparing your chat link, please try again in a moment.", mut cmds)
+            }
+        }
+        .CcApp(i) => {
+            s.menu = .None
+            s.cc = CcSwitch { app: i, name: "My ${CC_APPS[i.to_u64()].1}", key: s.cc.key.clone() }
+        }
+        .CcModel(i, at) => {
+            s.menu = .None
+            s.cc.set_model(i, s.link_models[at])
+        }
+        .CcOpen => {
+            if s.cc.model(0).trim().is_empty() {
+                toast(mut s, false, "Please select a primary model", mut cmds)
+                return true
+            }
+            cmds.port(LINK_OPENER, "{\"url\":${json_text(s.cc.url(s.server()))}}")
+            s.dialog = .None
+            s.cc = CcSwitch {}
         }
         .PickProvider(kind) => {
             // Changing the provider of an open form keeps the rest of it.
@@ -1844,6 +2016,7 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                 return true
             }
             forget_passwords(mut s)
+            s.cc = CcSwitch {}
             s.dialog = .None
             s.busy = false
         }
@@ -1851,6 +2024,7 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             if s.busy { return false }
             s.busy = true
             match s.dialog {
+                .CcSwitch => {},
                 .ClearChat => {
                     s.play.log.clear()
                     s.play.editing = 0
@@ -2591,16 +2765,29 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
                 load(mut s, mut cmds)
             }
         }
-        .Secret(id) => {
+        .Secret(id, use_as) => {
             let got = (std.json.decode<SecretReply>(body) ?? SecretReply {}).data
-            if got is .Some(secret) {
-                cmds.clipboard_write("sk-${secret.key}")
-                s.copied = id
-                cmds.timeout(TIMER_COPIED, 2000)
-                toast(mut s, true, "Copied to clipboard", mut cmds)
-            } else {
-                toast(mut s, false, r.message, mut cmds)
+            if got is .Some(secret) { use_key(mut s, id, use_as, "sk-${secret.key}", mut cmds) } else { no_key(mut s, use_as, r.message, mut cmds) }
+        }
+        .FirstKey(use_as) => {
+            if use_as == KeyUse.Page && !is_chat(s.route) { return }
+            let got = std.json.decode<KeysReply>(body) ?? KeysReply {}
+            let .Some(page) = got.data else {
+                no_key(mut s, use_as, "Failed to load API keys", mut cmds)
+                return
             }
+            for k in page.items {
+                if k.status == 1 {
+                    send(mut s, .Secret(k.id, use_as), "POST", "/api/token/${k.id}/key", "", mut cmds)
+                    return
+                }
+            }
+            no_key(mut s, use_as, "No enabled API keys found. Create or enable one first.", mut cmds)
+        }
+        .LinkModels => s.link_models = (std.json.decode<TextsReply>(body) ?? TextsReply {}).data.clone(),
+        .AstrModels(id) => {
+            s.link_models = (std.json.decode<TextsReply>(body) ?? TextsReply {}).data.clone()
+            send(mut s, .Secret(id, .Astr), "POST", "/api/token/$id/key", "", mut cmds)
         }
         .DropKey => {
             let ok = worked(mut s, r, "API Key deleted successfully", mut cmds)
@@ -2650,6 +2837,7 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
             s.site = (std.json.decode<SiteReply>(body) ?? SiteReply {}).data.clone()
             if first && s.site.default_collapse_sidebar { s.collapsed = true }
             cmds.set_title(s.site.system_name)
+            if first && is_chat(s.route) { load_chat(mut s, mut cmds) }
         }
         .Notice => s.notice = (std.json.decode<TextReply>(body) ?? TextReply {}).data.clone(),
         .Options => {

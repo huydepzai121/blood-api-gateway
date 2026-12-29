@@ -506,11 +506,27 @@ pub fn draw_key_menu(s: State, id: i64, mut v: web.View<Msg>) {
             v.attr("data-side", "bottom")
             v.attr("data-slot", "dropdown-menu-content")
             menu_item(.KeyCopy(id), "Copy Key", "copy", MENU_ITEM, mut v)
-            menu_item(.Unavailable, "Copy Connection Info", "link", MENU_ITEM, mut v)
+            menu_item(.KeyFor(id, .Info), "Copy Connection Info", "link", MENU_ITEM, mut v)
             menu_line(mut v)
-            menu_item(.Unavailable, "AstrLink", "external-link", MENU_ITEM, mut v)
-            menu_item(.Unavailable, "CC Switch", "arrow-right-left", MENU_ITEM, mut v)
-            menu_item(.Unavailable, "Chat", "caret-right", MENU_ITEM, mut v)
+            menu_item(.KeyFor(id, .Astr), "AstrLink", "external-link", MENU_ITEM, mut v)
+            menu_item(.KeyFor(id, .CcSwitch), "CC Switch", "arrow-right-left", MENU_ITEM, mut v)
+            if !s.site.chat_presets.is_empty() {
+                v.div { v =>
+                    v.class(MENU_ITEM)
+                    v.attr("role", "menuitem")
+                    v.attr("tabindex", "-1")
+                    v.attr("aria-haspopup", "menu")
+                    v.attr("aria-expanded", if s.key_chat { "true" } else { "false" })
+                    v.attr("data-slot", "dropdown-menu-sub-trigger")
+                    if s.key_chat { v.attr("data-open", "") }
+                    v.on_click(.ToggleKeyChat)
+                    v.text("Chat")
+                    icon(mut v, "caret-right", "24", "ml-auto")
+                }
+                if s.key_chat {
+                    draw_key_chats(s, id, mut v)
+                }
+            }
             menu_line(mut v)
             menu_item(.AskDelete(.DeleteKey(id)), "Delete", "trash2", MENU_DANGER, mut v)
         }

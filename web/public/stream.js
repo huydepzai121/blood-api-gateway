@@ -69,6 +69,23 @@
     },
   };
 
+  // Port message: {url} opens a link to another program or page in a new tab, {go} opens a page here, and
+  // {fluent} hands a key to the FluentRead extension, answered with fluent "sent" or "missing".
+  hooks.open = {
+    onPort(_el, message, ctx) {
+      const { url, go, fluent } = JSON.parse(message);
+      if (fluent) {
+        const box = document.getElementById("fluent-new-api-container");
+        box?.dispatchEvent(new CustomEvent("fluent:prefill", { detail: fluent }));
+        ctx.push("fluent", box ? "sent" : "missing");
+      } else if (go) {
+        if (/^https?:\/\//i.test(go)) location.href = go;
+      } else if (/^[a-z][a-z0-9+.-]*:/i.test(url.trim()) && !/^(javascript|data|vbscript|blob|file):/i.test(url.trim())) {
+        window.open(url, "_blank", "noopener");
+      }
+    },
+  };
+
   // Port message: the server's answer {url, data}. Posts the signed order to the payment gateway, in a new
   // tab where the browser allows that after a request (Safari does not).
   // Shows someone's own HTML (`data-page`) in a frame that may not run scripts.

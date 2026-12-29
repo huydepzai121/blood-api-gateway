@@ -22,6 +22,9 @@ pub struct Faq { pub question: str = "", pub answer: str = "" }
 
 /// What the gateway tells anyone about itself.
 @derive(std.Json)
+pub struct Preset { pub name: str = "", pub url: str = "" }
+
+@derive(std.Json)
 pub struct Site {
     pub system_name: str = "New API"
     pub version: str = ""
@@ -41,6 +44,7 @@ pub struct Site {
     pub server_address: str = ""
     pub default_collapse_sidebar: bool = false
     pub hidden: Vec<str> = []
+    pub chat_presets: Vec<Preset> = []
     pub announcements: Vec<Announcement> = []
     pub api_info: Vec<ApiInfo> = []
     pub faq: Vec<Faq> = []

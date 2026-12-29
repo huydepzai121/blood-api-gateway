@@ -68,6 +68,7 @@ priv fn draw_shell(s: State, mut v: web.View<Msg>) {
                             .Users => draw_users(s, mut v),
                             .Codes => draw_codes(s, mut v),
                             .Playground => draw_play(s, mut v),
+                            .Chat(_) | .ChatJump => draw_chat_page(s, mut v),
                             .Wallet => draw_wallet(s, mut v),
                             .Profile => draw_profile(s, mut v),
                             .Security => draw_security(s, mut v),
@@ -78,6 +79,11 @@ priv fn draw_shell(s: State, mut v: web.View<Msg>) {
                 }
             }
         }
+    }
+    v.span { v =>
+        v.attr("id", LINK_OPENER)
+        v.attr("hidden", "")
+        v.attr("data-bw-hook", "open")
     }
     draw_layers(s, mut v)
 }
@@ -118,6 +124,7 @@ pub fn draw_layers(s: State, mut v: web.View<Msg>) {
         .PayConfirm => draw_pay_confirm(s, mut v),
         .Orders => draw_orders(s, mut v),
         .Transfer => draw_transfer(s, mut v),
+        .CcSwitch => draw_cc_switch(s, mut v),
         .DashFilter => draw_dash_filter(s, mut v),
         .DashPrefs => draw_dash_prefs(s, mut v),
     }
@@ -131,6 +138,8 @@ pub fn draw_layers(s: State, mut v: web.View<Msg>) {
             .SquareHead => draw_square_head(s, mut v),
             .OrdersSize => draw_order_sizes(s, mut v),
             .PageSize => draw_page_sizes(s, mut v),
+            .SideChat => draw_side_chats(s, mut v),
+            .CcModel(i) => draw_cc_models(s, i, mut v),
             .KeyRow(id) => draw_key_menu(s, id, mut v),
             .KeyStatus => draw_key_statuses(s, mut v),
             .ChannelRow(id) => draw_channel_menu(s, id, mut v),
@@ -441,24 +450,15 @@ priv fn draw_nav_group(s: State, group: str, mut v: web.View<Msg>) {
 priv fn draw_nav_item(s: State, item: NavItem, mut v: web.View<Msg>) {
     let to = route_of(item.path)
     let on = to == s.route
-    v.li { v =>
-        v.class("group/menu-item relative")
-        v.attr("data-slot", "sidebar-menu-item")
-        v.attr("data-sidebar", "menu-item")
-        if item.path == "/chat" {
-            v.button { v =>
-                v.class(SIDE_CHAT)
-                v.attr("type", "button")
-                v.attr("data-slot", "collapsible-trigger")
-                v.attr("data-sidebar", "menu-button")
-                v.attr("data-size", "default")
-                v.attr("aria-expanded", "false")
-                v.on_click(.Unavailable)
-                icon(mut v, item.icon, "24", "shrink-0")
-                leaf(mut v, "span", "min-w-0 flex-1 truncate", item.label)
-                icon(mut v, "chevron-right", "24", "ms-auto size-4 shrink-0 transition-transform duration-200 group-data-[panel-open]/collapsible-trigger:rotate-90")
-            }
-        } else {
+    if item.path == "/chat" {
+        if s.has_side_chat() {
+            draw_side_chat(s, item, mut v)
+        }
+    } else {
+        v.li { v =>
+            v.class("group/menu-item relative")
+            v.attr("data-slot", "sidebar-menu-item")
+            v.attr("data-sidebar", "menu-item")
             v.a(item.path) { v =>
                 v.class(if on { SIDE_LINK_ON } else { SIDE_LINK })
                 v.attr("data-slot", "sidebar-menu-button")

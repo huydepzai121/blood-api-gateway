@@ -70,8 +70,12 @@ pub const SECTIONS: [Section; 39] = [
 ]
 
 /// Settings the gateway or the console acts on. The others are kept, and used by nothing yet.
-pub const WORKING: [str; 79] = [
+pub const WORKING: [str; 83] = [
     "SystemName",
+    "list.chats",
+    "Footer",
+    "HomePageContent",
+    "DemoSiteEnabled",
     "Logo",
     "Notice",
     "ServerAddress",
