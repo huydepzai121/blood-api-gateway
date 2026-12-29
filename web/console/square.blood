@@ -102,9 +102,9 @@ pub fn draw_text_page(s: State, mut v: web.View<Msg>) {
                         leaf(mut v, "h1", "text-3xl font-semibold tracking-tight", title)
                     }
                     v.div { v =>
-                        v.class("legal-text $LEGAL_PROSE")
+                        v.class(LEGAL_PROSE)
                         v.attr("translate", "no")
-                        draw_markdown(s.page_text, 0, mut v)
+                        draw_rich(s.page_text, false, mut v)
                     }
                 }
             }
@@ -231,12 +231,12 @@ priv fn public_header(s: State, mut v: web.View<Msg>) {
                         v.attr("aria-label", "Notifications")
                         v.on_click(.OpenMenu(.Bell))
                         icon(mut v, "bell", "24", "size-[1.2rem]")
-                        if !s.news().is_empty() && s.news() != s.seen {
+                        if s.unread() > 0 {
                             v.span { v =>
                                 v.class(BELL_COUNT)
                                 v.attr("data-slot", "badge")
                                 v.attr("data-variant", "destructive")
-                                v.text("${s.site.announcements.len() + if s.notice.trim().is_empty() { 0 } else { 1 }}")
+                                v.text(if s.unread() > 99 { "99+" } else { "${s.unread()}" })
                             }
                         }
                     }

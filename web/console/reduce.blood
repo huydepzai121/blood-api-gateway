@@ -15,6 +15,7 @@ priv const TIMER_COPIED: u32 = 8
 priv const SUB_RESIZE: u32 = 9
 priv const STORE_PREFS: u32 = 10
 priv const STORE_SEEN: u32 = 11
+priv const STORE_SEEN_NEWS: u32 = 31
 priv const STORE_CHAT: u32 = 13
 priv const STORE_CHOICE: u32 = 14
 priv const CHAT_KEY: str = "playground_messages"
@@ -44,7 +45,8 @@ priv const LANG_KEY: str = "i18nextLng"
 priv const FETCH_TEXTS: u32 = 900_000_000
 
 /// Name the dashboard preferences are kept under in the browser.
-priv const SEEN_KEY: str = "notices_seen"
+priv const SEEN_KEY: str = "notice_seen"
+priv const SEEN_NEWS_KEY: str = "announcements_seen"
 priv const PREFS_KEY: str = "dashboard_models_chart_preferences"
 
 /// Toast timers and calls count up from these, so an old one is never taken for a new one.
@@ -292,6 +294,7 @@ pub fn init(mut s: State, mut cmds: web.Cmds<Msg>) {
     if s.lang != "en" { fetch_texts(s, mut cmds) }
     cmds.set_title("New API")
     cmds.storage_get(STORE_SEEN, SEEN_KEY)
+    cmds.storage_get(STORE_SEEN_NEWS, SEEN_NEWS_KEY)
     send(mut s, .Site, "GET", "/api/status", "", mut cmds)
     if s.door.linking {
         // The page that opened this window does the rest.
@@ -1534,6 +1537,11 @@ priv fn signed_in(mut s: State, move got: Session, mut cmds: web.Cmds<Msg>) {
     send(mut s, .Notice, "GET", "/api/notice", "", mut cmds)
 }
 
+priv fn read_news(mut s: State, mut cmds: web.Cmds<Msg>) {
+    s.seen_news = s.news()
+    cmds.storage_set(SEEN_NEWS_KEY, s.seen_news)
+}
+
 priv fn signed_out(mut s: State, mut cmds: web.Cmds<Msg>) {
     let here = s.route
     let phone = s.mobile
@@ -1542,6 +1550,7 @@ priv fn signed_out(mut s: State, mut cmds: web.Cmds<Msg>) {
     let last = s.last_call
     let site = s.site.clone()
     let seen = s.seen.clone()
+    let seen_news = s.seen_news.clone()
     let origin = s.origin.clone()
     let now = s.now
     let tz = s.tz_min
@@ -1552,7 +1561,7 @@ priv fn signed_out(mut s: State, mut cmds: web.Cmds<Msg>) {
     let texts = s.texts.clone()
     let came_by = s.came_by.clone()
     let door = s.door.clone()
-    s = State { door, came_by, demo_still: s.demo_still, rank_period: s.rank_period, theme, device_dark, square, lang, texts, route: here, auth: .Out, mobile: phone, narrow: thin, last_call: last, now, tz_min: tz, origin, site, seen }
+    s = State { door, came_by, demo_still: s.demo_still, rank_period: s.rank_period, theme, device_dark, square, lang, texts, route: here, auth: .Out, mobile: phone, narrow: thin, last_call: last, now, tz_min: tz, origin, site, seen, seen_news }
     s.toast.id = toast_id
     visit(mut s, here, mut cmds)
     cmds.replace_state(s.path())
@@ -2917,8 +2926,9 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                     s.dates_until = date_field(s, until)
                 }
                 if m == Menu.Bell {
-                    s.seen = s.news()
+                    s.seen = s.notice.trim().clone()
                     cmds.storage_set(SEEN_KEY, s.seen)
+                    if s.bell_tab == 1 { read_news(mut s, mut cmds) }
                 }
             }
         }
@@ -3339,7 +3349,7 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             if s.busy { return false }
             s.busy = true
             match s.dialog {
-                .CcSwitch | .HumanCheck | .AuditEntry(_) | .AuditFilters | .LogDetails(_) | .ExportLogs | .RateSet | .Rate => {},
+                .CcSwitch | .HumanCheck | .AuditEntry(_) | .AuditFilters | .LogDetails(_) | .News(_) | .ExportLogs | .RateSet | .Rate => {},
                 .ClearChat => {
                     s.play.log.clear()
                     s.play.editing = 0
@@ -3889,7 +3899,10 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             s.busy = true
             send(mut s, .ConfirmTerms, "POST", "/api/option/payment_compliance", "{\"confirmed\":true}", mut cmds)
         }
-        .BellTab(n) => s.bell_tab = n,
+        .BellTab(n) => {
+            s.bell_tab = n
+            if n == 1 { read_news(mut s, mut cmds) }
+        }
         .ToggleFaq(i) => s.open_faq = if s.open_faq == i.to_i64() { -1 } else { i.to_i64() },
         .CopyUrl(i) => {
             cmds.clipboard_write(s.site.api_info[i].url)
@@ -4043,6 +4056,7 @@ pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool 
         .Storage(STORE_CHOICE, text) => s.play.read_choice(text),
         .Port(news) => return chat_news(mut s, news.event, news.data, mut cmds),
         .Storage(STORE_SEEN, text) => s.seen = text.clone(),
+        .Storage(STORE_SEEN_NEWS, text) => s.seen_news = text.clone(),
         .Storage(STORE_PREFS, text) => read_prefs(mut s, text),
         .Measure(MEASURE_ID, r) => {
             s.anchor = Anchor {

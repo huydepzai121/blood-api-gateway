@@ -1273,7 +1273,7 @@ priv fn settings_group(s: State, g: u32, now: u32, mut v: web.View<Msg>) {
 pub fn draw_bell(s: State, mut v: web.View<Msg>) {
     v.div { v =>
         v.class("isolate z-50")
-        v.attr("style", s.popup_style(true, false))
+        v.attr("style", s.popup_style(true, false).replace("top: ${s.anchor.bottom + 4}px", "top: ${s.anchor.bottom + 8}px").replace("right: calc(100vw - ${s.anchor.right}px)", "right: min(calc(100vw - ${s.anchor.right}px), calc(100vw - 5px - min(26rem, 100vw - 1rem)))"))
         v.div { v =>
             v.class(BELL_POPUP)
             v.attr("id", "bell")
@@ -1336,21 +1336,52 @@ pub fn draw_bell(s: State, mut v: web.View<Msg>) {
                             if s.notice.trim().is_empty() {
                                 bell_empty("No announcements at this time", mut v)
                             } else {
-                                leaf(mut v, "div", "text-sm leading-6 break-words whitespace-pre-wrap", s.notice)
+                                v.div { v =>
+                                    v.class(PROSE)
+                                    v.attr("translate", "no")
+                                    draw_rich(s.notice.trim(), true, mut v)
+                                }
                             }
                         } else if s.site.announcements.is_empty() {
                             bell_empty("No system announcements", mut v)
                         } else {
-                            for a in s.site.announcements {
-                                box(mut v, "py-3") { v =>
-                                    box(mut v, "flex items-start gap-3") { v =>
-                                        leaf(mut v, "span", "mt-1.5 inline-block size-2 shrink-0 rounded-full ${kind_colour(a.kind)}", "")
-                                        box(mut v, "flex min-w-0 flex-1 flex-col gap-2") { v =>
-                                            leaf(mut v, "div", "text-sm", a.content)
-                                            if !a.extra.is_empty() {
-                                                leaf(mut v, "div", "text-muted-foreground text-xs", a.extra)
+                            let last = s.site.announcements.len()
+                            box(mut v, "flex flex-col") { v =>
+                                for i in 0..last {
+                                    let a = s.site.announcements[i]
+                                    box(mut v, "py-3") { v =>
+                                        box(mut v, "flex items-start gap-3") { v =>
+                                            leaf(mut v, "span", "mt-1.5 inline-block size-2 shrink-0 rounded-full ${kind_colour(a.kind)}", "")
+                                            box(mut v, "flex min-w-0 flex-1 flex-col gap-2") { v =>
+                                                box(mut v, "text-sm") { v =>
+                                                    v.div { v =>
+                                                        v.class(PROSE)
+                                                        v.attr("translate", "no")
+                                                        draw_rich(a.content, true, mut v)
+                                                    }
+                                                }
+                                                if !a.extra.is_empty() {
+                                                    box(mut v, "text-muted-foreground text-xs") { v =>
+                                                        v.div { v =>
+                                                            v.class(PROSE)
+                                                            v.attr("translate", "no")
+                                                            draw_rich(a.extra, true, mut v)
+                                                        }
+                                                    }
+                                                }
+                                                if !a.when.is_empty() {
+                                                    leaf(mut v, "div", "text-muted-foreground text-xs", s.news_time(a.when))
+                                                }
                                             }
-                                            leaf(mut v, "div", "text-muted-foreground text-xs", when_text(a.when))
+                                        }
+                                    }
+                                    if i + 1 < last {
+                                        v.div { v =>
+                                            v.class("bg-border shrink-0 data-horizontal:h-px data-horizontal:w-full")
+                                            if true { v.attr("data-horizontal", "") }
+                                            v.attr("data-orientation", "horizontal")
+                                            v.attr("role", "separator")
+                                            v.attr("data-slot", "separator")
                                         }
                                     }
                                 }

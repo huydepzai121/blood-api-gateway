@@ -120,9 +120,9 @@ pub fn draw_home(s: State, mut v: web.View<Msg>) {
                 v.class("container px-4 py-6 pt-20 md:px-4")
                 box(mut v, "mx-auto max-w-6xl px-4 py-8") { v =>
                     v.div { v =>
-                        v.class("legal-text $LEGAL_PROSE")
+                        v.class(LEGAL_PROSE)
                         v.attr("translate", "no")
-                        draw_markdown(s.page_text, 0, mut v)
+                        draw_rich(s.page_text, false, mut v)
                     }
                 }
             }

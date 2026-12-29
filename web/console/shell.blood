@@ -150,6 +150,7 @@ pub fn draw_layers(s: State, mut v: web.View<Msg>) {
         .DeleteModel(id) => draw_delete_model(s, id, mut v),
         .DeleteVendor(id) => draw_delete_vendor(s, id, mut v),
         .LogDetails(i) => draw_log_details(s, i, mut v),
+        .News(i) => draw_news(s, i, mut v),
         .ExportLogs => draw_export(s, mut v),
         .AuditEntry(i) => draw_audit_entry(s, i, mut v),
         .AuditFilters => draw_audit_drawer(s, mut v),
@@ -344,12 +345,12 @@ priv fn draw_header(s: State, mut v: web.View<Msg>) {
                     v.attr("aria-label", "Notifications")
                     v.on_click(.OpenMenu(.Bell))
                     icon(mut v, "bell", "24", "size-[1.2rem]")
-                    if !s.news().is_empty() && s.news() != s.seen {
+                    if s.unread() > 0 {
                         v.span { v =>
                             v.class(BELL_COUNT)
                             v.attr("data-slot", "badge")
                             v.attr("data-variant", "destructive")
-                            v.text("${s.site.announcements.len() + if s.notice.trim().is_empty() { 0 } else { 1 }}")
+                            v.text(if s.unread() > 99 { "99+" } else { "${s.unread()}" })
                         }
                     }
                 }
@@ -677,9 +678,9 @@ pub fn draw_about(s: State, mut v: web.View<Msg>) {
                 own_html(s.page_text, "About", mut v)
             } else {
                 v.div { v =>
-                    v.class("legal-text $LEGAL_PROSE")
+                    v.class(LEGAL_PROSE)
                     v.attr("translate", "no")
-                    draw_markdown(s.page_text, 0, mut v)
+                    draw_rich(s.page_text, false, mut v)
                 }
             }
         }

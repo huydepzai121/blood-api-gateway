@@ -242,6 +242,8 @@ pub enum Dialog {
     AuditEntry(u64)
     AuditFilters
     LogDetails(u64)
+    /// An announcement on the overview, by its place.
+    News(u64)
     ExportLogs
     PayConfirm
     BindEmail
@@ -1188,6 +1190,8 @@ pub struct State {
     pub notice: str = ""
     /// The notices this browser has shown already.
     pub seen: str = ""
+    /// The announcements already read, one a line.
+    pub seen_news: str = ""
     pub bell_tab: u32 = 0
     pub open_faq: i64 = -1
     /// Lines of the open settings page, with the text of each as edited and as stored.
@@ -1603,9 +1607,16 @@ pub fn State.shows(s: State, item: NavItem) -> bool {
 
 /// What the bell has to tell, as one text; "" for nothing.
 pub fn State.news(s: State) -> str {
-    let out = s.notice.trim().clone()
-    for a in s.site.announcements { out.push("|${a.content}") }
+    let out = ""
+    for a in s.site.announcements { out.push("${json_text("${a.when} ${a.kind} ${a.content}")}\n") }
     out
+}
+
+/// How many announcements, the notice included, wait to be read.
+pub fn State.unread(s: State) -> u64 {
+    let n: u64 = if s.notice.trim().is_empty() || s.notice.trim() == s.seen { 0 } else { 1 }
+    for line in s.news().split("\n") { if !line.is_empty() && !s.seen_news.split("\n").contains(line) { n += 1 } }
+    n
 }
 
 /// The server's address as other programs should use it.

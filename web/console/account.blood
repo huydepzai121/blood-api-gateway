@@ -2534,7 +2534,7 @@ pub fn draw_step_setup(s: State, mut v: web.View<Msg>) {
     }
 }
 
-priv fn dialog_cross(close: Msg, mut v: web.View<Msg>) {
+pub fn dialog_cross(close: Msg, mut v: web.View<Msg>) {
     v.button { v =>
         v.class(DIALOG_X)
         v.attr("type", "button")
