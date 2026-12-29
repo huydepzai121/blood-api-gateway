@@ -48,6 +48,7 @@ pub fn answer(req: http.Request, path: str, web_dir: str, started: i64, rid: str
         "GET /api/pricing" => return if may_see(req, "nav.pricing") { price_list(current_user(req))? } else { forbidden() },
         "GET /api/perf-metrics/summary" => return if may_see(req, "nav.pricing") { health_summary(query, current_user(req))? } else { forbidden() },
         "GET /api/perf-metrics" => return if may_see(req, "nav.pricing") { health_of(query, current_user(req))? } else { forbidden() },
+        "GET /api/rankings" => return if may_see(req, "nav.rankings") { rankings(query)? } else { forbidden() },
         "GET /api/user/epay/notify" => return payment_news(query)?,
         "POST /api/user/epay/notify" => return payment_news(std.text.from_utf8_lossy(req.body_bytes()))?,
         "POST /api/user/login" => return sign_in(req)?,

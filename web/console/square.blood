@@ -138,7 +138,7 @@ priv fn public_header(s: State, mut v: web.View<Msg>) {
                 box(mut v, "@container/system-brand flex min-w-0 flex-1 items-center gap-1 lg:min-w-36") { v =>
                     v.a("/") { v =>
                         v.class("group flex min-w-0 items-center gap-2.5")
-                        v.on_click(.Go(s.home()))
+                        v.on_click(.Go(.Home))
                         box(mut v, "flex size-7 shrink-0 items-center justify-center transition-all duration-300 group-hover:scale-105") { v =>
                             site_logo(s, mut v)
                         }
@@ -164,9 +164,9 @@ priv fn public_header(s: State, mut v: web.View<Msg>) {
                 box(mut v, "hidden min-w-0 items-center gap-0.5 lg:flex") { v =>
                     if !s.hides("nav.home") {
                         v.a("/") { v =>
-                            v.class(PUB_LINK)
+                            v.class(if s.route == Route.Home { PUB_LINK_ON } else { PUB_LINK })
                             v.attr("title", "Home")
-                            v.on_click(.Go(s.home()))
+                            v.on_click(.Go(.Home))
                             v.text("Home")
                         }
                     }
@@ -188,9 +188,9 @@ priv fn public_header(s: State, mut v: web.View<Msg>) {
                     }
                     if !s.hides("nav.rankings") {
                         v.a("/rankings") { v =>
-                            v.class(PUB_LINK)
+                            v.class(if s.route == Route.Rankings { PUB_LINK_ON } else { PUB_LINK })
                             v.attr("title", "Rankings")
-                            v.on_click(.Unavailable)
+                            v.on_click(.Go(.Rankings))
                             v.text("Rankings")
                         }
                     }
@@ -386,13 +386,13 @@ priv struct PublicLink { path: str, label: str, on: bool, out: bool, msg: Msg }
 priv fn public_links(s: State) -> Vec<PublicLink> {
     let out: Vec<PublicLink> = []
     for (name, path, label, msg) in [
-        ("home", "/", "Home", Msg.Go(s.home())), ("console", "/dashboard", "Console", Msg.Go(s.home())),
-        ("pricing", "/pricing", "Model Square", Msg.Go(.Square)), ("rankings", "/rankings", "Rankings", Msg.Unavailable),
+        ("home", "/", "Home", Msg.Go(.Home)), ("console", "/dashboard", "Console", Msg.Go(s.home())),
+        ("pricing", "/pricing", "Model Square", Msg.Go(.Square)), ("rankings", "/rankings", "Rankings", Msg.Go(.Rankings)),
         ("docs", "", "Docs", Msg.Unavailable), ("about", "/about", "About", Msg.Go(.About)),
     ] {
         if s.hides("nav.$name") { continue }
         let to = if name == "docs" { s.site.docs_link.clone() } else { path.clone() }
-        out.push(PublicLink { path: to, label: label.clone(), on: name == "pricing", out: name == "docs", msg })
+        out.push(PublicLink { path: to, label: label.clone(), on: (name == "pricing" && is_square(s.route)) || (name == "rankings" && s.route == Route.Rankings) || (name == "home" && s.route == Route.Home) || (name == "about" && s.route == Route.About), out: name == "docs", msg })
     }
     out
 }

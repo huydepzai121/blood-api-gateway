@@ -75,6 +75,61 @@
   const show = (el) => { if (el.sandbox?.length && !el.sandbox.contains("allow-scripts") && el.srcdoc !== el.dataset.page) el.srcdoc = el.dataset.page || ""; };
   hooks.page = { mounted: show, updated: show };
 
+  // The home page: parts that appear, and figures that count up, once they are seen.
+  const still = matchMedia("(prefers-reduced-motion: reduce)");
+  const seen = (el, options, then) => {
+    if (still.matches) return then(true);
+    const eye = new IntersectionObserver(([entry]) => { if (entry.isIntersecting) { eye.disconnect(); then(false); } }, options);
+    eye.observe(el);
+  };
+  hooks.reveal = {
+    mounted(el) {
+      seen(el, { threshold: 0.15, rootMargin: "0px 0px -40px 0px" }, () => { el.classList.remove("opacity-0"); el.classList.add("landing-animate-" + el.dataset.show); });
+    },
+  };
+  hooks.count = {
+    mounted(el) {
+      const text = el.firstChild, end = Number(el.dataset.end);
+      if (!still.matches) text.data = "0+";
+      seen(el, { threshold: 0.5 }, (now) => {
+        const began = performance.now();
+        const step = (at) => {
+          const part = now ? 1 : Math.max(0, Math.min((at - began) / 1600, 1));
+          text.data = Math.round((1 - (1 - part) ** 3) * end) + "+";
+          if (part < 1) requestAnimationFrame(step);
+        };
+        step(began);
+      });
+    },
+  };
+
+  // The owner's footer. It is copied piece by piece, and only what is listed here comes along.
+  const TAGS = new Set("A,ABBR,B,BR,CODE,DIV,EM,H1,H2,H3,H4,HR,I,IMG,LI,OL,P,S,SMALL,SPAN,STRONG,SUB,SUP,U,UL".split(","));
+  const copy = (from, to) => {
+    for (const node of from.childNodes) {
+      if (node.nodeType === 3) { to.append(node.data); continue; }
+      if (node.nodeType !== 1 || /^(SCRIPT|STYLE|TEMPLATE|NOSCRIPT|IFRAME|OBJECT|SVG|MATH)$/i.test(node.tagName)) continue;
+      if (!TAGS.has(node.tagName)) { copy(node, to); continue; }
+      const made = document.createElement(node.tagName);
+      for (const name of ["class", "title", "alt", "width", "height"]) if (node.hasAttribute(name)) made.setAttribute(name, node.getAttribute(name));
+      const link = node.getAttribute("href"), picture = node.getAttribute("src");
+      if (node.tagName === "A" && link && /^(https?:|mailto:|\/(?!\/)|#)/i.test(link)) {
+        made.setAttribute("href", link);
+        if (node.getAttribute("target") === "_blank") { made.target = "_blank"; made.rel = "noopener noreferrer"; }
+      }
+      if (node.tagName === "IMG" && picture && /^(https?:|data:image\/|\/(?!\/))/i.test(picture)) made.setAttribute("src", picture);
+      copy(node, made);
+      to.append(made);
+    }
+  };
+  const fill = (el) => {
+    if (el.__page === el.dataset.page) return;
+    el.__page = el.dataset.page;
+    el.replaceChildren();
+    copy(new DOMParser().parseFromString(el.dataset.page || "", "text/html").body, el);
+  };
+  hooks.rich = { mounted: fill, updated: fill };
+
   hooks.pay = {
     onPort(_el, message) {
       const { url, data } = JSON.parse(message);

@@ -170,7 +170,7 @@ pub fn list_settings(query: str) -> http.Response needs { sql.Db } fails { sql.E
     let want = query_value(query, "keys")
     let out: Vec<str> = []
     if want.is_empty() {
-        for o in sql"SELECT key, value FROM options ORDER BY key".query_as<Setting>()? {
+        for o in sql"SELECT key, value FROM options WHERE key NOT LIKE 'kept.%' ORDER BY key".query_as<Setting>()? {
             out.push("{\"key\":${jstr(o.key)},\"value\":${jstr(if is_secret(o.key) { "" } else { o.value })}}")
         }
     } else {

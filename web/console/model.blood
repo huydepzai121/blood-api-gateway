@@ -1,8 +1,16 @@
 /// Everything the console remembers, and the messages that change it.
 namespace console
 
+/// A line of the rankings: a model, a maker, a climber or a dropper.
+@derive(Copy, Eq, Show)
+pub enum RankSpot { Model(u32), Maker(u32), Up(u32), Down(u32) }
+
+pub const RANK_PERIODS: [(str, str); 4] = [("today", "Today"), ("week", "Week"), ("month", "Month"), ("year", "Year")]
+
 @derive(Copy, Eq, Show)
 pub enum Route {
+    Rankings
+    Home
     Playground
     Setup
     SignIn
@@ -339,6 +347,13 @@ pub enum Msg {
     KeepCode(CodeRef)
     Go(Route)
     Unavailable
+    /// Shows this example on the home page and stops the round.
+    ShowDemo(u32)
+    /// Another period of the rankings, by its place in `RANK_PERIODS`.
+    RankPeriod(u32)
+    /// The square with only this maker, a place in the ranking of makers, or of the maker of a ranked or moved model.
+    RankMaker(RankSpot)
+    RankModel(RankSpot)
     ToggleSidebar
     TogglePublicNav
     /// Place of the theme in `THEMES`.
@@ -839,6 +854,18 @@ pub struct State {
     /// Text of the open agreement, policy or about page.
     pub page_text: str = ""
     pub page_ready: bool = false
+    /// The example shown on the home page, whether it is fading, and what the running timer will do:
+    /// 0 nothing, 1 fade to the next, 2 show `demo_next`.
+    pub rank_period: u32 = 1
+    pub ranks: Ranks = Ranks {}
+    pub rank_ready: bool = false
+    pub demo: u32 = 0
+    pub demo_fading: bool = false
+    pub demo_step: u32 = 0
+    pub demo_next: u32 = 0
+    pub demo_still: bool = false
+    pub demo_round: bool = false
+    pub demo_turn: u32 = 0
     pub wallet: Wallet = Wallet {}
     pub redeem_text: str = ""
     pub sessions: Vec<LoginSession> = []
@@ -853,7 +880,10 @@ pub fn State.open(init_state: str) -> State {
     let route = route_of(form.get("path") ?? "/")
     let narrow = form.get("narrow") is .Some(_)
     let square = Square { open: model_in(form.get("path") ?? "/"), word: (form.get("search") ?? "").clone() }
-    State { route, square, paging: first_page(route, narrow), narrow, origin: (form.get("origin") ?? "").clone(), came_by: (form.get("aff") ?? "").clone(), lang: known_lang(form.get("lang") ?? "en") }
+    if form.get("vendor") is .Some(name) { square.pick[BY_MAKER] = name.clone() }
+    let rank_period: u32 = 1
+    for i in 0..RANK_PERIODS.len() { if RANK_PERIODS[i].0 == (form.get("period") ?? "") { rank_period = i.to_u32() } }
+    State { route, square, paging: first_page(route, narrow), narrow, origin: (form.get("origin") ?? "").clone(), came_by: (form.get("aff") ?? "").clone(), lang: known_lang(form.get("lang") ?? "en"), rank_period, demo_still: form.get("still") is .Some(_) }
 }
 
 /// Logs show 100 lines a page, the admin lists 10 on a phone, and other lists 20.
@@ -899,7 +929,8 @@ pub fn route_of(target: str) -> Route {
     let cut = (try target.find("?")).ok() ?? target.len()
     let path = target[0..cut].clone()
     match path {
-        "/" | "/dashboard" | "/dashboard/overview" => return .Overview,
+        "/" => return .Home,
+        "/dashboard" | "/dashboard/overview" => return .Overview,
         "/dashboard/models" => return .Dash,
         "/dashboard/users" => return .DashUsers,
         "/setup" => return .Setup,
@@ -919,6 +950,7 @@ pub fn route_of(target: str) -> Route {
         "/profile" => return .Profile,
         "/security" => return .Security,
         "/about" => return .About,
+        "/rankings" => return .Rankings,
         "/user-agreement" => return .Agreement,
         "/privacy-policy" => return .Privacy,
         "/pricing" => return .Square,
@@ -938,6 +970,8 @@ pub fn route_path(r: Route) -> str {
         .Setup => "/setup",
         .SignIn => "/sign-in",
         .SignUp => "/sign-up",
+        .Home => "/",
+        .Rankings => "/rankings",
         .Overview => "/dashboard/overview",
         .Dash => "/dashboard/models",
         .DashUsers => "/dashboard/users",
@@ -970,13 +1004,13 @@ pub fn model_in(target: str) -> str {
 }
 
 /// Public pages whose text comes from the settings.
-pub fn is_text_page(r: Route) -> bool { r == Route.About || r == Route.Agreement || r == Route.Privacy }
+pub fn is_text_page(r: Route) -> bool { r == Route.Home || r == Route.About || r == Route.Agreement || r == Route.Privacy }
 
 pub fn is_square(r: Route) -> bool { r == Route.Square || r == Route.SquareModel }
 
 /// The address of the open page, with the open model when it is about one.
 pub fn State.path(s: State) -> str {
-    if s.route == Route.SquareModel { "/pricing/${web.percent_encode(s.square.open)}" } else { route_path(s.route) }
+    if s.route == Route.SquareModel { "/pricing/${web.percent_encode(s.square.open)}" } else if s.route == Route.Rankings && s.rank_period != 1 { "/rankings?period=${RANK_PERIODS[s.rank_period.to_u64()].0}" } else { route_path(s.route) }
 }
 
 pub const THEMES: [(str, str); 3] = [("light", "Light"), ("dark", "Dark"), ("system", "System")]
@@ -986,6 +1020,8 @@ pub fn route_title(r: Route) -> str {
         .Setup => "Setup",
         .SignIn => "Sign in",
         .SignUp => "Create an account",
+        .Home => "Home",
+        .Rankings => "Rankings",
         .Overview => "Overview",
         .Dash => "Model Call Analytics",
         .DashUsers => "User Analytics",
@@ -1013,7 +1049,7 @@ pub fn route_title(r: Route) -> str {
 
 pub fn is_public(r: Route) -> bool {
     match r {
-        .Setup | .SignIn | .SignUp | .About | .Agreement | .Privacy | .Square | .SquareModel => true,
+        .Home | .Rankings | .Setup | .SignIn | .SignUp | .About | .Agreement | .Privacy | .Square | .SquareModel => true,
         _ => false,
     }
 }

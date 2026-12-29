@@ -9,3 +9,5 @@
 /* Legal texts and the about page keep the line height of their container. */
 .legal-text li { line-height: inherit; }
 .legal-text a { text-underline-offset: auto; }
+
+.thin-icon{stroke-width:1.5}

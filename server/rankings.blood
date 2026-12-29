@@ -1,0 +1,219 @@
+/// `GET /api/rankings`: the most used models and makers, from the usage log.
+namespace server
+
+priv const RANK_FRESH: i64 = 300
+priv const RANK_DAY: i64 = 86_400
+priv const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+@derive(sql.Row)
+priv struct UsedModel { model_name: str, tokens: i64 }
+
+@derive(sql.Row)
+priv struct UsedBucket { model_name: str, bucket: i64, tokens: i64 }
+
+@derive(sql.Row)
+priv struct ServedModels { models: str }
+
+/// Who makes a model, with their icon.
+priv struct Maker { model: str, name: str, icon: str }
+
+/// A maker or a model with what it used now and in the period before.
+priv struct RankLine { name: str, icon: str, now: i64, before: i64, count: i64, best: str, best_used: i64 }
+
+/// Makers of every model that a working channel serves.
+priv fn makers_of_served() -> Vec<Maker> needs { sql.Db } fails { sql.Error } {
+    let catalogue = all_models()?
+    let own = sql"SELECT ${sql.unsafe_raw(VENDOR_COLUMNS)} FROM vendors ORDER BY id".query_as<Vendor>()?
+    let out: Vec<Maker> = []
+    for row in sql"SELECT models FROM channels WHERE status = 1".query_as<ServedModels>()? {
+        for part in row.models.split(",") {
+            let name = part.trim().clone()
+            let known = name.is_empty()
+            for m in out { if m.model == name { known = true } }
+            if known { continue }
+            let one = Maker { model: name.clone(), name: "", icon: "" }
+            if entry_for(catalogue, name) is .Some(i) {
+                if catalogue[i].status != 1 { continue }
+                for v in own { if v.id == catalogue[i].vendor_id { one = Maker { model: name.clone(), name: v.name.clone(), icon: v.icon.clone() } } }
+            } else {
+                let low = std.text.ascii_lower_str(name)
+                for i in 0..MAKERS.len() {
+                    if one.name.is_empty() && low.contains(MAKERS[i].0) { one = Maker { model: name.clone(), name: MAKERS[i].1.clone(), icon: MAKERS[i].2.clone() } }
+                }
+                for v in own { if v.name == one.name { one.icon = v.icon.clone() } }
+            }
+            out.push(one)
+        }
+    }
+    out
+}
+
+priv fn maker_named(all: [Maker], model: str) -> (str, str) {
+    for m in all { if m.model == model && !m.name.is_empty() { return (m.name.clone(), m.icon.clone()) } }
+    ("Unknown", "")
+}
+
+priv fn used_between(from: i64, to: i64) -> Vec<UsedModel> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT model_name, sum(prompt_tokens + completion_tokens) AS tokens FROM logs WHERE type = $LOG_CONSUME AND model_name <> '' AND created_at >= $from AND created_at <= $to GROUP BY model_name HAVING sum(prompt_tokens + completion_tokens) > 0 ORDER BY 2 DESC, 1".query_as<UsedModel>()?
+}
+
+priv fn four_places(x: f64) -> f64 { std.f64.round(x * 10000.0) / 10000.0 }
+
+priv fn share_of(part: i64, whole: i64) -> f64 { if part <= 0 || whole <= 0 { 0.0 } else { four_places(part.to_f64() / whole.to_f64()) } }
+
+priv fn growth(now: i64, before: i64) -> f64 {
+    if before > 0 { four_places((now - before).to_f64() / before.to_f64() * 100.0) } else if now > 0 { 100.0 } else { 0.0 }
+}
+
+/// How a point in time is written under a chart.
+priv fn bucket_label(at: i64, hours: bool) -> str {
+    let t = std.time.utc(std.time.Timestamp { ns: at * 1_000_000_000 })
+    if hours { return std.time.format_civil(t, "%H:%M") }
+    let month = std.num.parse_i64(std.time.format_civil(t, "%m")) ?? 1
+    let day = std.num.parse_i64(std.time.format_civil(t, "%d")) ?? 1
+    "${MONTHS[(month - 1).to_u64()]} $day"
+}
+
+/// What each of `names` used in every bucket, the rest added up as "Others". Buckets without usage are left out.
+priv fn history(buckets: [UsedBucket], names: [str], more: [str], key: str, hours: bool) -> str {
+    let count: i64 = 0
+    let points: Vec<str> = []
+    let i: u64 = 0
+    while i < buckets.len() {
+        let at = buckets[i].bucket
+        count += 1
+        let sums: Vec<i64> = []
+        for _ in 0..names.len() { sums.push(0) }
+        let whole: i64 = 0
+        while i < buckets.len() && buckets[i].bucket == at {
+            let place = names.len() - 1
+            for k in 0..names.len() { if names[k] == buckets[i].model_name { place = k } }
+            sums[place] += buckets[i].tokens
+            whole += buckets[i].tokens
+            i += 1
+        }
+        let ts = std.time.format_civil(std.time.utc(std.time.Timestamp { ns: at * 1_000_000_000 }), "%Y-%m-%dT%H:%M:%SZ")
+        for k in 0..names.len() {
+            if sums[k] <= 0 { continue }
+            points.push("{\"ts\":\"$ts\",\"label\":\"${bucket_label(at, hours)}\",\"$key\":${jstr(names[k])}${more[k]},\"tokens\":${sums[k]},\"share\":${jnum(share_of(sums[k], whole))}}")
+        }
+    }
+    "\"points\":${jlist(points)},\"buckets\":$count"
+}
+
+priv fn build_rankings(period: str, now: i64) -> str needs { sql.Db } fails { sql.Error } {
+    let (days, step) = match period {
+        "today" => (1i64, 3600i64),
+        "month" => (30i64, RANK_DAY),
+        "year" => (365i64, 7 * RANK_DAY),
+        _ => (7i64, RANK_DAY),
+    }
+    let from = now - days * RANK_DAY
+    let used = used_between(from, now)?
+    let past = used_between(from - 1 - days * RANK_DAY, from - 1)?
+    let buckets = sql"SELECT model_name, created_at - created_at % $step AS bucket, sum(prompt_tokens + completion_tokens) AS tokens FROM logs WHERE type = $LOG_CONSUME AND model_name <> '' AND created_at >= $from AND created_at <= $now GROUP BY 1, 2 HAVING sum(prompt_tokens + completion_tokens) > 0 ORDER BY 2, 1".query_as<UsedBucket>()?
+    let known = makers_of_served()?
+    let whole: i64 = 0
+    for m in used { whole += m.tokens }
+
+    // Models, and those that moved.
+    let models: Vec<str> = []
+    let moves: Vec<(i64, f64, str)> = []
+    let makers: Vec<RankLine> = []
+    for i in 0..used.len() {
+        let m = used[i]
+        let (maker, icon) = maker_named(known, m.model_name)
+        let before: i64 = 0
+        let place: i64 = 0
+        for k in 0..past.len() { if past[k].model_name == m.model_name { before = past[k].tokens; place = k.to_i64() + 1 } }
+        let rank = i.to_i64() + 1
+        let up = growth(m.tokens, before)
+        let who = "\"model_name\":${jstr(m.model_name)},\"vendor\":${jstr(maker)},\"vendor_icon\":${jstr(icon)},\"growth_pct\":${jnum(up)}"
+        if i < 20 {
+            let was = if place > 0 { "\"previous_rank\":$place," } else { "" }
+            models.push("{\"rank\":$rank,$was$who,\"category\":\"all\",\"total_tokens\":${m.tokens},\"share\":${jnum(share_of(m.tokens, whole))}}")
+        }
+        if place > 0 && place != rank { moves.push((place - rank, up, "{$who,\"rank_delta\":${place - rank},\"current_rank\":$rank}")) }
+        let at = makers.len()
+        for k in 0..makers.len() { if makers[k].name == maker { at = k } }
+        if at == makers.len() { makers.push(RankLine { name: maker, icon, now: 0, before: 0, count: 0, best: "", best_used: 0 }) }
+        makers[at].now += m.tokens
+        makers[at].count += 1
+        if m.tokens > makers[at].best_used {
+            makers[at].best = m.model_name.clone()
+            makers[at].best_used = m.tokens
+        }
+    }
+    for m in past {
+        let (maker, _) = maker_named(known, m.model_name)
+        for k in 0..makers.len() { if makers[k].name == maker { makers[k].before += m.tokens } }
+    }
+    makers.sort_by({ a, b => b.now.cmp(a.now).then(a.name.cmp(b.name)) })
+    let climbers: Vec<str> = []
+    let droppers: Vec<str> = []
+    moves.sort_by({ a, b => b.0.cmp(a.0).then(if a.1 > b.1 { std.Ordering.Less } else if a.1 < b.1 { std.Ordering.Greater } else { std.Ordering.Equal }) })
+    for m in moves { if m.0 > 0 && climbers.len() < 6 { climbers.push(m.2.clone()) } }
+    for i in 0..moves.len() {
+        let m = moves[moves.len() - 1 - i]
+        if m.0 < 0 && droppers.len() < 6 { droppers.push(m.2.clone()) }
+    }
+
+    let vendors: Vec<str> = []
+    let vendor_names: Vec<str> = []
+    let vendor_key: Vec<str> = []
+    for i in 0..makers.len() {
+        let m = makers[i]
+        vendors.push("{\"rank\":${i + 1},\"vendor\":${jstr(m.name)},\"vendor_icon\":${jstr(m.icon)},\"total_tokens\":${m.now},\"share\":${jnum(share_of(m.now, whole))},\"growth_pct\":${jnum(growth(m.now, m.before))},\"models_count\":${m.count},\"top_model\":${jstr(m.best)}}")
+        if i < 5 {
+            vendor_names.push(m.name.clone())
+            vendor_key.push("{\"name\":${jstr(m.name)},\"total\":${m.now},\"share\":${jnum(share_of(m.now, whole))}}")
+        }
+    }
+    let model_names: Vec<str> = []
+    let model_key: Vec<str> = []
+    let model_more: Vec<str> = []
+    let rest: i64 = 0
+    for i in 0..used.len() {
+        if i >= 10 { rest += used[i].tokens; continue }
+        model_names.push(used[i].model_name.clone())
+        model_more.push(",\"vendor\":${jstr(maker_named(known, used[i].model_name).0)}")
+        model_key.push("{\"name\":${jstr(used[i].model_name)},\"vendor\":${jstr(maker_named(known, used[i].model_name).0)},\"total\":${used[i].tokens}}")
+    }
+    if rest > 0 { model_key.push("{\"name\":\"Others\",\"vendor\":\"Various\",\"total\":$rest}") }
+    let others = share_rest(makers)
+    if others > 0 { vendor_key.push("{\"name\":\"Others\",\"total\":$others,\"share\":${jnum(share_of(others, whole))}}") }
+    model_names.push("Others")
+    model_more.push(",\"vendor\":\"Various\"")
+    vendor_names.push("Others")
+    let vendor_more: Vec<str> = []
+    for _ in 0..vendor_names.len() { vendor_more.push("") }
+    let by_maker: Vec<UsedBucket> = []
+    for b in buckets { by_maker.push(UsedBucket { model_name: maker_named(known, b.model_name).0, bucket: b.bucket, tokens: b.tokens }) }
+    let hours = period == "today"
+    let out = "{\"models\":${jlist(models)},\"vendors\":${jlist(vendors)},\"top_movers\":${jlist(climbers)},\"top_droppers\":${jlist(droppers)},"
+    out.push("\"models_history\":{${history(buckets, model_names, model_more, "model", hours)},\"models\":${jlist(model_key)}},")
+    out.push("\"vendor_share_history\":{${history(by_maker, vendor_names, vendor_more, "vendor", hours)},\"vendors\":${jlist(vendor_key)}}}")
+    out
+}
+
+/// What the makers after the fifth used.
+priv fn share_rest(makers: [RankLine]) -> i64 {
+    let out: i64 = 0
+    for i in 5..std.num.max(makers.len(), 5) { out += makers[i].now }
+    out
+}
+
+/// Adding up a year of usage is slow and anyone may ask, so an answer is kept for five minutes.
+pub fn rankings(query: str) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let asked = query_value(query, "period")
+    let period = if asked.is_empty() { "week" } else { asked }
+    if period != "today" && period != "week" && period != "month" && period != "year" { return refuse("invalid ranking period: $period") }
+    let now = now_s()
+    let kept = option_value("kept.rank.$period", "")
+    let cut = kept.find("\n") ?? kept.len()
+    let at = std.num.parse_i64(kept[0..cut]) ?? 0
+    if at <= now && now - at < RANK_FRESH && cut < kept.len() { return ok_data(kept[cut + 1..kept.len()].clone()) }
+    let text = build_rankings(period, now)?
+    set_option("kept.rank.$period", "$now\n$text")?
+    ok_data(text)
+}

@@ -27,6 +27,8 @@ pub struct Site {
     pub version: str = ""
     pub start_time: i64 = 0
     pub logo: str = ""
+    pub footer_html: str = ""
+    pub demo_site_enabled: bool = false
     pub docs_link: str = "https://docs.newapi.pro"
     pub register_enabled: bool = true
     pub user_agreement_enabled: bool = false
@@ -46,6 +48,41 @@ pub struct Site {
 
 @derive(std.Json)
 pub struct SiteReply { pub data: Site = Site {} }
+
+@derive(std.Json)
+pub struct RankRow {
+    pub rank: i64 = 0
+    pub model_name: str = ""
+    pub vendor: str = ""
+    pub vendor_icon: str = ""
+    pub total_tokens: i64 = 0
+    pub share: f64 = 0.0
+    pub growth_pct: f64 = 0.0
+    pub rank_delta: i64 = 0
+    pub current_rank: i64 = 0
+}
+
+@derive(std.Json)
+pub struct RankPoint { pub label: str = "", pub model: str = "", pub vendor: str = "", pub tokens: i64 = 0, pub share: f64 = 0.0 }
+
+@derive(std.Json)
+pub struct RankName { pub name: str = "" }
+
+@derive(std.Json)
+pub struct RankHistory { pub points: Vec<RankPoint> = [], pub models: Vec<RankName> = [], pub vendors: Vec<RankName> = [] }
+
+@derive(std.Json)
+pub struct Ranks {
+    pub models: Vec<RankRow> = []
+    pub vendors: Vec<RankRow> = []
+    pub top_movers: Vec<RankRow> = []
+    pub top_droppers: Vec<RankRow> = []
+    pub models_history: RankHistory = RankHistory {}
+    pub vendor_share_history: RankHistory = RankHistory {}
+}
+
+@derive(std.Json)
+pub struct RanksReply { pub success: bool = false, pub data: Ranks = Ranks {} }
 
 @derive(std.Json)
 pub struct TestReply { pub success: bool = false, pub message: str = "", pub time: f64 = 0.0 }

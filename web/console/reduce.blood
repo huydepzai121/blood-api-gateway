@@ -23,6 +23,7 @@ pub const FILE_SAVER: str = "file-saver"
 pub const PAY_FORM: str = "pay-form"
 priv const TIMER_THOUGHT: u32 = 800_000_000
 priv const TIMER_ORDERS: u32 = 800000001
+priv const TIMER_DEMO: u32 = 800000002
 priv const STORE_LANG: u32 = 12
 priv const STORE_THEME: u32 = 15
 priv const MEDIA_DARK: u32 = 16
@@ -46,6 +47,7 @@ priv const REFRESH_MS: u32 = 600_000
 pub enum Ask {
     Catalog
     HealthAll
+    Ranks
     HealthOne
     ChatGroups
     ChatModels
@@ -130,7 +132,7 @@ pub struct Call {
 
 priv fn is_list(ask: Ask) -> bool {
     match ask {
-        .Catalog | .HealthAll | .HealthOne | .Keys | .Channels | .Logs | .Stat | .Users | .Groups | .Codes | .Me | .Sessions | .Orders | .Quote(_) | .Usage | .Models | .Vendors | .Options | .Uptime | .PageText => true,
+        .Catalog | .HealthAll | .Ranks | .HealthOne | .Keys | .Channels | .Logs | .Stat | .Users | .Groups | .Codes | .Me | .Sessions | .Orders | .Quote(_) | .Usage | .Models | .Vendors | .Options | .Uptime | .PageText => true,
         _ => false,
     }
 }
@@ -237,7 +239,7 @@ priv fn visit(mut s: State, to: Route, mut cmds: web.Cmds<Msg>) {
     s.agree = false
     s.show_password = false
     cmds.set_title(s.site.system_name)
-    if s.auth == Auth.In || is_square(s.route) || is_text_page(s.route) { load(mut s, mut cmds) }
+    if s.auth == Auth.In || s.route == Route.Rankings || is_square(s.route) || is_text_page(s.route) { load(mut s, mut cmds) }
 }
 
 /// Whether the visitor still has to agree to the legal texts, and says so.
@@ -259,15 +261,37 @@ priv fn go(mut s: State, to: Route, mut cmds: web.Cmds<Msg>) {
 /// Sort names of the user list, by column number.
 priv const USER_SORT_KEYS: [str; 5] = ["id", "username", "quota", "group", "created_at"]
 
+/// Starts the round of examples on the home page. A newer timer replaces the older one.
+priv fn play_demo(mut s: State, mut cmds: web.Cmds<Msg>) {
+    if s.demo_still { return }
+    s.demo_round = true
+    s.demo_step = 1
+    s.demo_turn = (s.demo_turn + 1) % 1000
+    cmds.timeout(TIMER_DEMO + s.demo_turn, 4500)
+}
+
+priv fn fade_demo(mut s: State, to: u32, mut cmds: web.Cmds<Msg>) {
+    s.demo_fading = true
+    s.demo_step = 2
+    s.demo_next = to
+    s.demo_turn = (s.demo_turn + 1) % 1000
+    cmds.timeout(TIMER_DEMO + s.demo_turn, 220)
+}
+
 priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
     cmds.clock(CLOCK_ID)
     let page = "p=${s.paging.page}&page_size=${s.paging.size}"
     match s.route {
-        .About | .Agreement | .Privacy => {
+        .Home | .About | .Agreement | .Privacy => {
             s.page_ready = false
             s.page_text = ""
-            let at = match s.route { .Agreement => "/api/user-agreement", .Privacy => "/api/privacy-policy", _ => "/api/about" }
+            let at = match s.route { .Home => "/api/home_page_content", .Agreement => "/api/user-agreement", .Privacy => "/api/privacy-policy", _ => "/api/about" }
             send(mut s, .PageText, "GET", at, "", mut cmds)
+            if s.route == Route.Home { play_demo(mut s, mut cmds) }
+        }
+        .Rankings => {
+            s.rank_ready = false
+            send(mut s, .Ranks, "GET", "/api/rankings?period=${RANK_PERIODS[s.rank_period.to_u64()].0}", "", mut cmds)
         }
         .Square | .SquareModel => {
             send(mut s, .Catalog, "GET", "/api/pricing", "", mut cmds)
@@ -983,7 +1007,7 @@ priv fn signed_out(mut s: State, mut cmds: web.Cmds<Msg>) {
     let lang = s.lang.clone()
     let texts = s.texts.clone()
     let came_by = s.came_by.clone()
-    s = State { came_by, theme, device_dark, square, lang, texts, route: here, auth: .Out, mobile: phone, narrow: thin, last_call: last, now, tz_min: tz, origin, site, seen }
+    s = State { came_by, demo_still: s.demo_still, rank_period: s.rank_period, theme, device_dark, square, lang, texts, route: here, auth: .Out, mobile: phone, narrow: thin, last_call: last, now, tz_min: tz, origin, site, seen }
     s.toast.id = toast_id
     visit(mut s, here, mut cmds)
     cmds.replace_state(s.path())
@@ -1490,6 +1514,29 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                 go(mut s, to, mut cmds)
             }
         }
+        .RankPeriod(n) => if n != s.rank_period {
+            s.rank_period = n
+            load(mut s, mut cmds)
+            cmds.replace_state(s.path())
+        },
+        .RankMaker(spot) => {
+            if !web.ClickEvent.parse(ev.value).is_plain_left() { return false }
+            cmds.prevent_default()
+            s.square.pick = [ "", s.ranks.at(spot).vendor, "", "", "" ]
+            s.square.word = ""
+            go(mut s, .Square, mut cmds)
+        }
+        .RankModel(spot) => {
+            if !web.ClickEvent.parse(ev.value).is_plain_left() { return false }
+            cmds.prevent_default()
+            s.square.open = s.ranks.at(spot).model_name
+            s.square.tab = 0
+            go(mut s, .SquareModel, mut cmds)
+        }
+        .ShowDemo(n) => if n != s.demo {
+            s.demo_round = false
+            fade_demo(mut s, n, mut cmds)
+        },
         .Unavailable => {
             cmds.prevent_default()
             s.menu = .None
@@ -2352,6 +2399,13 @@ pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool 
             }
             if id == TIMER_SEARCH {
                 reload_first(mut s, mut cmds)
+            } else if id >= TIMER_DEMO && id < TIMER_DEMO + 1000 {
+                if id != TIMER_DEMO + s.demo_turn || s.route != Route.Home { return false }
+                if s.demo_step == 1 { fade_demo(mut s, (s.demo + 1) % 4, mut cmds) } else {
+                    s.demo = s.demo_next
+                    s.demo_fading = false
+                    if s.demo_round { play_demo(mut s, mut cmds) }
+                }
             } else if id == TIMER_ORDERS {
                 load_orders(mut s, mut cmds)
             } else if id == TIMER_THOUGHT {
@@ -2412,6 +2466,10 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
                 s.square.ready = true
                 toast(mut s, false, r.message, mut cmds)
             }
+        }
+        .Ranks => {
+            s.rank_ready = true
+            s.ranks = (std.json.decode<RanksReply>(body) ?? RanksReply {}).data
         }
         .HealthAll => {
             let got = (std.json.decode<HealthReply>(body) ?? HealthReply {}).data

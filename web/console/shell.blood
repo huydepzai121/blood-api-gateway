@@ -14,6 +14,8 @@ priv fn draw_page(s: State, mut v: web.View<Msg>) {
     } else if is_public(s.route) {
         match s.route {
             .Setup => draw_setup(s, mut v),
+            .Rankings => draw_rankings(s, mut v),
+            .Home => draw_home(s, mut v),
             .SignUp => draw_sign_up(s, mut v),
             .Square | .SquareModel => draw_square_page(s, mut v),
             .About => if s.auth == Auth.In { draw_shell(s, mut v) } else { draw_text_page(s, mut v) },
@@ -196,7 +198,7 @@ priv fn draw_header(s: State, mut v: web.View<Msg>) {
                 v.a("/") { v =>
                     v.class(BRAND_LINK)
                     v.attr("aria-label", "Go to home")
-                    v.on_click(.Go(s.home()))
+                    v.on_click(.Go(.Home))
                     box(mut v, BRAND_LOGO) { v =>
                         site_logo(s, mut v)
                     }
@@ -220,7 +222,7 @@ priv fn draw_header(s: State, mut v: web.View<Msg>) {
                         if !s.hides("nav.home") {
                             v.a("/") { v =>
                                 v.class(TOP_LINK)
-                                v.on_click(.Go(s.home()))
+                                v.on_click(.Go(.Home))
                                 v.text("Home")
                             }
                         }
@@ -241,7 +243,7 @@ priv fn draw_header(s: State, mut v: web.View<Msg>) {
                         if !s.hides("nav.rankings") {
                             v.a("/rankings") { v =>
                                 v.class(TOP_LINK)
-                                v.on_click(.Unavailable)
+                                v.on_click(.Go(.Rankings))
                                 v.text("Rankings")
                             }
                         }
