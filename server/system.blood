@@ -264,6 +264,14 @@ pub fn test_all() -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random
     ok_data("{\"task_id\":${jstr(c.task_id)},\"status\":${jstr(c.status)}}")
 }
 
+/// `GET /api/channel/update_balance/task/:id`: how far an update of all balances is.
+pub fn show_weighing(id: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let .Some(c) = chore_of(id)? else { return refuse("Balance update task not found") }
+    if c.kind != "channel_balance" { return refuse("Balance update task not found") }
+    let state = if c.state.is_empty() { "null" } else { c.state.clone() }
+    ok_data("{\"task_id\":${jstr(c.task_id)},\"status\":${jstr(c.status)},\"state\":$state,\"error\":${jstr(c.error)}}")
+}
+
 /// The conditions of a list of tasks; nothing when the query names an unknown state.
 priv fn chore_filters(query: str, history: bool) -> Option<Vec<sql.Query>> {
     let parts: Vec<sql.Query> = []

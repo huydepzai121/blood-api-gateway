@@ -19,18 +19,20 @@ pub struct Desk {
     reported: i64 = 0,
 }
 
-priv struct Round { id: i64, total: i64, done: i64 = 0, ok: i64 = 0, bad: i64 = 0, off: i64 = 0, on: i64 = 0 }
+priv struct Round { id: i64, weighs: bool = false, total: i64, done: i64 = 0, ok: i64 = 0, bad: i64 = 0, off: i64 = 0, on: i64 = 0 }
 
 priv enum Finding { Fine, Bad, Off, On }
 
 priv enum Job {
     Test { flight: Flight, call: http.ClientRequest, mode: str }
     Pages(Vec<StatusPage>)
+    Weigh { scale: Weighing, call: http.ClientRequest }
 }
 
 priv enum News {
     Tested { channel: i64, mode: str, ms: i64, status: u16, reply: str, problem: str }
     Pages(str)
+    Weighed { channel: i64, told: Result<f64, str> }
 }
 
 /// Does the jobs one after another until the server stops.
@@ -54,6 +56,23 @@ priv fn do_job(move job: Job) -> News needs { http.Client, std.sys.Clock } {
             let groups: Vec<str> = []
             for p in list { groups.push(p.read()) }
             .Pages(jlist(groups))
+        },
+        .Weigh { scale, call } => {
+            let id = scale.channel.id
+            let next = call
+            // No provider needs more than two calls.
+            for _ in 0..3 {
+                let (status, reply): (u16, str) = match try http.Client.execute(next) {
+                    .Ok(r) => (r.status, std.text.from_utf8_lossy(r.body)),
+                    .Err(_) => (502, ""),
+                }
+                match scale.hear(status, reply) {
+                    .More(more) => next = more,
+                    .Got(left) => return .Weighed { channel: id, told: .Ok(left) },
+                    .Lost(why) => return .Weighed { channel: id, told: .Err(why) },
+                }
+            }
+            .Weighed { channel: id, told: .Err("The provider did not answer") }
         },
         .Test { flight, call, mode } => {
             let from = std.sys.Clock.now()
@@ -107,15 +126,17 @@ priv fn look_around(desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { sql.Db,
         match move n {
             .Pages(text) => set_option("kept.uptime", text)?,
             .Tested { channel, mode, ms, status, reply, problem } => {
-                let found = file_test(channel, mode, ms, status, reply, problem)?
-                let round = std.sync.Shared.with_mutex(desk, { mut d =>
-                    if d.round is .Some(r) { let next = r.clone(); next.count(found); d.round = .Some(next) }
-                    d.round
-                })
-                if round is .Some(r) {
-                    note_progress(r.id, r.done, r.total)?
-                    if r.done >= r.total { r.close()? }
+                tick_off(desk, file_test(channel, mode, ms, status, reply, problem)?)?
+            },
+            .Weighed { channel, told } => {
+                file_balance(channel, told)?
+                if told is .Ok(left) {
+                    if left <= 0.0 {
+                        let n = sql"UPDATE channels SET status = $CHANNEL_AUTO_OFF WHERE id = $channel AND auto_ban = 1 AND status = $CHANNEL_ENABLED".exec()?
+                        if n > 0 { std.sys.Stdio.eprintln("channel #$channel was turned off: Insufficient balance") }
+                    }
                 }
+                tick_off(desk, .Fine)?
             },
         }
     }
@@ -133,7 +154,7 @@ priv fn look_around(desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { sql.Db,
         let mode = if wish.is_empty() { setting("monitor_setting.channel_test_mode") } else { wish }
         for c in all_channels()? {
             if !covered(c, mode) || c.speech().is_none() { continue }
-            if test_flight(c, "", "", new_request_id()) is .Ok(pair) {
+            if test_flight(c, "", "", false, "", new_request_id()) is .Ok(pair) {
                 let (flight, call) = move pair
                 jobs.push(.Test { flight, call, mode: mode.clone() })
             }
@@ -142,6 +163,22 @@ priv fn look_around(desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { sql.Db,
         begin_chore(r.id)?
         note_progress(r.id, 0, r.total)?
         if r.total == 0 { r.close()? } else { round = .Some(r) }
+    }
+    if round is .None {
+        if active_chore("channel_balance")? is .Some(chore) {
+            for c in all_channels()? {
+                if c.status != CHANNEL_ENABLED { continue }
+                let .Some(scale) = Weighing.of(c.clone_row()) else { continue }
+                match scale.start() {
+                    .Ok(call) => jobs.push(.Weigh { scale: move scale, call }),
+                    .Err(why) => file_balance(c.id, .Err(why))?,
+                }
+            }
+            let r = Round { id: chore.id, weighs: true, total: jobs.len().to_i64() }
+            begin_chore(r.id)?
+            note_progress(r.id, 0, r.total)?
+            if r.total == 0 { r.close()? } else { round = .Some(r) }
+        }
     }
     let list = if setting_on("console_setting.uptime_kuma_enabled") { setting("list.uptime") } else { "" }
     if list != known || (now - asked >= 60 && !list.is_empty()) {
@@ -158,6 +195,18 @@ priv fn look_around(desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { sql.Db,
     })
 }
 
+/// Counts one finished job of the running round, and closes the round after its last.
+priv fn tick_off(desk: std.sync.Shared<std.sync.Mutex<Desk>>, found: Finding) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let round = std.sync.Shared.with_mutex(desk, { mut d =>
+        if d.round is .Some(r) { let next = r.clone(); next.count(found); d.round = .Some(next) }
+        d.round
+    })
+    if round is .Some(r) {
+        note_progress(r.id, r.done, r.total)?
+        if r.done >= r.total { r.close()? }
+    }
+}
+
 priv fn Round.count(mut r: Round, found: Finding) {
     r.done += 1
     match found {
@@ -169,6 +218,7 @@ priv fn Round.count(mut r: Round, found: Finding) {
 }
 
 priv fn Round.close(r: Round) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if r.weighs { return end_chore(r.id, "{\"queried\":${r.total}}", "")? }
     end_chore(r.id, "{\"tested\":${r.total},\"succeeded\":${r.ok},\"failed\":${r.bad},\"disabled\":${r.off},\"enabled\":${r.on}}", "")?
 }
 

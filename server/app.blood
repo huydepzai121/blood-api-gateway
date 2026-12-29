@@ -16,9 +16,20 @@ pub layer Exchange.Gateway(web_dir: str, started: i64, flights: std.sync.Shared<
         let path = std.text.from_utf8_lossy(req.path())
         let rid = new_request_id()
         try {
-            let tested = tested_channel(path)
+            let tested = last_id(path, "/api/channel/test/")
             if (is_relay_path(path) && req.method() is .Post) || (tested > 0 && req.method() is .Get) {
                 return match if tested > 0 { plan_test(req, tested, rid)? } else { plan_relay(req, path, rid)? } {
+                    .Refuse(r) => .Reply(r),
+                    .Send { flight, upstream } => {
+                        std.sync.Shared.with_mutex(flights, { mut all => all.insert(meta.request_id, move flight) })
+                        .Pipe { upstream, flight: http.FlightId.new(meta.request_id) }
+                    },
+                }
+            }
+            let models_of = last_id(path, "/api/channel/fetch_models/")
+            let purse_of = last_id(path, "/api/channel/update_balance/")
+            if ((models_of > 0 || purse_of > 0) && req.method() is .Get) || (path == "/api/channel/fetch_models" && req.method() is .Post) {
+                return match if purse_of > 0 { plan_balance(req, purse_of, rid)? } else { plan_models(req, models_of, rid)? } {
                     .Refuse(r) => .Reply(r),
                     .Send { flight, upstream } => {
                         std.sync.Shared.with_mutex(flights, { mut all => all.insert(meta.request_id, move flight) })
@@ -97,9 +108,8 @@ priv fn asked_provider(path: str) -> str {
     if name.contains("/") { "" } else { name }
 }
 
-/// The id in `/api/channel/test/:id`, or 0 for any other path.
-priv fn tested_channel(path: str) -> i64 {
-    let head = "/api/channel/test/"
+/// The id after `head`, or 0 for any other path.
+priv fn last_id(path: str, head: str) -> i64 {
     if !path.starts_with(head) { return 0 }
     std.num.parse_i64(path[head.len()..path.len()]) ?? 0
 }

@@ -69,7 +69,7 @@ priv fn Flight.call_to(f: Flight, c: Channel) -> Result<http.ClientRequest, str>
     let as_sent = f.token.id > 0 && to == f.way && setting_on("global.pass_through_request_enabled")
     if to is .OpenAi && f.way is .OpenAi {
         let text = if as_sent { std.text.from_utf8_lossy(f.body) } else { rewrite_body(f.body, model, f.stream && f.path.ends_with("/completions"), f.token.id == 0) ?? return .Err(BAD_BODY) }
-        let call = post_json("$origin${f.path}", text).with_bearer(c.key) ?? return .Err(wrong_key)
+        let call = post_json(c.address(f.path, model), text).with_bearer(c.key) ?? return .Err(wrong_key)
         return .Ok(call)
     }
     let manner = manner_for(to, model, f.stream)
@@ -89,7 +89,7 @@ priv fn Flight.call_to(f: Flight, c: Channel) -> Result<http.ClientRequest, str>
     }
     match to {
         .OpenAi => {
-            let call = post_json("$origin/v1/chat/completions", text).with_bearer(c.key) ?? return .Err(wrong_key)
+            let call = post_json(c.address("/v1/chat/completions", model), text).with_bearer(c.key) ?? return .Err(wrong_key)
             .Ok(call)
         },
         .Claude => {
@@ -406,8 +406,9 @@ pub fn plan_test(req: http.Request, id: i64, request_id: str) -> Planned needs {
     if user.role < ROLE_ADMIN { return .Refuse(json_reply(403, "{\"message\":\"Forbidden, insufficient privileges\",\"success\":false}")) }
     let .Some(c) = Channel.find(id) else { return .Refuse(refuse("Channel not found")) }
     if c.speech().is_none() { return .Refuse(refuse("Channels of this type cannot be tested yet")) }
-    let asked = query_value(std.text.from_utf8_lossy(req.query()), "model")
-    match test_flight(c, asked, user.username, request_id) {
+    let query = std.text.from_utf8_lossy(req.query())
+    let stream = match query_value(query, "stream") { "true" | "1" => true, _ => false }
+    match test_flight(c, query_value(query, "model").trim().clone(), query_value(query, "endpoint_type"), stream, user.username, request_id) {
         .Ok(pair) => {
             let (flight, upstream) = move pair
             .Send { flight, upstream }
@@ -416,17 +417,56 @@ pub fn plan_test(req: http.Request, id: i64, request_id: str) -> Planned needs {
     }
 }
 
-/// A small chat request to `c` alone, about `asked` or the channel's own test model.
-pub fn test_flight(c: Channel, asked: str, username: str, request_id: str) -> Result<(Flight, http.ClientRequest), str> needs { sql.Db, std.sys.Clock } {
+/// How a model is tried: the path of the call, or why this version cannot make it. As in the original, the
+/// model's name decides unless someone chose an endpoint.
+priv fn test_path(kind: str, model: str) -> Result<str, str> {
+    let low = std.text.ascii_lower_str(model)
+    let embeds = low.contains("embed") || model.starts_with("m3e") || model.contains("bge-")
+    match kind {
+        "" => if low.contains("codex") { .Ok("/v1/responses") } else if embeds { .Ok("/v1/embeddings") } else if low.contains("rerank") { .Err("Reranking models cannot be tested yet") } else { .Ok("/v1/chat/completions") },
+        "openai" => .Ok("/v1/chat/completions"),
+        "openai-response" => .Ok("/v1/responses"),
+        "anthropic" => .Ok("/v1/messages"),
+        "gemini" => .Ok("/v1beta/models/$model:generateContent"),
+        "embeddings" => .Ok("/v1/embeddings"),
+        _ => .Err("This endpoint cannot be tested yet"),
+    }
+}
+
+priv fn test_body(path: str, model: str, stream: bool) -> str {
+    let m = jstr(model)
+    let says = "[{\"role\":\"user\",\"content\":\"hi\"}]"
+    let flows = if stream { ",\"stream\":true" } else { "" }
+    let most: i64 = if model.contains("gemini") { 3000 } else if model.contains("thinking") { 50 } else { 16 }
+    match path {
+        "/v1/embeddings" => "{\"model\":$m,\"input\":[\"hello world\"]}",
+        "/v1/responses" => "{\"model\":$m,\"input\":$says$flows}",
+        "/v1/messages" => "{\"model\":$m,\"max_tokens\":16,\"messages\":$says$flows}",
+        "/v1/chat/completions" => {
+            // OpenAI's reasoning models know the limit by another name.
+            let reasons = model.starts_with("o1") || model.starts_with("o3") || model.starts_with("o4") || model.starts_with("gpt-5")
+            "{\"model\":$m,\"messages\":$says,\"${if reasons { "max_completion_tokens" } else { "max_tokens" }}\":$most$flows}"
+        },
+        _ => "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}],\"generationConfig\":{\"maxOutputTokens\":3000}}",
+    }
+}
+
+/// A small request to `c` alone, about `asked` or the channel's own test model.
+pub fn test_flight(c: Channel, asked: str, kind: str, stream: bool, username: str, request_id: str) -> Result<(Flight, http.ClientRequest), str> needs { sql.Db, std.sys.Clock } {
     let first = c.models[0..(try c.models.find(",")).ok() ?? c.models.len()].clone()
     let model = if !asked.is_empty() { asked.clone() } else if !(c.test_model ?? "").is_empty() { (c.test_model ?? "").clone() } else { first.trim().clone() }
     if model.is_empty() { return .Err("The channel has no model to test with") }
-    let body = "{\"model\":${jstr(model)},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":16}"
+    let path = match test_path(kind, model) { .Ok(p) => p, .Err(why) => return .Err(why) }
+    let own = path == "/v1/embeddings" || path == "/v1/responses"
+    if own && !c.speaks_openai() { return .Err("Channels of this type cannot be tested on this endpoint yet") }
+    let flows = stream && path != "/v1/embeddings"
+    let body = test_body(path, model, flows)
+    let way = speech_of(path)
     let flight = Flight {
-        username: username.clone(), channel_id: 0, model, group: "", path: "/v1/chat/completions", request_id: request_id.clone(),
-        stream: false, started_ns: std.sys.Clock.now(), token: Token {},
-        body: std.bytes.of_str(body).clone(), rest: [c.clone_row()], is_test: true, way: .OpenAi, heard: .OpenAi,
-        voice: Voice { way: .OpenAi, stream: false, model: "" },
+        username: username.clone(), channel_id: 0, model: model.clone(), group: "", path: if flows && way is .Gemini { path.replace(":generateContent", ":streamGenerateContent") } else { path }, request_id: request_id.clone(),
+        stream: flows, started_ns: std.sys.Clock.now(), token: Token {},
+        body: std.bytes.of_str(body).clone(), rest: [c.clone_row()], is_test: true, way, heard: way,
+        voice: Voice { way, stream: false, model: "" },
     }
     match flight.next_call(0) {
         .Ok(upstream) => .Ok((move flight, move upstream)),
@@ -441,6 +481,7 @@ pub fn Channel.clone_row(c: Channel) -> Channel {
         models: c.models.clone(), grp: c.grp.clone(), used_quota: c.used_quota, model_mapping: c.model_mapping.clone(),
         priority: c.priority, auto_ban: c.auto_ban, tag: c.tag.clone(), remark: c.remark.clone(),
         test_model: c.test_model.clone(), openai_organization: c.openai_organization.clone(),
+        balance: c.balance, balance_updated_time: c.balance_updated_time, balance_error: c.balance_error.clone(),
     }
 }
 

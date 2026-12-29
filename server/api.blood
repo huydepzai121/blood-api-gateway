@@ -197,6 +197,12 @@ priv fn respond(req: http.Request, path: str, web_dir: str, started: i64, rid: s
         "DELETE /api/log" => return if user.role == ROLE_ROOT { clean_logs(query)? } else { forbidden() },
         "GET /api/log" => return list_logs(query, .None)?,
         "GET /api/channel/test" => return test_all()?,
+        "GET /api/channel/update_balance" => return weigh_all()?,
+        "DELETE /api/channel/disabled" | "POST /api/channel/disabled/clear" => return delete_disabled()?,
+        "POST /api/channel/batch" => return change_many(req, "delete")?,
+        "POST /api/channel/status/batch" => return change_many(req, "status")?,
+        "POST /api/channel/batch/tag" => return change_many(req, "tag")?,
+        "POST /api/channel/fix" => return check_channels()?,
         "GET /api/log/export" => return export_logs(query, .None)?,
         "GET /api/log/stat" => return log_stat(query, .None)?,
         "GET /api/channel" | "GET /api/channel/search" => return list_channels(query)?,
@@ -229,6 +235,8 @@ priv fn respond(req: http.Request, path: str, web_dir: str, started: i64, rid: s
     if parts.len() == 5 && parts[2] == "channel" && route == "POST /api/channel/${parts[3]}/status" {
         return set_channel_status(id_of(parts[3]), req)?
     }
+    if parts.len() == 5 && parts[2] == "channel" && route == "POST /api/channel/copy/${parts[4]}" { return copy_channel(id_of(parts[4]), query)? }
+    if parts.len() == 6 && route == "GET /api/channel/update_balance/task/${parts[5]}" { return show_weighing(parts[5])? }
     if parts.len() >= 4 && (parts[2] == "user" || parts[2] == "redemption") {
         let id = id_of(parts[3])
         if route == "GET /api/user/$id" { return show_user(user, id) }

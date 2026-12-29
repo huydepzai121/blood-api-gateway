@@ -1,7 +1,7 @@
 /// Channels: the upstream accounts that relay requests are sent to.
 namespace server
 
-priv const CHANNEL_COLUMNS: str = "id, type AS kind, key, status, name, weight, created_time, test_time, response_time, base_url, models, \"group\" AS grp, used_quota, model_mapping, priority, auto_ban, tag, remark, test_model, openai_organization"
+priv const CHANNEL_COLUMNS: str = "id, type AS kind, key, status, name, weight, created_time, test_time, response_time, base_url, models, \"group\" AS grp, used_quota, model_mapping, priority, auto_ban, tag, remark, test_model, openai_organization, balance, balance_updated_time, balance_error"
 
 pub const CHANNEL_ENABLED: i64 = 1
 /// Turned off by the gateway itself.
@@ -12,7 +12,9 @@ pub struct Channel {
     pub id: i64, pub kind: i64, pub key: str, pub status: i64, pub name: str, pub weight: i64, pub created_time: i64,
     pub test_time: i64, pub response_time: i64, pub base_url: str, pub models: str, pub grp: str, pub used_quota: i64,
     pub model_mapping: Option<str>, pub priority: i64, pub auto_ban: i64, pub tag: Option<str>, pub remark: Option<str>,
-    pub test_model: Option<str>, pub openai_organization: Option<str>,
+    pub test_model: Option<str>, pub openai_organization: Option<str>, pub balance: f64, pub balance_updated_time: i64,
+    /// Why the last balance query failed, or "".
+    pub balance_error: str,
 }
 
 /// The fields a console may send. A missing field keeps the stored value on update.
@@ -44,12 +46,28 @@ pub fn Channel.json(c: Channel) -> str {
     let out = "{\"id\":${c.id},\"type\":${c.kind},\"key\":\"\",\"openai_organization\":${jopt(c.openai_organization)},"
     out.push("\"test_model\":${jopt(c.test_model)},\"status\":${c.status},\"name\":${jstr(c.name)},\"weight\":${c.weight},")
     out.push("\"created_time\":${c.created_time},\"test_time\":${c.test_time},\"response_time\":${c.response_time},")
-    out.push("\"base_url\":${jstr(c.base_url)},\"other\":\"\",\"balance\":0,\"balance_updated_time\":0,\"models\":${jstr(c.models)},")
+    out.push("\"base_url\":${jstr(c.base_url)},\"other\":\"\",\"balance\":${jnum(c.balance)},\"balance_updated_time\":${c.balance_updated_time},\"balance_detail\":${c.detail_json()},\"models\":${jstr(c.models)},")
     out.push("\"group\":${jstr(c.grp)},\"used_quota\":${c.used_quota},\"model_mapping\":${jopt(c.model_mapping)},")
     out.push("\"status_code_mapping\":\"\",\"priority\":${c.priority},\"auto_ban\":${c.auto_ban},\"other_info\":\"\",\"tag\":${jopt(c.tag)},")
     out.push("\"setting\":null,\"param_override\":null,\"header_override\":null,\"remark\":${jopt(c.remark)},")
     out.push("\"channel_info\":{\"is_multi_key\":false,\"multi_key_size\":0,\"multi_key_status_list\":null,\"multi_key_polling_index\":0,\"multi_key_mode\":\"\"},\"settings\":\"\"}")
     out
+}
+
+/// The last balance query, in the provider's currency.
+pub fn Channel.detail_json(c: Channel) -> str {
+    if c.balance_updated_time <= 0 { return "null" }
+    let problem = if c.balance_error.is_empty() { "" } else { ",\"error\":${jstr(c.balance_error)}" }
+    "{\"amount\":${jnum(c.balance)},\"currency\":\"USD\",\"windows\":[]$problem}"
+}
+
+/// A channel that is not saved yet.
+pub fn Channel.blank(kind: i64, key: str, base_url: str) -> Channel {
+    Channel {
+        id: 0, kind, key: key.clone(), status: 1, name: "", weight: 0, created_time: 0, test_time: 0, response_time: 0, base_url: base_url.clone(),
+        models: "", grp: "default", used_quota: 0, model_mapping: .None, priority: 0, auto_ban: 1, tag: .None, remark: .None,
+        test_model: .None, openai_organization: .None, balance: 0.0, balance_updated_time: 0, balance_error: "",
+    }
 }
 
 pub fn Channel.find(id: i64) -> Option<Channel> needs { sql.Db } {
@@ -63,22 +81,34 @@ pub fn all_channels() -> Vec<Channel> needs { sql.Db } fails { sql.Error } {
 /// The upstream origin: the channel's own address, or the provider's default.
 pub fn Channel.origin(c: Channel) -> str {
     let own = c.base_url.trim()
-    if !own.is_empty() {
+    if !own.is_empty() && !is_plan_name(own) {
         return if own.ends_with("/") { own[0..own.len() - 1].clone() } else { own }
     }
     match c.kind {
         1 | 55 => "https://api.openai.com",
         4 => "http://localhost:11434",
+        6 => "https://api.openaimax.com",
+        7 => "https://api.ohmygpt.com",
+        10 => "https://aiproxy.io",
+        12 => "https://api.api2gpt.com",
+        13 => "https://api.aigc2d.com",
         14 => "https://api.anthropic.com",
+        17 => "https://dashscope.aliyuncs.com",
         20 => "https://openrouter.ai/api",
         24 => "https://generativelanguage.googleapis.com",
         25 => "https://api.moonshot.cn",
+        26 => "https://open.bigmodel.cn",
         27 => "https://api.perplexity.ai",
         31 => "https://api.lingyiwanwu.com",
+        35 => "https://api.minimax.chat",
         40 => "https://api.siliconflow.cn",
         42 => "https://api.mistral.ai",
         43 => "https://api.deepseek.com",
+        45 => "https://ark.cn-beijing.volces.com",
+        46 => "https://qianfan.baidubce.com",
         48 => "https://api.x.ai",
+        53 => "https://llm.submodel.ai",
+        64 => "https://opencode.ai/inference/openai",
         _ => "",
     }
 }
@@ -92,7 +122,7 @@ pub fn Channel.speech(c: Channel) -> Option<Speech> {
 /// Whether the channel type speaks OpenAI's own format.
 pub fn Channel.speaks_openai(c: Channel) -> bool {
     match c.kind {
-        1 | 4 | 6 | 7 | 8 | 20 | 25 | 27 | 31 | 40 | 42 | 43 | 48 | 55 => true,
+        1 | 4 | 6 | 7 | 8 | 17 | 20 | 25 | 26 | 27 | 31 | 35 | 40 | 42 | 43 | 45 | 46 | 47 | 48 | 53 | 55 | 59 | 60 | 64 => true,
         _ => false,
     }
 }
@@ -188,7 +218,7 @@ priv fn clean_csv(text: str) -> str {
 }
 
 priv fn bad_address(url: str) -> bool {
-    !url.trim().is_empty() && !url.trim().starts_with("https://") && !url.trim().starts_with("http://")
+    !url.trim().is_empty() && !is_plan_name(url) && !url.trim().starts_with("https://") && !url.trim().starts_with("http://")
 }
 
 pub fn add_channel(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
@@ -254,4 +284,44 @@ pub fn set_channel_status(id: i64, req: http.Request) -> http.Response needs { s
     if f.status != 1 && f.status != 2 { return refuse("Invalid parameters") }
     let n = sql"UPDATE channels SET status = ${f.status} WHERE id = $id AND status <> ${f.status}".exec()?
     ok_data("${n > 0}")
+}
+
+/// `DELETE /api/channel/disabled`: every channel that is off. Answers how many there were.
+pub fn delete_disabled() -> http.Response needs { sql.Db } fails { sql.Error } {
+    ok_data("${sql"DELETE FROM channels WHERE status IN (2, 3)".exec()?}")
+}
+
+@derive(std.Json)
+priv struct ManyForm { ids: Option<Vec<i64>> = .None, status: i64 = 0, tag: Option<str> = .None }
+
+/// `POST /api/channel/batch` deletes channels, `/status/batch` switches them and `/batch/tag` tags them.
+pub fn change_many(req: http.Request, what: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let f = std.json.decode_bytes<ManyForm>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    let ids = f.ids ?? []
+    if ids.is_empty() || (what == "status" && f.status != 1 && f.status != 2) { return refuse("Invalid parameters") }
+    let n: i64 = 0
+    let tag = (f.tag ?? "").trim()
+    for id in ids {
+        n += match what {
+            "status" => sql"UPDATE channels SET status = ${f.status} WHERE id = $id AND status <> ${f.status}".exec()?,
+            "tag" => sql"UPDATE channels SET tag = nullif($tag, '') WHERE id = $id".exec()?,
+            _ => sql"DELETE FROM channels WHERE id = $id".exec()?,
+        }
+    }
+    ok_data("${if what == "tag" { ids.len().to_i64() } else { n }}")
+}
+
+/// `POST /api/channel/copy/:id?suffix=&reset_balance=`: the same channel, key included, under another name.
+pub fn copy_channel(id: i64, query: str) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(c) = Channel.find(id) else { return refuse("Failed to fetch channel. Please try again later") }
+    let suffix = if query.contains("suffix=") { query_value(query, "suffix") } else { "_copy" }
+    let keep = match query_value(query, "reset_balance") { "false" | "0" | "f" | "F" | "FALSE" | "False" => true, _ => false }
+    let name = "${c.name}$suffix"
+    let made = sql"INSERT INTO channels(type, key, status, name, weight, created_time, base_url, models, \"group\", model_mapping, priority, auto_ban, tag, remark, test_model, openai_organization, balance, balance_updated_time, balance_error, used_quota) SELECT type, key, status, $name, weight, ${now_s()}, base_url, models, \"group\", model_mapping, priority, auto_ban, tag, remark, test_model, openai_organization, CASE WHEN $keep THEN balance ELSE 0 END, balance_updated_time, balance_error, CASE WHEN $keep THEN used_quota ELSE 0 END FROM channels WHERE id = $id RETURNING id".scalar<i64>()?
+    ok_data("{\"id\":$made}")
+}
+
+/// `POST /api/channel/fix`. Routing reads the channels themselves, so there is no second table to rebuild.
+pub fn check_channels() -> http.Response needs { sql.Db } fails { sql.Error } {
+    ok_data("{\"success\":${sql"SELECT count(*) FROM channels".scalar<i64>()?},\"fails\":0}")
 }

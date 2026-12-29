@@ -1,0 +1,419 @@
+/// What the gateway asks a channel's provider besides replies: which models it has and how much money is left.
+namespace server
+
+priv const UPSTREAM_LIMIT: http.ClientTimeout = http.ClientTimeout { connect_ms: 10_000, headers_ms: 30_000, total_ms: 30_000, idle_ms: 30_000 }
+/// Pages of a Gemini model list read at most.
+priv const MOST_PAGES: i64 = 100
+
+/// Names of coding plans that stand in for a base URL, with the address each means.
+priv const PLANS_BY_NAME: [(str, str); 4] = [
+    ("glm-coding-plan", "https://open.bigmodel.cn/api/coding/paas/v4"),
+    ("glm-coding-plan-international", "https://api.z.ai/api/coding/paas/v4"),
+    ("kimi-coding-plan", "https://api.kimi.com/coding/v1"),
+    ("doubao-coding-plan", "https://ark.cn-beijing.volces.com/api/coding/v3"),
+]
+
+/// The address of the coding plan the base URL names, or "".
+priv fn plan_address(base: str) -> str {
+    for (name, url) in PLANS_BY_NAME { if name == base.trim() { return url.clone() } }
+    ""
+}
+
+pub fn is_plan_name(base: str) -> bool { !plan_address(base).is_empty() }
+
+/// Where a request in OpenAI's format goes. Providers keep the same calls at different places.
+pub fn Channel.address(c: Channel, path: str, model: str) -> str {
+    let origin = c.origin()
+    let tail = if path.starts_with("/v1/") { path[3..path.len()].clone() } else { path.clone() }
+    let plan = plan_address(c.base_url)
+    match c.kind {
+        8 => origin.replace("{model}", model),
+        17 => "$origin/compatible-mode$path",
+        25 => if plan.is_empty() { "$origin$path" } else { "$plan$tail" },
+        26 => if path == "/v1/responses" { "$origin/api/v1/responses" } else if plan.is_empty() { "$origin/api/paas/v4$tail" } else { "$plan$tail" },
+        27 => if path == "/v1/responses" { "$origin$path" } else { "$origin$tail" },
+        35 => if path == "/v1/chat/completions" { "$origin/v1/text/chatcompletion_v2" } else { "$origin$path" },
+        43 => match path {
+            "/v1/completions" => if origin.ends_with("/beta") { "$origin/completions" } else { "$origin/beta/completions" },
+            "/v1/responses" => "$origin/responses",
+            _ => "$origin$path",
+        },
+        45 => if tail == "/chat/completions" && !plan.is_empty() { "$plan$tail" } else if tail == "/chat/completions" && model.starts_with("bot") { "$origin/api/v3/bots$tail" } else { "$origin/api/v3$tail" },
+        46 => "$origin/v2$tail",
+        _ => "$origin$path",
+    }
+}
+
+/// A GET with the key as a bearer token, or `None` when the address or the key cannot be sent.
+priv fn get_call(url: str, key: str) -> Option<http.ClientRequest> {
+    if !url.starts_with("https://") && !url.starts_with("http://") { return .None }
+    let call = http.ClientRequest.get(url)
+    if !key.is_empty() { call = (try call.with_bearer(key)).ok() ?? return .None }
+    .Some(call.with_timeout(UPSTREAM_LIMIT))
+}
+
+/// The key without line breaks around it; of several lines, the first.
+priv fn first_key(key: str) -> str { (key.trim().split("\n")[0]).trim().clone() }
+
+/// A provider's own words with the key taken out.
+priv fn without_key(text: str, key: str) -> str {
+    let k = key.trim()
+    if k.is_empty() { text.clone() } else { text.replace(k, "[REDACTED]") }
+}
+
+// ── Models ───────────────────────────────────────────────────────────────────
+
+/// A list of models being read.
+pub struct ModelFetch { kind: i64, origin: str, key: str, url: str, got: Vec<str> = [], pages: i64 = 0 }
+
+@derive(std.Json)
+priv struct OneModel { id: Option<str> = .None, name: Option<str> = .None }
+@derive(std.Json)
+priv struct ModelReply { data: Option<Vec<OneModel>> = .None, models: Option<Vec<OneModel>> = .None, nextPageToken: Option<str> = .None }
+
+pub fn ModelFetch.of(c: Channel) -> ModelFetch {
+    let origin = c.origin()
+    let plan = plan_address(c.base_url)
+    let url = match c.kind {
+        4 => "$origin/api/tags",
+        24 => "$origin/v1beta/models",
+        17 => "$origin/compatible-mode/v1/models",
+        26 => if plan.is_empty() { "$origin/api/paas/v4/models" } else { "$plan/models" },
+        45 => if plan.is_empty() { "$origin/api/v3/models" } else { "$plan/v1/models" },
+        25 => if plan.is_empty() { "$origin/v1/models" } else { "$plan/models" },
+        _ => "$origin/v1/models",
+    }
+    ModelFetch { kind: c.kind, origin, key: first_key(c.key), url }
+}
+
+priv fn ModelFetch.call(f: ModelFetch) -> Option<http.ClientRequest> {
+    match f.kind {
+        14 => {
+            let bare = get_call(f.url, "") ?? return .None
+            let keyed = (try bare.with_header("x-api-key", f.key)).ok() ?? return .None
+            (try keyed.with_header("anthropic-version", "2023-06-01")).ok()
+        },
+        24 => {
+            let bare = get_call(f.url, "") ?? return .None
+            (try bare.with_header("x-goog-api-key", f.key)).ok()
+        },
+        _ => get_call(f.url, f.key),
+    }
+}
+
+pub fn fetch_failed(why: str) -> http.Response { refuse("Failed to fetch models: $why") }
+
+/// Reads one reply: the next page to ask for, or the console's answer.
+pub fn ModelFetch.go_on(mut f: ModelFetch, status: u16, reply: str) -> Next {
+    if status != 200 {
+        let words = without_key(reply, f.key)
+        let own = f.kind == 4 || f.kind == 24
+        return .Done(fetch_failed(if own { "server returned error $status: $words" } else { "status code: $status" }))
+    }
+    let r = std.json.decode<ModelReply>(reply) ?? return .Done(fetch_failed("the reply is not a list of models"))
+    let native = f.kind == 4 || f.kind == 24
+    for m in if native { r.models ?? [] } else { r.data ?? [] } {
+        let raw = if native { m.name ?? "" } else { m.id ?? "" }
+        let name = raw.trim().clone()
+        if f.kind == 24 && name.starts_with("models/") { name = name[7..name.len()].clone() }
+        if !name.is_empty() && !f.got.contains(name) { f.got.push(name) }
+    }
+    f.pages += 1
+    let more = r.nextPageToken ?? ""
+    if f.kind == 24 && !more.is_empty() && f.pages < MOST_PAGES {
+        f.url = "${f.origin}/v1beta/models?pageToken=${percent(more)}"
+        if f.call() is .Some(call) { return .Call(call) }
+    }
+    .Done(ok_data(names(f.got)))
+}
+
+/// Whether the caller may use the channel tools; the refusal when not.
+priv fn keep_out(req: http.Request) -> Option<http.Response> needs { sql.Db, std.sys.Clock } {
+    let .Some(user) = current_user(req) else { return .Some(unauthorized("Unauthorized, invalid access token")) }
+    if user.role < ROLE_ADMIN { return .Some(json_reply(403, "{\"message\":\"Forbidden, insufficient privileges\",\"success\":false}")) }
+    .None
+}
+
+@derive(std.Json)
+priv struct FetchForm { base_url: Option<str> = .None, @std.Json(rename: "type") kind: i64 = 0, key: str = "" }
+
+/// `GET /api/channel/fetch_models/:id` for a saved channel, `POST /api/channel/fetch_models` for one being filled in.
+pub fn plan_models(req: http.Request, id: i64, rid: str) -> Planned needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if keep_out(req) is .Some(no) { return .Refuse(no) }
+    let c = if id > 0 {
+        Channel.find(id) ?? return .Refuse(refuse("Channel not found"))
+    } else {
+        let f = std.json.decode_bytes<FetchForm>(req.body_bytes()) ?? return .Refuse(refuse_status(400, "Invalid request"))
+        Channel.blank(f.kind, f.key, (f.base_url ?? "").trim())
+    }
+    if c.kind == 57 || c.kind == 58 || c.kind == 61 || c.kind == 62 || c.kind == 63 { return .Refuse(fetch_failed("channels of this type cannot list their models yet")) }
+    let f = ModelFetch.of(c)
+    let .Some(call) = f.call() else { return .Refuse(fetch_failed("the base URL or the key is not valid")) }
+    .Send { flight: Flight.for_errand(Errand { step: .Models, fetch: .Some(f) }, rid), upstream: call }
+}
+
+// ── Balance ──────────────────────────────────────────────────────────────────
+
+/// A balance being asked for.
+pub struct Weighing {
+    pub channel: Channel,
+    /// Calls answered so far.
+    step: i64 = 0,
+    /// What the first call told: the credit limit, or the quota left.
+    held: f64 = 0.0,
+    now: i64,
+    /// Yuan for a dollar, as customers pay it and as the market has it.
+    price: f64,
+    rate: f64,
+}
+
+pub enum Weighed {
+    /// Another call is needed.
+    More(http.ClientRequest)
+    /// Dollars left.
+    Got(f64)
+    Lost(str)
+}
+
+/// `None` when this kind of channel has no balance to ask for.
+pub fn Weighing.of(move c: Channel) -> Option<Weighing> needs { sql.Db, std.sys.Clock } {
+    match c.kind {
+        1 | 8 | 10 | 12 | 13 | 20 | 25 | 40 | 43 | 59 | 60 => .Some(Weighing {
+            channel: move c, now: now_s(),
+            price: std.num.parse_f64(setting("Price").trim()) ?? 7.3, rate: std.num.parse_f64(setting("USDExchangeRate").trim()) ?? 7.3,
+        }),
+        _ => .None,
+    }
+}
+
+priv fn day_text(at: i64) -> str { std.time.format_civil(std.time.utc(std.time.Timestamp { ns: at * 1_000_000_000 }), "%Y-%m-%d") }
+
+/// The first call, or why it cannot be made.
+pub fn Weighing.start(w: Weighing) -> Result<http.ClientRequest, str> {
+    let c = w.channel
+    let origin = c.origin()
+    if origin.is_empty() {
+        return .Err(match c.kind { 59 => "Sub2API channel is missing base_url", 60 => "New API channel is missing base_url", _ => "The channel has no base URL" })
+    }
+    if c.kind == 10 {
+        let bare = get_call("$origin/api/report/getUserOverview", "") ?? return .Err(BAD_ADDRESS)
+        return .Ok((try bare.with_header("Api-Key", c.key.trim())).ok() ?? return .Err(BAD_ADDRESS))
+    }
+    let path = match c.kind {
+        12 | 13 => "/dashboard/billing/credit_grants",
+        20 => "/v1/credits",
+        25 => "/v1/users/me/balance",
+        40 => "/v1/user/info",
+        43 => "/user/balance",
+        59 => "/v1/usage",
+        60 => "/api/usage/token/",
+        _ => "/v1/dashboard/billing/subscription",
+    }
+    .Ok(get_call("$origin$path", first_key(c.key)) ?? return .Err(BAD_ADDRESS))
+}
+
+priv const BAD_ADDRESS: str = "The base URL or the key of the channel is not valid"
+priv const NOT_JSON: str = "The provider's reply could not be read"
+
+@derive(std.Json)
+priv struct PlanReply { has_payment_method: bool = false, hard_limit_usd: f64 = 0.0 }
+@derive(std.Json)
+priv struct UsageReply { total_usage: f64 = 0.0 }
+@derive(std.Json)
+priv struct GrantReply { total_available: f64 = 0.0, total_remaining: f64 = 0.0 }
+@derive(std.Json)
+priv struct RouterCredit { total_credits: f64 = 0.0, total_usage: f64 = 0.0 }
+@derive(std.Json)
+priv struct RouterReply { data: RouterCredit = RouterCredit {} }
+@derive(std.Json)
+priv struct MoonPurse { available_balance: f64 = 0.0 }
+@derive(std.Json)
+priv struct MoonReply { code: i64 = 0, data: MoonPurse = MoonPurse {}, scode: str = "", status: bool = false }
+@derive(std.Json)
+priv struct FlowPerson { totalBalance: str = "" }
+@derive(std.Json)
+priv struct FlowReply { code: i64 = 0, message: Option<str> = .None, data: Option<FlowPerson> = .None }
+@derive(std.Json)
+priv struct SeekPurse { currency: str = "", total_balance: str = "" }
+@derive(std.Json)
+priv struct SeekReply { balance_infos: Option<Vec<SeekPurse>> = .None }
+@derive(std.Json)
+priv struct SubLimits { daily_limit_usd: Option<f64> = .None, weekly_limit_usd: Option<f64> = .None, monthly_limit_usd: Option<f64> = .None }
+@derive(std.Json)
+priv struct SubReply { balance: Option<f64> = .None, remaining: Option<f64> = .None, isValid: Option<bool> = .None, subscription: Option<SubLimits> = .None }
+@derive(std.Json)
+priv struct OwnerQuota { total_available: f64 = 0.0 }
+@derive(std.Json)
+priv struct TokenQuota { total_available: f64 = 0.0, unlimited_quota: bool = false, user_quota: Option<OwnerQuota> = .None }
+@derive(std.Json)
+priv struct TokenUse { code: bool = false, message: str = "", data: TokenQuota = TokenQuota {} }
+@derive(std.Json)
+priv struct UnitReply { quota_per_unit: f64 = 0.0 }
+@derive(std.Json)
+priv struct StatusReply { data: UnitReply = UnitReply {} }
+@derive(std.Json)
+priv struct ProxyPoints { totalPoints: f64 = 0.0 }
+@derive(std.Json)
+priv struct ProxyReply { success: bool = false, message: str = "", error_code: i64 = 0, data: Option<ProxyPoints> = .None }
+
+/// Reads the reply to the last call.
+pub fn Weighing.hear(mut w: Weighing, status: u16, reply: str) -> Weighed {
+    if status != 200 { return .Lost("status code: $status") }
+    w.step += 1
+    let origin = w.channel.origin()
+    let key = first_key(w.channel.key)
+    match w.channel.kind {
+        10 => {
+            let r = std.json.decode<ProxyReply>(reply) ?? return .Lost(NOT_JSON)
+            if !r.success { return .Lost("code: ${r.error_code}, message: ${without_key(r.message, key)}") }
+            .Got((r.data ?? ProxyPoints {}).totalPoints)
+        },
+        12 => .Got((std.json.decode<GrantReply>(reply) ?? return .Lost(NOT_JSON)).total_remaining),
+        13 => .Got((std.json.decode<GrantReply>(reply) ?? return .Lost(NOT_JSON)).total_available),
+        20 => {
+            let r = std.json.decode<RouterReply>(reply) ?? return .Lost(NOT_JSON)
+            .Got(r.data.total_credits - r.data.total_usage)
+        },
+        25 => {
+            let r = std.json.decode<MoonReply>(reply) ?? return .Lost(NOT_JSON)
+            if !r.status || r.code != 0 { return .Lost("failed to update moonshot balance, status: ${r.status}, code: ${r.code}, scode: ${r.scode}") }
+            if w.price <= 0.0 { .Lost("The recharge price must be greater than zero") } else { .Got(r.data.available_balance / w.price) }
+        },
+        40 => {
+            let r = std.json.decode<FlowReply>(reply) ?? return .Lost(NOT_JSON)
+            if r.code != 20_000 { return .Lost("code: ${r.code}, message: ${without_key(r.message ?? "", key)}") }
+            .Got(std.num.parse_f64((r.data ?? FlowPerson {}).totalBalance.trim()) ?? return .Lost(NOT_JSON))
+        },
+        43 => seek_balance((std.json.decode<SeekReply>(reply) ?? return .Lost(NOT_JSON)).balance_infos ?? [], w.rate),
+        59 => {
+            let r = std.json.decode<SubReply>(reply) ?? return .Lost(NOT_JSON)
+            if r.isValid is .Some(ok) { if !ok { return .Lost("Sub2API key is invalid (isValid=false)") } }
+            let left = r.remaining ?? (r.balance ?? return .Lost("Sub2API /v1/usage response is missing remaining and balance fields (the key may belong to a subscription group without an available balance)"))
+            if r.subscription is .Some(s) {
+                if s.daily_limit_usd.is_none() && s.weekly_limit_usd.is_none() && s.monthly_limit_usd.is_none() {
+                    return .Lost("Sub2API /v1/usage reports an unlimited subscription without a finite balance")
+                }
+            }
+            .Got(left)
+        },
+        60 => {
+            if w.step == 1 {
+                let r = std.json.decode<TokenUse>(reply) ?? return .Lost(NOT_JSON)
+                if !r.code { return .Lost("New API usage query failed: ${without_key(r.message, key)}") }
+                w.held = match (r.data.unlimited_quota, r.data.user_quota) {
+                    (false, .None) => r.data.total_available,
+                    (false, .Some(own)) => std.num.min(r.data.total_available, own.total_available),
+                    (true, .Some(own)) => own.total_available,
+                    (true, .None) => return .Lost("The upstream key has unlimited quota. Turn on \"Allow querying user quota\" for this key on the upstream to see the real balance."),
+                }
+                return .More(get_call("$origin/api/status", "") ?? return .Lost(BAD_ADDRESS))
+            }
+            let unit = (std.json.decode<StatusReply>(reply) ?? return .Lost(NOT_JSON)).data.quota_per_unit
+            if unit <= 0.0 { .Lost("New API /api/status response is missing quota_per_unit") } else { .Got(w.held / unit) }
+        },
+        _ => {
+            if w.step == 1 {
+                let r = std.json.decode<PlanReply>(reply) ?? return .Lost(NOT_JSON)
+                w.held = r.hard_limit_usd
+                let today = day_text(w.now)
+                let from = if r.has_payment_method { "${today[0..7]}-01" } else { day_text(w.now - 100 * 86_400) }
+                return .More(get_call("$origin/v1/dashboard/billing/usage?start_date=$from&end_date=$today", key) ?? return .Lost(BAD_ADDRESS))
+            }
+            .Got(w.held - (std.json.decode<UsageReply>(reply) ?? return .Lost(NOT_JSON)).total_usage / 100.0)
+        },
+    }
+}
+
+/// DeepSeek's wallets: the dollars, or the yuan at the market rate when there are no dollars.
+priv fn seek_balance(purses: [SeekPurse], rate: f64) -> Weighed {
+    let dollars: Option<f64> = .None
+    let yuan: Option<f64> = .None
+    for p in purses {
+        let n = std.num.parse_f64(p.total_balance.trim()) ?? return .Lost(NOT_JSON)
+        if p.currency == "USD" && dollars.is_none() { dollars = .Some(n) }
+        if p.currency == "CNY" && yuan.is_none() { yuan = .Some(n) }
+    }
+    if dollars is .Some(d) { if d < 0.0 { return .Lost("USD balance must be non-negative") } else if d > 0.0 { return .Got(d) } }
+    let .Some(y) = yuan else { return if dollars.is_some() { .Got(0.0) } else { .Lost("currency USD or CNY not found") } }
+    if rate <= 0.0 { return .Lost("USD exchange rate must be greater than zero") }
+    if y < 0.0 { .Lost("CNY balance must be non-negative") } else { .Got(y / rate) }
+}
+
+/// Keeps what a query told. As in the original, a failure is only noted next to an earlier balance.
+pub fn file_balance(id: i64, told: Result<f64, str>) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    match told {
+        .Ok(left) => { let _ = sql"UPDATE channels SET balance = $left, balance_updated_time = ${now_s()}, balance_error = '' WHERE id = $id".exec()? },
+        .Err(why) => { let _ = sql"UPDATE channels SET balance_error = $why WHERE id = $id AND balance_updated_time > 0".exec()? },
+    }
+}
+
+/// `GET /api/channel/update_balance/:id`: asks the provider now.
+pub fn plan_balance(req: http.Request, id: i64, rid: str) -> Planned needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if keep_out(req) is .Some(no) { return .Refuse(no) }
+    let .Some(c) = Channel.find(id) else { return .Refuse(refuse("Channel not found")) }
+    let .Some(w) = Weighing.of(move c) else { return .Refuse(refuse("Not implemented yet")) }
+    match w.start() {
+        .Ok(call) => .Send { flight: Flight.for_errand(Errand { step: .Balance, scale: .Some(w) }, rid), upstream: call },
+        .Err(why) => .Refuse(refuse(why)),
+    }
+}
+
+/// Carries on a list of models or a balance.
+pub fn upstream_step(mut e: Errand, status: u16, reply: str) -> Next needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if e.fetch is .Some(_) {
+        let taken = std.mem.replace(mut e.fetch, .None)
+        let .Some(f) = move taken else { return .Done(refuse("Failed to fetch models")) }
+        let next = f.go_on(status, reply)
+        e.fetch = .Some(move f)
+        return next
+    }
+    let taken = std.mem.replace(mut e.scale, .None)
+    let .Some(w) = move taken else { return .Done(refuse("Failed to query balance")) }
+    let id = w.channel.id
+    match w.hear(status, reply) {
+        .More(call) => {
+            e.scale = .Some(move w)
+            .Call(call)
+        },
+        .Got(left) => {
+            file_balance(id, .Ok(left))?
+            let detail = if Channel.find(id) is .Some(now) { now.detail_json() } else { "null" }
+            .Done(json_reply(200, "{\"success\":true,\"message\":\"\",\"balance\":${jnum(left)},\"balance_detail\":$detail}"))
+        },
+        .Lost(why) => {
+            file_balance(id, .Err(why.clone()))?
+            .Done(refuse(why))
+        },
+    }
+}
+
+/// `GET /api/channel/update_balance`: asks for all balances in the background.
+pub fn weigh_all() -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let (c, new) = queue_chore("channel_balance", "")?
+    let words = if new { "Balance update started in the background" } else { "A balance update is already running" }
+    json_reply(200, "{\"data\":{\"started\":$new,\"task_id\":${jstr(c.task_id)},\"status\":${jstr(c.status)}},\"message\":${jstr(words)},\"success\":true}")
+}
+
+test "balances of the providers" {
+    let c = Channel.blank(1, "sk-1", "https://up.test/")
+    let w = Weighing { channel: c, now: 1_767_225_600, price: 7.0, rate: 7.0 }
+    let more = w.hear(200, "{\"has_payment_method\":false,\"hard_limit_usd\":120.5}")
+    assert more is .More(_)
+    assert (match w.hear(200, "{\"total_usage\":2050}") { .Got(n) => n, _ => 0.0 }) == 100.0
+    let own = Weighing { channel: Channel.blank(60, "sk-1", "https://up.test"), now: 0, price: 7.0, rate: 7.0 }
+    assert own.hear(200, "{\"code\":true,\"data\":{\"total_available\":0,\"unlimited_quota\":true}}") is .Lost(_)
+    own.step = 0
+    assert own.hear(200, "{\"code\":true,\"message\":\"ok\",\"data\":{\"total_available\":900,\"unlimited_quota\":false,\"user_quota\":{\"total_available\":500}}}") is .More(_)
+    assert (match own.hear(200, "{\"data\":{\"quota_per_unit\":100}}") { .Got(n) => n, _ => 0.0 }) == 5.0
+    assert (match seek_balance([SeekPurse { currency: "USD", total_balance: "0" }, SeekPurse { currency: "CNY", total_balance: "14" }], 7.0) { .Got(n) => n, _ => 0.0 }) == 2.0
+    assert seek_balance([], 7.0) is .Lost(_)
+}
+
+test "each provider's own address" {
+    assert Channel.blank(17, "k", "").address("/v1/chat/completions", "m") == "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
+    assert Channel.blank(26, "k", "glm-coding-plan").address("/v1/chat/completions", "m") == "https://open.bigmodel.cn/api/coding/paas/v4/chat/completions"
+    assert Channel.blank(45, "k", "").address("/v1/chat/completions", "bot-1") == "https://ark.cn-beijing.volces.com/api/v3/bots/chat/completions"
+    assert Channel.blank(8, "k", "https://my.test/{model}/chat").address("/v1/chat/completions", "m") == "https://my.test/m/chat"
+    assert Channel.blank(27, "k", "").address("/v1/chat/completions", "m") == "https://api.perplexity.ai/chat/completions"
+    assert Channel.blank(1, "k", "http://a.test/").address("/v1/embeddings", "m") == "http://a.test/v1/embeddings"
+}

@@ -49,6 +49,7 @@ priv struct AuditBody {
     password: str = "",
     @std.Json(rename: "type") kind: i64 = 0,
     channel: Option<AuditChannel> = .None,
+    ids: Option<Vec<i64>> = .None,
 }
 
 /// Apart from the rest, as the value of a setting is text.
@@ -205,6 +206,36 @@ pub fn Audit.of(req: http.Request, path: str) -> Option<Audit> needs { sql.Db, s
             a.params.push(("status", "${b.status}"))
             a.params.push(("changed", "${was != b.status}"))
         },
+        "DELETE /api/channel/disabled" | "POST /api/channel/disabled/clear" => {
+            let n = sql"SELECT count(*) FROM channels WHERE status IN (2, 3)".scalar<i64>() ?? 0
+            a.done("channel.delete_disabled", "Deleted all disabled channels ($n)")
+            a.params.push(("count", "$n"))
+        },
+        "POST /api/channel/copy/:id" => {
+            let name = if Channel.find(id) is .Some(c) { "${c.name}${if req_suffix(req) is .Some(s) { s } else { "_copy" }}" } else { "" }
+            a.done("channel.copy", "Copied channel (source ID: $id) to $name")
+            a.params.push(("sourceId", "$id"))
+            a.params.push(("name", jstr(name)))
+        },
+        "POST /api/channel/batch" | "POST /api/channel/batch/tag" | "POST /api/channel/status/batch" => {
+            let ids = b.ids ?? []
+            let n: i64 = 0
+            for one in ids {
+                if Channel.find(one) is .Some(c) { if !asked.ends_with("status/batch") || c.status != b.status { n += 1 } }
+            }
+            if asked.ends_with("/tag") {
+                a.done("channel.tag_batch_set", "Batch set tag for ${ids.len()} channels")
+                a.params.push(("count", "${ids.len()}"))
+            } else if asked.ends_with("status/batch") {
+                a.done("channel.status_update_batch", "Batch updated channel status ($n/${ids.len()} changed)")
+                a.params.push(("count", "$n"))
+                a.params.push(("total", "${ids.len()}"))
+                a.params.push(("status", "${b.status}"))
+            } else {
+                a.done("channel.delete_batch", "Batch deleted $n channels")
+                a.params.push(("count", "$n"))
+            }
+        },
         "POST /api/redemption" => {
             let each = dollars(b.quota)
             a.done("redemption.create", "Created ${b.count} redemption codes named ${b.name} ($each each)")
@@ -331,6 +362,11 @@ pub fn Audit.end(move a: Audit, reply: http.Response, rid: str) needs { sql.Db, 
         let made: Option<i64> = sql"SELECT max(id) FROM users".scalar_opt<i64>() ?? .None
         a.params.push(("target_user_id", "${made ?? 0}"))
     }
+    if a.action == "channel.copy" {
+        let made: Option<i64> = sql"SELECT max(id) FROM channels".scalar_opt<i64>() ?? .None
+        a.content = "${a.content} (new ID: ${made ?? 0})"
+        a.params.push(("id", "${made ?? 0}"))
+    }
     if !success { a.params = keep_plain(a.params) }
     let pairs: Vec<str> = []
     a.params.sort_by_key({ p => p.0.clone() })
@@ -344,6 +380,12 @@ pub fn Audit.end(move a: Audit, reply: http.Response, rid: str) needs { sql.Db, 
         request: if shows { "{\"method\":${jstr(a.method)},\"route\":${jstr(a.route)},\"path\":${jstr(a.route)},\"status\":$status,\"success\":$success}" } else { "" },
         method: a.method.clone(), route: a.route.clone(), status, success, ip: a.ip.clone(), agent: a.agent.clone(),
     }, rid)?
+}
+
+/// The name's ending a copied channel is asked to get.
+priv fn req_suffix(req: http.Request) -> Option<str> {
+    let query = std.text.from_utf8_lossy(req.query())
+    if query.contains("suffix=") { .Some(query_value(query, "suffix")) } else { .None }
 }
 
 /// What a balance would have become means nothing once the change was refused.
