@@ -47,6 +47,7 @@ const shop = http.createServer((req, res) => {
   const root = await open('root', 'rootpass123');
   await step('administrator sets the gateway up', async () => {
     await root.goto(base + '/system-settings/billing/payment');
+    await root.getByRole('tab', { name: 'Epay' }).click();
     const fill = async (label, value) => root.getByLabel(label, { exact: true }).fill(value);
     await fill('Epay endpoint', 'http://127.0.0.1:9102/pay/');
     await fill('Epay endpoint', 'http://127.0.0.1:9102');
@@ -56,6 +57,7 @@ const shop = http.createServer((req, res) => {
     await root.getByRole('button', { name: 'Save all settings' }).click();
     await root.waitForTimeout(500);
     await root.reload();
+    await root.getByRole('tab', { name: 'Epay' }).click();
     expect(await root.getByLabel('Epay merchant ID', { exact: true }).inputValue() === '1001', 'not kept');
     expect(await root.getByLabel('Epay secret key', { exact: true }).inputValue() === '', 'secret sent back');
   });

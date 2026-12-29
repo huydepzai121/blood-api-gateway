@@ -20,8 +20,9 @@ pub fn main() -> u8 {
             let everywhere = (std.os.env("LISTEN_ALL") ?? "") == "1"
             provide { sql.sqlite.Open(db, .{}) } {
                 create_schema()?
-                // A stand-in for GitHub, Discord and Linux DO while testing.
+                // A stand-in for GitHub, Discord and Linux DO, and one for Stripe, while testing.
                 set_option("kept.oauth_stand_in", std.os.env("OAUTH_STAND_IN") ?? "")?
+                set_option("kept.stripe_url", std.os.env("STRIPE_URL") ?? "")?
                 let options = http.ServeOptions {
                     addr: if everywhere { http.ANY_ADDR } else { http.LOOPBACK },
                     config: http.Config { max_body: MAX_REQUEST_BYTES },

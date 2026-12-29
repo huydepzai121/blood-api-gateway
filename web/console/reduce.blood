@@ -579,6 +579,7 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
                 if !key.is_empty() { keys.push(if keys.is_empty() { key } else { ",$key" }) }
             }
             s.option_items = items
+            s.option_tab = 0
             s.option_values = []
             s.option_saved = []
             s.option_rows = []
@@ -1789,15 +1790,16 @@ priv fn ask_price(mut s: State, open: bool, mut cmds: web.Cmds<Msg>) {
         if s.calls[i].ask is .Quote(_) { let _ = try s.calls.swap_remove(i) } else { i += 1 }
     }
     let n = s.wallet.count()
-    let payable = false
-    for w in 0..s.wallet.info.pay_methods.len() { if n >= s.wallet.least(w) { payable = true } }
-    if !payable || !s.wallet.info.enable_online_topup {
+    // The price before a way is picked is that of the first one the amount is enough for.
+    let way: Option<u64> = if open { .Some(s.wallet.way) } else { .None }
+    for w in 0..s.wallet.info.pay_methods.len() { if way is .None && n >= s.wallet.least(w) { way = .Some(w) } }
+    if way is .None || !s.wallet.sells() {
         s.wallet.cost = 0.0
         s.wallet.asking = false
         return
     }
     s.wallet.asking = true
-    send(mut s, .Quote(open), "POST", "/api/user/amount", "{\"amount\":$n}", mut cmds)
+    send(mut s, .Quote(open), "POST", if s.wallet.by_card(way ?? 0) { "/api/user/stripe/amount" } else { "/api/user/amount" }, "{\"amount\":$n}", mut cmds)
 }
 
 priv fn load_orders(mut s: State, mut cmds: web.Cmds<Msg>) {
@@ -2441,7 +2443,7 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             s.busy = true
             let way = s.wallet.way_part(s.wallet.way, "type")
             let body = json_object([("amount", "${s.wallet.count()}"), ("payment_method", json_text(way))])
-            send(mut s, .Pay, "POST", "/api/user/pay", body, mut cmds)
+            send(mut s, .Pay, "POST", if s.wallet.by_card(s.wallet.way) { "/api/user/stripe/pay" } else { "/api/user/pay" }, body, mut cmds)
         }
         .OpenOrders => {
             s.wallet.word = ""
@@ -3332,7 +3334,11 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
             s.busy = false
             if (std.json.decode<PayState>(body) ?? PayState {}).message == "success" {
                 s.dialog = .None
-                cmds.port(PAY_FORM, body)
+                if s.wallet.by_card(s.wallet.way) {
+                    cmds.port(LINK_OPENER, "{\"url\":${json_text((std.json.decode<PayLinkReply>(body) ?? PayLinkReply {}).data.pay_link)}}")
+                } else {
+                    cmds.port(PAY_FORM, body)
+                }
                 toast(mut s, true, "Redirecting to payment page...", mut cmds)
             } else {
                 let why = (std.json.decode<PayReply>(body) ?? PayReply {}).data

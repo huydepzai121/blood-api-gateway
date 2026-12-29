@@ -431,6 +431,8 @@ pub struct TopupInfo {
     pub amount_options: Vec<f64> = []
     pub discount: std.Map<str, f64> = std.Map.new()
     pub min_topup: i64 = 1
+    pub enable_stripe_topup: bool = false
+    pub stripe_min_topup: i64 = 1
     /// Each has a `name`, a `type`, maybe an `icon` and a smallest amount `min_topup`.
     pub pay_methods: Vec<std.Map<str, str>> = []
 }
@@ -439,7 +441,7 @@ pub struct TopupInfo {
 pub struct Order {
     pub id: i64 = 0
     pub user_id: i64 = 0
-    pub amount: i64 = 0
+    pub amount: f64 = 0.0
     pub money: f64 = 0.0
     pub trade_no: str = ""
     pub payment_method: str = ""
@@ -456,6 +458,12 @@ pub struct OrdersReply { pub success: bool = false, pub message: str = "", pub d
 /// Payment calls say `success` or `error` in `message`; the price or the error text is in `data`.
 @derive(std.Json)
 pub struct PayReply { pub message: str = "", pub data: str = "" }
+
+@derive(std.Json)
+pub struct PayLink { pub pay_link: str = "" }
+
+@derive(std.Json)
+pub struct PayLinkReply { pub data: PayLink = PayLink {} }
 
 @derive(std.Json)
 pub struct PayState { pub message: str = "" }

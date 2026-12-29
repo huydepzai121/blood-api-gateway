@@ -123,11 +123,11 @@ pub struct Errand {
     aff: str = "",
     lang: str = "",
     agent: str = "",
-    /// The order of a card payment.
-    order: str = "",
+    /// What a card payment is for.
+    sale: StripeSale = StripeSale {},
 }
 
-pub enum ErrandStep { Token, Account, Checkout }
+pub enum ErrandStep { Token, Account, Price, Checkout, Expire }
 
 /// What an errand does with a reply: another call, or the console's answer.
 pub enum Next {
@@ -211,7 +211,7 @@ priv struct TokenReply { access_token: str = "" }
 
 /// Carries an errand on with the reply to its last call.
 pub fn Errand.go_on(mut e: Errand, status: u16, reply: str) -> Next needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
-    if e.step is .Checkout { return .Done(checkout_made(e, status, reply)?) }
+    if e.step is .Price || e.step is .Checkout || e.step is .Expire { return stripe_step(mut e, status, reply)? }
     let .Some(p) = Provider.of(e.slug) else { return .Done(refuse("Unknown OAuth provider")) }
     if status == 502 || status == 504 { return .Done(refuse("Unable to connect to ${p.name} server, please try again later")) }
     if e.step is .Token {

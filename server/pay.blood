@@ -1,4 +1,4 @@
-/// Online payment through an Epay gateway, the default one of New API: a signed form takes the buyer to the
+/// Orders, and online payment through an Epay gateway, the default one of New API: a signed form takes the buyer to the
 /// gateway, and the gateway calls back once the money arrived. Prices are never taken from the browser.
 namespace server
 
@@ -16,7 +16,9 @@ priv struct Order {
 }
 
 priv fn Order.json(o: Order) -> str {
-    let out = "{\"id\":${o.id},\"user_id\":${o.user_id},\"amount\":${o.amount},\"credit_quota\":${o.credit_quota},\"money\":${jnum(o.money)},"
+    // The ratio of a group raises what a card payment buys, so its amount follows from the quota.
+    let amount = if o.payment_provider == STRIPE { jnum(o.credit_quota.to_f64() / QUOTA_PER_UNIT.to_f64()) } else { "${o.amount}" }
+    let out = "{\"id\":${o.id},\"user_id\":${o.user_id},\"amount\":$amount,\"credit_quota\":${o.credit_quota},\"money\":${jnum(o.money)},"
     out.push("\"trade_no\":${jstr(o.trade_no)},\"payment_method\":${jstr(o.payment_method)},\"payment_provider\":${jstr(o.payment_provider)},")
     out.push("\"create_time\":${o.create_time},\"complete_time\":${o.complete_time},\"status\":${jstr(o.status)}}")
     out
@@ -31,13 +33,31 @@ priv struct TradeForm { trade_no: str = "" }
 /// What the console needs to offer: ways to pay, amounts and discounts.
 pub fn topup_info() -> http.Response needs { sql.Db } {
     let on = agreed()
-    let ways = if on { setting("PayMethods") } else { "[]" }
+    let ways = if on { offered_ways() } else { "[]" }
     let out = "{\"amount_options\":${setting("payment_setting.amount_options")},\"creem_products\":\"[]\",\"discount\":${setting("payment_setting.amount_discount")},"
     out.push("\"enable_creem_topup\":false,\"enable_online_topup\":${on && gateway() is .Some(_) && !ways_to_pay().is_empty()},\"enable_redemption\":$on,")
-    out.push("\"enable_stripe_topup\":false,\"enable_waffo_pancake_topup\":false,\"enable_waffo_topup\":false,\"min_topup\":${setting_int("MinTopUp")},")
-    out.push("\"pay_methods\":$ways,\"payment_compliance_confirmed\":$on,\"payment_compliance_terms_version\":\"v1\",\"stripe_min_topup\":1,")
+    out.push("\"enable_stripe_topup\":${stripe_on()},\"enable_waffo_pancake_topup\":false,\"enable_waffo_topup\":false,\"min_topup\":${setting_int("MinTopUp")},")
+    out.push("\"pay_methods\":$ways,\"payment_compliance_confirmed\":$on,\"payment_compliance_terms_version\":\"v1\",\"stripe_min_topup\":${setting_int("StripeMinTopUp")},")
     out.push("\"topup_link\":${jstr(setting("TopUpLink"))},\"waffo_min_topup\":1,\"waffo_pancake_min_topup\":1,\"waffo_pay_methods\":null}")
     ok_data(out)
+}
+
+/// The ways to pay, with Stripe among them while it is set up.
+priv fn offered_ways() -> str needs { sql.Db } {
+    if !stripe_on() { return setting("PayMethods") }
+    let least = setting_int("StripeMinTopUp")
+    let out: Vec<str> = []
+    let listed = false
+    for way in std.json.decode<Vec<std.Map<str, str>>>(setting("PayMethods")) ?? [] {
+        let one = way.clone()
+        if (one.get("type") ?? "") == STRIPE && !listed {
+            listed = true
+            if (std.num.parse_i64(one.get("min_topup") ?? "") ?? -1) < least { let _ = one.insert("min_topup", "$least") }
+        }
+        out.push(std.json.encode(one))
+    }
+    if !listed { out.push("{\"color\":\"#635BFF\",\"min_topup\":\"$least\",\"name\":\"Stripe\",\"type\":\"stripe\"}") }
+    jlist(out)
 }
 
 priv struct Gateway { address: str, id: str, key: str }
@@ -61,12 +81,20 @@ priv fn pay_error(text: str) -> http.Response { json_reply(200, "{\"message\":\"
 
 /// Price in the gateway's currency: dollars × price × ratio of the buyer's group × discount of that amount.
 priv fn cost_of(me: User, amount: i64) -> f64 needs { sql.Db } {
-    let ratios = std.json.decode<std.Map<str, f64>>(setting("TopupGroupRatio")) ?? std.Map.new()
-    let discounts = std.json.decode<std.Map<str, f64>>(setting("payment_setting.amount_discount")) ?? std.Map.new()
-    let ratio = ratios.get(me.grp) ?? 1.0
-    let discount = discounts.get("$amount") ?? 1.0
     let price = std.num.parse_f64(setting("Price").trim()) ?? 0.0
-    amount.to_f64() * price * (if ratio == 0.0 { 1.0 } else { ratio }) * (if discount <= 0.0 { 1.0 } else { discount })
+    amount.to_f64() * price * group_ratio(me) * amount_discount(amount)
+}
+
+priv fn group_ratio(me: User) -> f64 needs { sql.Db } {
+    let ratios = std.json.decode<std.Map<str, f64>>(setting("TopupGroupRatio")) ?? std.Map.new()
+    let ratio = ratios.get(me.grp) ?? 1.0
+    if ratio == 0.0 { 1.0 } else { ratio }
+}
+
+priv fn amount_discount(amount: i64) -> f64 needs { sql.Db } {
+    let discounts = std.json.decode<std.Map<str, f64>>(setting("payment_setting.amount_discount")) ?? std.Map.new()
+    let discount = discounts.get("$amount") ?? 1.0
+    if discount <= 0.0 { 1.0 } else { discount }
 }
 
 priv fn amount_problem(me: User, amount: i64) -> Option<str> needs { sql.Db } {
@@ -177,7 +205,7 @@ priv fn payment_accepted(query: str) -> bool needs { sql.Db, std.sys.Clock } fai
     let .Some(sign) = signature(params, g.key) else { return false }
     if !same_text(sign, query_value(query, "sign")) { return false }
     if query_value(query, "trade_status") != "TRADE_SUCCESS" { return true }
-    match settle_order(query_value(query, "out_trade_no"), query_value(query, "type"), true)? {
+    match settle_order(query_value(query, "out_trade_no"), query_value(query, "type"), EPAY)? {
         .Credited(o) => {
             if User.find(o.user_id) is .Some(u) {
                 note(u, LOG_TOPUP, "Online top-up succeeded, amount added: ＄${six_places(o.credit_quota * 2)}, payment amount: ${std.text.fmt_f64_fixed(o.money, 6)}", "")?
@@ -191,15 +219,18 @@ priv fn payment_accepted(query: str) -> bool needs { sql.Db, std.sys.Clock } fai
 
 priv enum Settled { Credited(Order), Already, Refused(str) }
 
+priv const WALLET_FULL: str = "Wallet quota limit exceeded"
+
 /// Marks the order paid and credits its buyer in one transaction, so it happens once or not at all.
-priv fn settle_order(trade_no: str, method: str, from_gateway: bool) -> Settled needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+/// A payment service can only settle its own orders; an administrator (`provider` empty) can settle any.
+priv fn settle_order(trade_no: str, method: str, provider: str) -> Settled needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = now_s()
     sql.tx_write<Settled>({ mut tx: sql.Tx =>
         let found = tx.query_opt<Order>(sql"SELECT ${sql.unsafe_raw(ORDER_COLUMNS)} FROM top_ups WHERE trade_no = $trade_no")?
         match found {
             .None => .Refused("Top-up order does not exist"),
             .Some(o) => {
-                if from_gateway && o.payment_provider != EPAY {
+                if !provider.is_empty() && o.payment_provider != provider {
                     .Refused("Top-up order does not exist")
                 } else if o.status == PAID {
                     .Already
@@ -212,7 +243,7 @@ priv fn settle_order(trade_no: str, method: str, from_gateway: bool) -> Settled 
                         let _ = tx.exec(sql"UPDATE top_ups SET status = $PAID, complete_time = $now, payment_method = $paid_with WHERE id = ${o.id}")?
                         .Credited(o)
                     } else {
-                        .Refused("Wallet quota limit exceeded")
+                        .Refused(WALLET_FULL)
                     }
                 }
             }
@@ -224,7 +255,7 @@ priv fn settle_order(trade_no: str, method: str, from_gateway: bool) -> Settled 
 pub fn complete_order(me: User, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let f = std.json.decode_bytes<TradeForm>(req.body_bytes()) ?? return refuse("Invalid parameters")
     if f.trade_no.is_empty() { return refuse("Invalid parameters") }
-    match settle_order(f.trade_no, "", false)? {
+    match settle_order(f.trade_no, "", "")? {
         .Credited(o) => {
             if User.find(o.user_id) is .Some(u) {
                 let other = "{\"admin_info\":{\"admin_id\":${me.id},\"admin_username\":${jstr(me.username)}}}"
@@ -251,5 +282,3 @@ pub fn list_orders(query: str, owner: Option<i64>) -> http.Response needs { sql.
     for o in rows { items.push(o.json()) }
     ok_data(page.json(total, items, ""))
 }
-
-pub fn checkout_made(_e: Errand, _status: u16, _reply: str) -> http.Response needs { sql.Db } fails { sql.Error } { refuse("Failed to start payment") }

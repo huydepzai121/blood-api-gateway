@@ -1,0 +1,303 @@
+/// Card payments through Stripe Checkout. The gateway asks Stripe for a checkout page, the buyer pays there,
+/// and Stripe's signed call to `/api/stripe/webhook` credits the wallet. The price never comes from the browser.
+namespace server
+
+pub const STRIPE: str = "stripe"
+/// As the original: at most 10,000 dollars in one purchase.
+priv const STRIPE_MOST: i64 = 10_000
+/// How old a signed call may be, in seconds.
+priv const HOOK_AGE_S: i64 = 300
+
+/// What a purchase costs, in hundredths of the currency, and the quota it brings.
+pub struct StripeSale {
+    pub amount: i64 = 0,
+    pub cents: i64 = 0,
+    pub credit: i64 = 0,
+    /// Price of one dollar of balance, in the currency.
+    pub unit: f64 = 0.0,
+}
+
+pub fn stripe_on() -> bool needs { sql.Db } {
+    agreed() && !setting("StripeApiSecret").trim().is_empty() && !setting("StripeWebhookSecret").trim().is_empty() && !setting("StripePriceId").trim().is_empty()
+}
+
+/// Where Stripe's API is. `STRIPE_URL` names a stand-in while testing.
+priv fn stripe_api(path: str) -> str needs { sql.Db } {
+    let base = option_value("kept.stripe_url", "")
+    "${if base.is_empty() { "https://api.stripe.com" } else { base }}/v1/$path"
+}
+
+priv fn cents_of(x: f64) -> i64 { (x * 100.0 + 0.500001).to_i64() }
+
+priv fn sale_of(me: User, amount: i64) -> StripeSale needs { sql.Db } {
+    let unit = std.num.parse_f64(setting("StripeUnitPrice").trim()) ?? 0.0
+    let ratio = group_ratio(me)
+    let total = amount.to_f64() * unit * ratio * amount_discount(amount)
+    // The ratio of the buyer's group raises both the price and what it buys; a discount lowers only the price.
+    let credit = (amount.to_f64() * QUOTA_PER_UNIT.to_f64() * ratio + 0.000001).to_i64()
+    StripeSale { amount, cents: cents_of(total), credit, unit }
+}
+
+priv fn sale_problem(me: User, sale: StripeSale) -> Option<str> needs { sql.Db } {
+    if !stripe_on() { return .Some("Unsupported payment channel") }
+    let least = setting_int("StripeMinTopUp")
+    if sale.amount < least { return .Some("Top-up amount cannot be less than $least") }
+    if sale.amount <= 0 { return .Some("Invalid top-up amount") }
+    if sale.amount > STRIPE_MOST { return .Some("Top-up amount cannot exceed $STRIPE_MOST") }
+    if sale.cents <= 1 || sale.credit <= 0 { return .Some("Payment amount is too low") }
+    if sale.credit > MAX_WALLET || me.quota > MAX_WALLET - sale.credit { return .Some("Wallet quota limit exceeded") }
+    .None
+}
+
+priv fn cents_text(cents: i64) -> str { std.text.fmt_f64_fixed(cents.to_f64() / 100.0, 2) }
+
+/// Whether the configured price, taken `amount` times, is exactly the total.
+priv fn StripeSale.is_plain(sale: StripeSale) -> bool {
+    let whole = sale.unit * sale.amount.to_f64() * 100.0
+    let gap = whole - sale.cents.to_f64()
+    gap < 0.0001 && gap > -0.0001
+}
+
+/// The total in the smallest unit of `currency`, as Stripe wants it, or none when it can't be charged.
+priv fn minor_amount(cents: i64, currency: str) -> Option<i64> {
+    if currency.is_empty() || cents <= 0 { return .None }
+    match currency {
+        "bhd" | "jod" | "kwd" | "omr" | "tnd" => .Some(cents * 10),
+        "bif" | "clp" | "djf" | "gnf" | "jpy" | "kmf" | "krw" | "mga" | "pyg" | "rwf" | "vnd" | "vuv" | "xaf" | "xof" | "xpf" =>
+            if cents % 100 == 0 { .Some(cents / 100) } else { .None },
+        "isk" | "ugx" => if cents % 100 == 0 { .Some(cents) } else { .None },
+        _ => .Some(cents),
+    }
+}
+
+test "amounts in the smallest unit of a currency" {
+    assert minor_amount(1234, "usd") == .Some(1234)
+    assert minor_amount(1200, "jpy") == .Some(12)
+    assert minor_amount(1234, "jpy") is .None
+    assert minor_amount(1234, "kwd") == .Some(12340)
+    assert minor_amount(1250, "isk") is .None
+    assert minor_amount(100, "") is .None
+    let plain = StripeSale { amount: 10, cents: 8000, credit: 0, unit: 8.0 }
+    let cut = StripeSale { amount: 10, cents: 7600, credit: 0, unit: 8.0 }
+    assert plain.is_plain()
+    assert !cut.is_plain()
+}
+
+/// `POST /api/user/stripe/amount`: what the amount costs by card.
+pub fn stripe_quote(me: User, req: http.Request) -> http.Response needs { sql.Db } {
+    let f = std.json.decode_bytes<PayForm>(req.body_bytes()) ?? return pay_error("Invalid parameters")
+    let sale = sale_of(me, std.num.clamp(f.amount, 0, STRIPE_MOST + 1))
+    if sale_problem(me, sale) is .Some(why) { return pay_error(why) }
+    json_reply(200, "{\"message\":\"success\",\"data\":\"${cents_text(sale.cents)}\"}")
+}
+
+priv fn stripe_call(path: str, form: str) -> Option<http.ClientRequest> needs { sql.Db } {
+    let key = setting("StripeApiSecret").trim().clone()
+    if !key.starts_with("sk_") && !key.starts_with("rk_") { return .None }
+    form_call(stripe_api(path), form, [("Authorization", "Bearer $key")])
+}
+
+/// `POST /api/user/stripe/pay`: asks Stripe for a checkout page.
+pub fn plan_stripe(req: http.Request, rid: str) -> Planned needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let failed = "Failed to start payment"
+    let .Some(me) = current_user(req) else { return .Refuse(unauthorized("Sign in to continue")) }
+    let f = std.json.decode_bytes<StripeForm>(req.body_bytes()) ?? return .Refuse(pay_error("Invalid parameters"))
+    if f.payment_method != STRIPE { return .Refuse(pay_error("Unsupported payment channel")) }
+    // The original trusts a list of domains from its environment, which is empty unless someone fills it.
+    if !f.success_url.is_empty() { return .Refuse(json_reply(400, "{\"data\":\"\",\"message\":\"Payment success redirect URL is not in the trusted domain list\",\"success\":false}")) }
+    if !f.cancel_url.is_empty() { return .Refuse(json_reply(400, "{\"data\":\"\",\"message\":\"Payment cancel redirect URL is not in the trusted domain list\",\"success\":false}")) }
+    let sale = sale_of(me, std.num.clamp(f.amount, 0, STRIPE_MOST + 1))
+    if sale_problem(me, sale) is .Some(why) { return .Refuse(pay_error(why)) }
+    let errand = Errand { step: .Checkout, user_id: me.id, sale }
+    let price = percent(setting("StripePriceId").trim())
+    if errand.sale.is_plain() {
+        let item: Vec<(str, str)> = [("line_items[0][price]", setting("StripePriceId").trim().clone()), ("line_items[0][quantity]", "${errand.sale.amount}")]
+        let .Some(call) = checkout_call(me, item) else { return .Refuse(pay_error(failed)) }
+        return .Send { flight: Flight.for_errand(errand, rid), upstream: call }
+    }
+    // A changed total needs the product and the currency of the price first.
+    errand.step = .Price
+    let key = setting("StripeApiSecret").trim().clone()
+    if !key.starts_with("sk_") && !key.starts_with("rk_") { return .Refuse(pay_error(failed)) }
+    let ask = (try http.ClientRequest.get(stripe_api("prices/$price")).with_bearer(key)).ok() ?? return .Refuse(pay_error(failed))
+    .Send { flight: Flight.for_errand(errand, rid), upstream: ask.with_timeout(CALL_LIMIT) }
+}
+
+@derive(std.Json)
+priv struct StripeForm { amount: i64 = 0, payment_method: str = "", success_url: str = "", cancel_url: str = "" }
+
+priv fn checkout_call(me: User, item: [(str, str)]) -> Option<http.ClientRequest> needs { sql.Db } {
+    let home = trimmed_base(setting("ServerAddress"))
+    let form: Vec<(str, str)> = [
+        ("mode", "payment"), ("success_url", "$home/usage-logs"), ("cancel_url", "$home/wallet"),
+        ("allow_promotion_codes", if setting_on("StripePromotionCodesEnabled") { "true" } else { "false" }),
+    ]
+    for (name, value) in item { form.push((name.clone(), value.clone())) }
+    let customer = sql"SELECT stripe_customer FROM users WHERE id = ${me.id}".scalar_opt<str>() ?? .None
+    let known = customer ?? ""
+    if known.is_empty() {
+        if !me.email.is_empty() { form.push(("customer_email", me.email.clone())) }
+        form.push(("customer_creation", "always"))
+    } else {
+        form.push(("customer", known))
+    }
+    stripe_call("checkout/sessions", form_text(form))
+}
+
+@derive(std.Json)
+priv struct StripePrice {
+    active: bool = false
+    @std.Json(rename: "type")
+    kind: str = ""
+    billing_scheme: str = ""
+    currency: str = ""
+    product: str = ""
+    tax_behavior: Option<str> = .None
+    unit_amount: Option<i64> = .None
+    unit_amount_decimal: Option<str> = .None
+    custom_unit_amount: Option<StripeRange> = .None
+    transform_quantity: Option<StripeDivide> = .None
+}
+
+@derive(std.Json)
+priv struct StripeRange { minimum: Option<i64> = .None }
+
+@derive(std.Json)
+priv struct StripeDivide { divide_by: Option<i64> = .None }
+
+@derive(std.Json)
+priv struct StripeSession { id: str = "", url: Option<str> = .None, currency: str = "", amount_subtotal: Option<i64> = .None, status: Option<str> = .None }
+
+priv fn stripe_trade_no(session: str) -> str { "stripe_${digest(session)[0..32]}" }
+
+/// Carries a card payment on with Stripe's reply.
+pub fn stripe_step(mut e: Errand, status: u16, reply: str) -> Next needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let failed = "Failed to start payment"
+    if status != 200 || e.step is .Expire { return .Done(pay_error(failed)) }
+    let .Some(me) = User.find(e.user_id) else { return .Done(pay_error("User does not exist")) }
+    if e.step is .Price {
+        let p = std.json.decode<StripePrice>(reply) ?? return .Done(pay_error(failed))
+        let usable = p.active && p.kind == "one_time" && p.billing_scheme == "per_unit" && p.custom_unit_amount is .None && p.transform_quantity is .None && !p.product.is_empty()
+        if !usable { return .Done(pay_error(failed)) }
+        // The price at Stripe has to be the one set here, or the buyer would be told another total.
+        let there = std.num.parse_f64(p.unit_amount_decimal ?? "${p.unit_amount ?? 0}") ?? 0.0
+        let here = (minor_amount(1_000_000, p.currency) ?? 0).to_f64() / 10_000.0 * e.sale.unit
+        if there - here > 0.0001 || here - there > 0.0001 { return .Done(pay_error(failed)) }
+        let .Some(total) = minor_amount(e.sale.cents, p.currency) else { return .Done(pay_error(failed)) }
+        let item: Vec<(str, str)> = [
+            ("line_items[0][price_data][currency]", p.currency.clone()), ("line_items[0][price_data][product]", p.product.clone()),
+            ("line_items[0][price_data][unit_amount]", "$total"), ("line_items[0][quantity]", "1"),
+        ]
+        let tax = p.tax_behavior ?? ""
+        if tax == "exclusive" || tax == "inclusive" { item.push(("line_items[0][price_data][tax_behavior]", tax)) }
+        let .Some(call) = checkout_call(me, item) else { return .Done(pay_error(failed)) }
+        e.step = .Checkout
+        return .Call(call)
+    }
+    let got = std.json.decode<StripeSession>(reply) ?? return .Done(pay_error(failed))
+    let link = got.url ?? ""
+    if got.id.is_empty() || !link.starts_with("http") { return .Done(pay_error(failed)) }
+    let expected = minor_amount(e.sale.cents, got.currency)
+    if expected is .None || got.amount_subtotal != expected {
+        // Nobody may pay a total that differs from the one shown.
+        if (got.status ?? "") == "open" && stripe_call("checkout/sessions/${percent(got.id)}/expire", "") is .Some(call) {
+            e.step = .Expire
+            return .Call(call)
+        }
+        return .Done(pay_error(failed))
+    }
+    let money = e.sale.cents.to_f64() / 100.0
+    let trade_no = stripe_trade_no(got.id)
+    let _ = sql"INSERT INTO top_ups(user_id, amount, credit_quota, money, trade_no, payment_method, payment_provider, create_time, status) VALUES(${me.id}, ${e.sale.amount}, ${e.sale.credit}, $money, $trade_no, $STRIPE, $STRIPE, ${now_s()}, $UNPAID)".exec()?
+    .Done(json_reply(200, "{\"data\":{\"pay_link\":${jstr(link)}},\"message\":\"success\"}"))
+}
+
+// ── Stripe's calls ───────────────────────────────────────────────────────────
+
+/// Whether `header` (`t=…,v1=…`) signs `body` with the webhook secret, not long ago.
+priv fn is_signed(header: str, body: str, secret: str, now: i64) -> bool {
+    let at = ""
+    let marks: Vec<str> = []
+    for part in header.split(",") {
+        let cut = (try part.find("=")).ok() ?? continue
+        let value = part[cut + 1..part.len()].trim().clone()
+        match part[0..cut].trim().clone() {
+            "t" => at = value,
+            "v1" => marks.push(value),
+            _ => {},
+        }
+    }
+    let sent = std.num.parse_i64(at) ?? return false
+    if sent > now + HOOK_AGE_S || sent < now - HOOK_AGE_S { return false }
+    let want = std.enc.hex_str(std.crypto.hmac_sha256(std.bytes.of_str(secret), std.bytes.of_str("$at.$body")))
+    let good = false
+    for mark in marks { if same_text(mark, want) { good = true } }
+    good
+}
+
+test "Stripe's signature" {
+    // Made with: printf '1700000000.{"id":"evt_1"}' | openssl dgst -sha256 -hmac whsec_test
+    let body = "{\"id\":\"evt_1\"}"
+    let sign = "c89214b5b5da833daed6f0b8c5bb6bd58cea9022bd80ccc78230f3942d632925"
+    assert is_signed("t=1700000000,v1=$sign", body, "whsec_test", 1_700_000_010)
+    assert is_signed("t=1700000000,v1=00,v1=$sign,v0=1", body, "whsec_test", 1_700_000_010)
+    assert !is_signed("t=1700000000,v1=$sign", body, "whsec_test", 1_700_000_400)
+    assert !is_signed("t=1700000001,v1=$sign", body, "whsec_test", 1_700_000_010)
+    assert !is_signed("t=1700000000,v1=$sign", "{}", "whsec_test", 1_700_000_010)
+    assert !is_signed("", body, "whsec_test", 0)
+}
+
+@derive(std.Json)
+priv struct HookObject { id: str = "", status: Option<str> = .None, payment_status: Option<str> = .None, customer: Option<str> = .None }
+
+@derive(std.Json)
+priv struct HookData { object: HookObject = HookObject {} }
+
+@derive(std.Json)
+priv struct HookEvent {
+    @std.Json(rename: "type")
+    kind: str = ""
+    data: HookData = HookData {}
+}
+
+/// `POST /api/stripe/webhook`. Stripe repeats a call until it is answered with 200, so an order credits once.
+pub fn stripe_news(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if !stripe_on() { return http.Response.status(403) }
+    let body = std.text.from_utf8_lossy(req.body_bytes())
+    if !is_signed(req.header("Stripe-Signature") ?? "", body, setting("StripeWebhookSecret").trim(), now_s()) { return http.Response.status(400) }
+    // Events about other things may have another shape; they are not for us.
+    let event = std.json.decode<HookEvent>(body) ?? return http.Response.status(200)
+    let o = event.data.object
+    let trade_no = if o.id.is_empty() { "" } else { stripe_trade_no(o.id) }
+    match event.kind {
+        "checkout.session.completed" => {
+            // A slow way to pay tells later whether the money arrived.
+            if (o.status ?? "") != "complete" || (o.payment_status ?? "") != "paid" { return http.Response.status(200) }
+            stripe_paid(trade_no, o.customer ?? "")?
+        }
+        "checkout.session.async_payment_succeeded" => stripe_paid(trade_no, o.customer ?? "")?,
+        "checkout.session.async_payment_failed" => stripe_over(trade_no, "failed")?,
+        "checkout.session.expired" => stripe_over(trade_no, "expired")?,
+        _ => http.Response.status(200),
+    }
+}
+
+priv fn stripe_over(trade_no: str, state: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE top_ups SET status = $state WHERE trade_no = $trade_no AND payment_provider = $STRIPE AND status = $UNPAID".exec()?
+    http.Response.status(200)
+}
+
+priv fn stripe_paid(trade_no: str, customer: str) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    match settle_order(trade_no, STRIPE, STRIPE)? {
+        .Credited(o) => {
+            if !customer.is_empty() { let _ = sql"UPDATE users SET stripe_customer = $customer WHERE id = ${o.user_id}".exec()? }
+            if User.find(o.user_id) is .Some(u) {
+                note(u, LOG_TOPUP, "Online top-up succeeded, amount added: ＄${six_places(o.credit_quota * 2)}, payment amount: ${jnum(o.money)}", "")?
+            }
+            http.Response.status(200)
+        }
+        .Already => http.Response.status(200),
+        // A full wallet may have room later: Stripe tries again for some days.
+        .Refused(why) => http.Response.status(if why == WALLET_FULL { 503 } else { 200 }),
+    }
+}

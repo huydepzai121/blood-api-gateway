@@ -211,8 +211,14 @@ pub fn Wallet.count(w: Wallet) -> i64 { std.num.parse_i64(w.amount.trim()) ?? 0 
 pub fn Wallet.least(w: Wallet, i: u64) -> i64 {
     if i >= w.info.pay_methods.len() { return w.info.min_topup }
     let own = w.info.pay_methods[i].get_cloned_str("min_topup") ?? ""
-    std.num.max(w.info.min_topup, std.num.parse_i64(own.trim()) ?? 0)
+    std.num.max(if w.by_card(i) { w.info.stripe_min_topup } else { w.info.min_topup }, std.num.parse_i64(own.trim()) ?? 0)
 }
+
+/// Whether way `i` is Stripe, which has its own price and its own calls.
+pub fn Wallet.by_card(w: Wallet, i: u64) -> bool { i < w.info.pay_methods.len() && w.way_part(i, "type") == "stripe" }
+
+/// Whether balance can be bought here at all.
+pub fn Wallet.sells(w: Wallet) -> bool { w.info.enable_online_topup || w.info.enable_stripe_topup }
 
 pub fn Wallet.way_part(w: Wallet, i: u64, name: str) -> str {
     if i >= w.info.pay_methods.len() { return "" }

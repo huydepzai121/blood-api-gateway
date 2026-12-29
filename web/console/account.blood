@@ -51,7 +51,7 @@ pub fn draw_wallet(s: State, mut v: web.View<Msg>) {
                         v.div { v =>
                             v.class("group-data-[size=sm]/card:px-3 p-3 sm:p-5 space-y-4 sm:space-y-6")
                             v.attr("data-slot", "card-content")
-                            if s.wallet.info.enable_online_topup {
+                            if s.wallet.sells() {
                                 pay_form(s, mut v)
                             } else if s.wallet.ready {
                                 v.div { v =>
@@ -337,6 +337,8 @@ priv fn way_icon(w: Wallet, i: u64, mut v: web.View<Msg>) {
     let kind = w.way_part(i, "type")
     if kind == "alipay" || kind == "wxpay" {
         icon(mut v, "brand-$kind", "1", "em h-4 w-4")
+    } else if kind == "stripe" {
+        icon(mut v, "brand-stripe", "24", "[&>path]:stroke-current h-4 w-4")
     } else {
         icon(mut v, "credit-card", "24", "h-4 w-4")
     }
@@ -787,7 +789,7 @@ priv fn order_card(s: State, o: Order, mut v: web.View<Msg>) {
                     v.attr("data-slot", "label")
                     v.text("Payment Method")
                 }
-                leaf(mut v, "div", "text-sm font-medium", match o.payment_method { "alipay" => "Alipay", "wxpay" => "WeChat Pay", _ => o.payment_method.clone() })
+                leaf(mut v, "div", "text-sm font-medium", match o.payment_method { "alipay" => "Alipay", "wxpay" => "WeChat Pay", "stripe" => "Stripe", _ => o.payment_method.clone() })
             }
             box(mut v, "space-y-1") { v =>
                 v.label { v =>
@@ -795,7 +797,7 @@ priv fn order_card(s: State, o: Order, mut v: web.View<Msg>) {
                     v.attr("data-slot", "label")
                     v.text("Amount")
                 }
-                leaf(mut v, "div", "text-sm font-semibold", "$$${grouped(o.amount)}")
+                leaf(mut v, "div", "text-sm font-semibold", "$$${local_price(o.amount)}")
             }
             box(mut v, "space-y-1") { v =>
                 v.label { v =>

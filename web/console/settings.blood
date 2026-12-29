@@ -830,6 +830,84 @@ priv fn special_part(s: State, name: str, mut v: web.View<Msg>) {
                 }
             }
         }
+        "pay-tabs" => {
+            v.div { v =>
+                v.class("group/tabs min-w-0 overflow-x-auto pb-1")
+                if true { v.attr("data-horizontal", "") }
+                v.attr("data-orientation", "horizontal")
+                v.attr("data-slot", "tabs")
+                v.div { v =>
+                    v.class(TABS_PAY)
+                    v.attr("role", "tablist")
+                    v.attr("data-orientation", "horizontal")
+                    v.attr("data-slot", "tabs-list")
+                    v.attr("data-variant", "default")
+                    for i in 0u32..6u32 {
+                        let label = ["General", "Epay", "Stripe", "Creem", "Waffo Pancake", "Waffo"][i.to_u64()]
+                        v.button { v =>
+                            v.class(TAB_WIDE)
+                            v.attr("type", "button")
+                            v.attr("role", "tab")
+                            v.attr("aria-selected", if i == s.option_tab { "true" } else { "false" })
+                            if i == s.option_tab { v.attr("data-active", "") }
+                            v.attr("data-slot", "tabs-trigger")
+                            v.on_click(.OptionTab(i))
+                            v.text(label)
+                        }
+                    }
+                }
+            }
+        }
+        "epay-reminder" => {
+            v.div { v =>
+                v.class(ALERT_PLAIN)
+                v.attr("data-slot", "alert")
+                v.attr("role", "alert")
+                icon(mut v, "shield-alert", "24", "h-4 w-4")
+                v.div { v =>
+                    v.class(ALERT_HEADING)
+                    v.attr("data-slot", "alert-title")
+                    v.text("Epay safety reminder")
+                }
+                v.div { v =>
+                    v.class(ALERT_TEXT)
+                    v.attr("data-slot", "alert-description")
+                    v.text("Epay is a payment protocol, not a specific official website. Verify the provider yourself and do not trust random third-party Epay deployments.")
+                }
+            }
+        }
+        "stripe-hook" => {
+            box(mut v, "rounded-md bg-blue-50 p-4 text-sm text-blue-900 dark:bg-blue-950 dark:text-blue-100") { v =>
+                leaf(mut v, "p", "mb-2 font-medium", "Webhook Configuration:")
+                v.ul { v =>
+                    v.class("list-inside list-disc space-y-1")
+                    v.li { v =>
+                        v.text("Webhook URL:")
+                        v.text(" ")
+                        leaf(mut v, "code", HOOK_CODE, "<ServerAddress>/api/stripe/webhook")
+                    }
+                    v.li { v =>
+                        v.text("Required events:")
+                        v.text(" ")
+                        leaf(mut v, "code", HOOK_CODE, "checkout.session.completed")
+                        v.text(" ")
+                        v.text("and")
+                        v.text(" ")
+                        leaf(mut v, "code", HOOK_CODE, "checkout.session.expired")
+                    }
+                    v.li { v =>
+                        v.text("Configure at:")
+                        v.text(" ")
+                        v.a("https://dashboard.stripe.com/developers") { v =>
+                            v.class("underline hover:no-underline")
+                            v.attr("target", "_blank")
+                            v.attr("rel", "noreferrer")
+                            v.text("Stripe Dashboard")
+                        }
+                    }
+                }
+            }
+        }
         "clean-logs" => {
             v.div { v =>
                 v.class("flex flex-wrap items-center gap-2")

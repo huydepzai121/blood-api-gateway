@@ -27,8 +27,9 @@ pub layer Exchange.Gateway(web_dir: str, started: i64, flights: std.sync.Shared<
                 }
             }
             let provider = asked_provider(path)
-            if !provider.is_empty() && req.method() is .Get {
-                return match plan_oauth(req, provider, rid)? {
+            let enters = !provider.is_empty() && req.method() is .Get
+            if enters || (path == "/api/user/stripe/pay" && req.method() is .Post) {
+                return match if enters { plan_oauth(req, provider, rid)? } else { plan_stripe(req, rid)? } {
                     .Refuse(r) => .Reply(r),
                     .Send { flight, upstream } => {
                         std.sync.Shared.with_mutex(flights, { mut all => all.insert(meta.request_id, move flight) })
