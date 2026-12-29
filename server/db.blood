@@ -114,7 +114,8 @@ CREATE TABLE IF NOT EXISTS oauth_flows(
   hash TEXT PRIMARY KEY, provider TEXT NOT NULL, intent TEXT NOT NULL, user_id INTEGER NOT NULL, session_hash TEXT NOT NULL,
   browser TEXT NOT NULL, aff TEXT NOT NULL, expires_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS model_prices(
-  model_name TEXT PRIMARY KEY, per_call REAL NOT NULL, input REAL NOT NULL, completion REAL NOT NULL, cache REAL NOT NULL);
+  model_name TEXT PRIMARY KEY, per_call REAL NOT NULL, input REAL NOT NULL, completion REAL NOT NULL, cache REAL NOT NULL,
+  cache_write REAL NOT NULL DEFAULT 1.25);
 CREATE TABLE IF NOT EXISTS perf_metrics(
   model_name TEXT NOT NULL, "group" TEXT NOT NULL, bucket_ts INTEGER NOT NULL, request_count INTEGER NOT NULL,
   success_count INTEGER NOT NULL, total_latency_ms INTEGER NOT NULL, ttft_sum_ms INTEGER NOT NULL, ttft_count INTEGER NOT NULL,
@@ -157,6 +158,8 @@ pub fn create_schema() needs { sql.Db } fails { sql.Error } {
     if weighed.is_err() { sql.exec_script("ALTER TABLE channels ADD COLUMN balance REAL NOT NULL DEFAULT 0; ALTER TABLE channels ADD COLUMN balance_updated_time INTEGER NOT NULL DEFAULT 0; ALTER TABLE channels ADD COLUMN balance_error TEXT NOT NULL DEFAULT ''")? }
     let billed = try sql"SELECT stripe_customer FROM users LIMIT 1".scalar_opt<str>()
     if billed.is_err() { sql.exec_script("ALTER TABLE users ADD COLUMN stripe_customer TEXT NOT NULL DEFAULT ''")? }
+    let priced = try sql"SELECT cache_write FROM model_prices LIMIT 1".scalar_opt<f64>()
+    if priced.is_err() { sql.exec_script("ALTER TABLE model_prices ADD COLUMN cache_write REAL NOT NULL DEFAULT 1.25")? }
     let told = try sql"SELECT reminded FROM users LIMIT 1".scalar_opt<i64>()
     if told.is_err() { sql.exec_script("ALTER TABLE users ADD COLUMN reminded INTEGER NOT NULL DEFAULT 0; CREATE INDEX IF NOT EXISTS idx_users_reminded ON users(reminded) WHERE reminded = 1")? }
 }

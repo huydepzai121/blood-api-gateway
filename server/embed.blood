@@ -1,0 +1,60 @@
+/// Embeddings from Gemini channels, for callers who ask in OpenAI's format.
+namespace server
+
+pub const ONLY_TEXT: str = "gemini embedding models accept only plain text input; images, videos and other content parts are not supported"
+
+/// The texts of an OpenAI embeddings request, or `None` when it holds anything else.
+priv fn texts_of(input: std.json.Cursor) -> Option<Vec<str>> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    match input.kind()? {
+        .Str => out.push(input.as_str()?),
+        .Array => {
+            let walk = input
+            while walk.next_elem()? is .Some(one) {
+                if !(one.kind()? is .Str) { return .None }
+                out.push(one.as_str()?)
+            }
+        },
+        _ => return .None,
+    }
+    .Some(out)
+}
+
+/// The body for `batchEmbedContents`, or what is wrong with the request.
+pub fn embed_request(body: [u8], model: str) -> Result<str, str> fails { std.json.Bad } {
+    let c = std.json.Cursor.new(body)
+    let .Some(input) = c.opt_field("input")? else { return .Err("input is required") }
+    let .Some(texts) = texts_of(input)? else { return .Err(ONLY_TEXT) }
+    if texts.is_empty() { return .Err("input is empty") }
+    let size = c.i64_or("dimensions", 0)?
+    let sized = size > 0 && (model == "text-embedding-004" || model == "gemini-embedding-exp-03-07" || model == "gemini-embedding-001")
+    let list: Vec<str> = []
+    for t in texts {
+        list.push("{\"model\":${jstr("models/$model")},\"content\":{\"parts\":[{\"text\":${jstr(t)}}]}${if sized { ",\"outputDimensionality\":$size" } else { "" }}}")
+    }
+    .Ok("{\"requests\":${jlist(list)}}")
+}
+
+/// Gemini's reply in OpenAI's words. The input counts as `guess` tokens when Gemini doesn't say.
+pub fn embed_reply(json: [u8], model: str, guess: u64, mut usage: Usage) -> str fails { std.json.Bad } {
+    let c = std.json.Cursor.new(json)
+    let list: Vec<str> = []
+    if c.opt_field("embeddings")? is .Some(all) {
+        let walk = all
+        while walk.next_elem()? is .Some(one) {
+            let values = if one.opt_field("values")? is .Some(v) { std.text.from_utf8_lossy(v.raw()?) } else { "[]" }
+            list.push("{\"object\":\"embedding\",\"index\":${list.len()},\"embedding\":$values}")
+        }
+    }
+    usage.prompt = guess
+    if c.opt_field("usageMetadata")? is .Some(u) { if u.kind()? is .Object { usage.prompt = u.u64_or("promptTokenCount", guess)? } }
+    "{\"object\":\"list\",\"data\":${jlist(list)},\"model\":${jstr(model)},\"usage\":{\"prompt_tokens\":${usage.prompt},\"completion_tokens\":0,\"total_tokens\":${usage.prompt}}}"
+}
+
+test "embeddings go to Gemini and come back" {
+    let .Ok(sent) = embed_request(b"{\"model\":\"m\",\"input\":[\"a\",\"b\"],\"dimensions\":8}", "gemini-embedding-001")? else { assert false; return }
+    assert sent == "{\"requests\":[{\"model\":\"models/gemini-embedding-001\",\"content\":{\"parts\":[{\"text\":\"a\"}]},\"outputDimensionality\":8},{\"model\":\"models/gemini-embedding-001\",\"content\":{\"parts\":[{\"text\":\"b\"}]},\"outputDimensionality\":8}]}"
+    assert embed_request(b"{\"input\":[{\"type\":\"image\"}]}", "m")?.is_err()
+    let usage = Usage {}
+    assert embed_reply(b"{\"embeddings\":[{\"values\":[0.5,1]}]}", "m", 7, mut usage)? == "{\"object\":\"list\",\"data\":[{\"object\":\"embedding\",\"index\":0,\"embedding\":[0.5,1]}],\"model\":\"m\",\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":0,\"total_tokens\":7}}"
+}

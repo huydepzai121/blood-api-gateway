@@ -33,6 +33,9 @@ pub struct Ask {
     pub temperature: Option<f64> = .None,
     pub top_p: Option<f64> = .None,
     pub stops: Vec<str> = [],
+    pub think: Intent = Intent {},
+    /// Why the request cannot be passed on, or "".
+    pub problem: str = "",
 }
 
 /// Settings that shape the written request.
@@ -40,8 +43,12 @@ pub struct Manner {
     pub model: str,
     pub stream: bool = false,
     pub claude_max: i64 = 8192,
-    /// Tokens the model may think, 0 to switch thinking off, -1 to leave it to the model.
-    pub thinking: i64 = -1,
+    /// What the model's name says about thinking.
+    pub think: Intent = Intent {},
+    /// The part of the reply's limit to think with when only "think" was said.
+    pub share: f64 = 0.8,
+    /// Whether the channel is OpenRouter, which has its own words for thinking.
+    pub router: bool = false,
     /// Whether the model also draws, so that pictures are asked for beside text.
     pub pictures: bool = false,
     pub safety: str = "{}",
@@ -166,6 +173,7 @@ priv fn read_chat(c: std.json.Cursor) -> Ask fails { std.json.Bad } {
         max_tokens: c.i64_or("max_completion_tokens", c.i64_or("max_tokens", 0)?)?,
         temperature: c.opt_f64("temperature")?, top_p: c.opt_f64("top_p")?, stops: read_stops(c, "stop")?,
     }
+    a.think = chat_intent(c, mut a.problem)?
     let walk = c.field("messages")?
     while walk.next_elem()? is .Some(m) {
         let role = m.str_or("role", "user")?
@@ -214,6 +222,7 @@ priv fn read_claude(c: std.json.Cursor) -> Ask fails { std.json.Bad } {
         max_tokens: c.i64_or("max_tokens", 0)?,
         temperature: c.opt_f64("temperature")?, top_p: c.opt_f64("top_p")?, stops: read_stops(c, "stop_sequences")?,
     }
+    a.think = claude_intent(c, mut a.problem)?
     if c.opt_field("system")? is .Some(x) { a.system = text_of(x)? }
     let walk = c.field("messages")?
     while walk.next_elem()? is .Some(m) {
@@ -312,6 +321,7 @@ priv fn read_gemini(c: std.json.Cursor) -> Ask fails { std.json.Bad } {
         a.temperature = g.opt_f64("temperature")?
         a.top_p = g.opt_f64("topP")?
         a.stops = read_stops(g, "stopSequences")?
+        a.think = gemini_intent(g, mut a.problem)?
     }
     if c.opt_field("tools")? is .Some(list) {
         let each = list
@@ -353,8 +363,10 @@ priv fn schema_or_empty(t: Tool) -> str {
 }
 
 priv fn write_chat(a: Ask, m: Manner) -> str {
+    let effort = a.think.as_effort()
+    let can = chat_can(m.model, effort)
     let list: Vec<str> = []
-    if !a.system.is_empty() { list.push("{\"role\":\"system\",\"content\":${jstr(a.system)}}") }
+    if !a.system.is_empty() { list.push("{\"role\":\"${if can.developer { "developer" } else { "system" }}\",\"content\":${jstr(a.system)}}") }
     for t in a.turns {
         let parts: Vec<str> = []
         let calls: Vec<str> = []
@@ -384,9 +396,15 @@ priv fn write_chat(a: Ask, m: Manner) -> str {
         list.push("{\"role\":\"${if t.model { "assistant" } else { "user" }}\",\"content\":$content$extra}")
     }
     let out = "{\"model\":${jstr(m.model)},\"messages\":${jlist(list)}"
-    if a.max_tokens > 0 { out.push(",\"max_tokens\":${a.max_tokens}") }
-    if a.temperature is .Some(x) { out.push(",\"temperature\":${jnum(x)}") }
-    if a.top_p is .Some(x) { out.push(",\"top_p\":${jnum(x)}") }
+    if a.max_tokens > 0 { out.push(",\"${if can.new_limit { "max_completion_tokens" } else { "max_tokens" }}\":${a.max_tokens}") }
+    if can.temperature { if a.temperature is .Some(x) { out.push(",\"temperature\":${jnum(x)}") } }
+    if can.top_p { if a.top_p is .Some(x) { out.push(",\"top_p\":${jnum(x)}") } }
+    if m.router {
+        let thought = router_thought(a.think)
+        if !thought.is_empty() { out.push(",\"reasoning\":$thought") }
+    } else if !(effort is .Unsaid) {
+        out.push(",\"reasoning_effort\":\"${effort.word()}\"")
+    }
     if !a.stops.is_empty() { out.push(",\"stop\":${names_json(a.stops)}") }
     if !a.tools.is_empty() {
         let tools: Vec<str> = []
@@ -422,18 +440,20 @@ priv fn write_claude(a: Ask, m: Manner) -> str {
         for p in parts { answers.push(p.clone()) }
         if !answers.is_empty() { list.push("{\"role\":\"${if t.model { "assistant" } else { "user" }}\",\"content\":${jlist(answers)}}") }
     }
-    let most = if a.max_tokens > 0 { a.max_tokens } else { m.claude_max }
-    if m.thinking > 0 && most <= m.thinking { most = m.thinking + 1024 }
-    let out = "{\"model\":${jstr(m.model)},\"max_tokens\":$most,\"messages\":${jlist(list)}"
+    let chosen = a.max_tokens > 0
+    let thought = claude_thought(m.model, a.think, if chosen { a.max_tokens } else { m.claude_max }, chosen, m.share)
+    let out = "{\"model\":${jstr(m.model)},\"max_tokens\":${thought.most},\"messages\":${jlist(list)}"
     if !a.system.is_empty() { out.push(",\"system\":${jstr(a.system)}") }
-    if m.thinking > 0 {
-        // Claude refuses sampling settings while it thinks.
-        out.push(",\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":${m.thinking}}")
-    } else if a.temperature is .Some(x) {
+    if !thought.thinking.is_empty() { out.push(",\"thinking\":${thought.thinking}") }
+    if !(thought.effort is .Unsaid) { out.push(",\"output_config\":{\"effort\":\"${thought.effort.word()}\"}") }
+    if !thought.strict {
         // OpenAI allows up to 2, Claude up to 1. Newer Claude models take only one of the two settings.
-        out.push(",\"temperature\":${jnum(std.num.min(x, 1.0))}")
-    } else if a.top_p is .Some(x) {
-        out.push(",\"top_p\":${jnum(x)}")
+        let heat: Option<f64> = if thought.narrow { .None } else { a.temperature }
+        if heat is .Some(x) {
+            out.push(",\"temperature\":${jnum(std.num.min(x, 1.0))}")
+        } else if a.top_p is .Some(x) {
+            if !thought.narrow || (x >= 0.95 && x <= 1.0) { out.push(",\"top_p\":${jnum(x)}") }
+        }
     }
     if !a.stops.is_empty() { out.push(",\"stop_sequences\":${names_json(a.stops)}") }
     if !a.tools.is_empty() {
@@ -486,7 +506,8 @@ priv fn write_gemini(a: Ask, m: Manner) -> str {
     if a.top_p is .Some(x) { config.push("\"topP\":${jnum(x)}") }
     if !a.stops.is_empty() { config.push("\"stopSequences\":${names_json(a.stops)}") }
     if m.pictures { config.push("\"responseModalities\":[\"TEXT\",\"IMAGE\"]") }
-    if m.thinking >= 0 { config.push("\"thinkingConfig\":{\"thinkingBudget\":${m.thinking},\"includeThoughts\":${m.thinking > 0}}") }
+    let thought = gemini_thought(m.model, a.think, a.max_tokens, m.share)
+    if !thought.is_empty() { config.push("\"thinkingConfig\":$thought") }
     let guards: Vec<str> = []
     for h in HARMS { guards.push("{\"category\":\"$h\",\"threshold\":${jstr(picked(m.safety, h, "OFF"))}}") }
     let out = "{\"contents\":${jlist(list)},\"safetySettings\":${jlist(guards)},\"generationConfig\":{${std.text.join(config, ",")}}"

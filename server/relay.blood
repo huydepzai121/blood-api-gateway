@@ -9,6 +9,8 @@ pub struct Flight {
     channel_id: i64,
     model: str,
     group: str,
+    /// The group of the user, whose special ratios count.
+    own_group: str = "",
     path: str,
     request_id: str,
     stream: bool,
@@ -67,29 +69,45 @@ priv fn Flight.call_to(f: Flight, c: Channel) -> Result<http.ClientRequest, str>
     let wrong_key = "Channel #${c.id} has an invalid key"
     let model = mapped_model(c, f.model)
     let as_sent = f.token.id > 0 && to == f.way && setting_on("global.pass_through_request_enabled")
+    let manner = manner_for(to, model, f.stream)
+    manner.router = c.kind == OPENROUTER
+    // The name that the caller used counts, too, when the channel knows the model by another one.
+    if !manner.think.is_strong() && model != f.model { if named_intent(f.model) is .Some((_, i)) { manner.think = i } }
     if to is .OpenAi && f.way is .OpenAi {
-        let text = if as_sent { std.text.from_utf8_lossy(f.body) } else { rewrite_body(f.body, model, f.stream && f.path.ends_with("/completions"), f.token.id == 0) ?? return .Err(BAD_BODY) }
-        let call = post_json(c.address(f.path, model), text).with_bearer(c.key) ?? return .Err(wrong_key)
+        let text = if as_sent {
+            std.text.from_utf8_lossy(f.body)
+        } else if f.path == "/v1/chat/completions" || f.path == "/v1/responses" {
+            match reasoned_body(f.body, f.path, manner, c.kind) ?? return .Err(BAD_BODY) { .Ok(t) => t, .Err(why) => return .Err(why) }
+        } else {
+            rewrite_body(f.body, model, f.stream && f.path.ends_with("/completions"), f.token.id == 0) ?? return .Err(BAD_BODY)
+        }
+        let call = post_json(c.address(f.path, manner.model), text).with_bearer(c.key) ?? return .Err(wrong_key)
         return .Ok(call)
     }
-    let manner = manner_for(to, model, f.stream)
+    if f.path == "/v1/embeddings" {
+        // Only Gemini's embeddings can be asked for in OpenAI's words.
+        let version = picked(setting("gemini.version_settings"), model, "v1beta")
+        let text = match embed_request(f.body, model) ?? return .Err(BAD_BODY) { .Ok(t) => t, .Err(why) => return .Err(why) }
+        let call = post_json("$origin/$version/models/$model:batchEmbedContents", text).with_header("x-goog-api-key", c.key) ?? return .Err(wrong_key)
+        return .Ok(call)
+    }
     let text = if to != f.way {
         let ask = read_ask(f.way, f.body) ?? return .Err(BAD_BODY)
-        if to is .Claude && manner.thinking >= 0 { manner.thinking = claude_budget(ask, manner) }
-        // Without a budget in the name, Gemini may think for a share of the reply's limit.
-        if to is .Gemini && manner.thinking == THINK_A_SHARE {
-            let share = std.num.parse_f64(setting("gemini.thinking_adapter_budget_tokens_percentage")) ?? 0.6
-            manner.thinking = if ask.max_tokens > 0 { (ask.max_tokens.to_f64() * share).to_i64() } else { -1 }
-        }
+        if !ask.problem.is_empty() { return .Err(ask.problem) }
+        ask.think = ask.think.with_name(manner.think)
+        // A model that thinks unasked is stood in for by one that has to be asked.
+        match f.way { .Claude => ask.think = like_claude(f.model, ask.think), .Gemini => ask.think = like_gemini(f.model, ask.think), .OpenAi => {} }
         write_ask(to, ask, manner)
-    } else if to is .Claude && !as_sent {
-        rewrite_body(f.body, model, false, false) ?? return .Err(BAD_BODY)
-    } else {
+    } else if as_sent {
         std.text.from_utf8_lossy(f.body)
+    } else if to is .Claude {
+        named_claude(f.body, manner) ?? return .Err(BAD_BODY)
+    } else {
+        named_gemini(f.body, manner) ?? return .Err(BAD_BODY)
     }
     match to {
         .OpenAi => {
-            let call = post_json(c.address("/v1/chat/completions", model), text).with_bearer(c.key) ?? return .Err(wrong_key)
+            let call = post_json(c.address("/v1/chat/completions", manner.model), text).with_bearer(c.key) ?? return .Err(wrong_key)
             .Ok(call)
         },
         .Claude => {
@@ -112,51 +130,55 @@ pub const PLAYGROUND: str = "/pg/chat/completions"
 
 priv const BAD_BODY: str = "The request body is not a valid chat request"
 
+/// Whether `why`, the reason that a call could not be made, is the caller's fault.
+priv fn is_callers(why: str) -> bool { why == BAD_BODY || why == ONLY_TEXT || why.starts_with("input is ") || why.starts_with("unsupported reasoning effort") }
+
 priv fn post_json(url: str, body: str) -> http.ClientRequest {
     http.ClientRequest.post(url).with_json_body(body).with_timeout(http.ClientTimeout.streaming())
 }
 
-/// How to write a request for `model`, from the Claude and Gemini settings. A name ending in
-/// `-thinking`, `-thinking-1024` or `-nothinking` sets how much the model thinks.
+/// The channel type of OpenRouter.
+priv const OPENROUTER: i64 = 20
+
+/// The model and the thinking that `name` stands for, unless the settings keep the name whole.
+priv fn named_intent(name: str) -> Option<(str, Intent)> needs { sql.Db } {
+    if name_is_whole(name) { return .None }
+    split_name(name, setting_on("claude.thinking_adapter_enabled"), setting_on("gemini.thinking_adapter_enabled"))
+}
+
+/// `name` without what it says about thinking.
+pub fn base_model(name: str) -> str needs { sql.Db } {
+    match named_intent(name) { .Some((base, _)) => base, .None => name.clone() }
+}
+
+/// How to write a request for `model`, from the Claude and Gemini settings and the end of its name.
 priv fn manner_for(to: Speech, model: str, stream: bool) -> Manner needs { sql.Db } {
     let m = Manner { model: model.clone(), stream }
-    let whole = name_is_whole(model)
     match to {
         .OpenAi => {},
         .Claude => {
             let table = std.json.Cursor.new(std.bytes.of_str(setting("claude.default_max_tokens")))
             m.claude_max = table.i64_or(model, table.i64_or("default", 8192) ?? 8192) ?? 8192
-            if !whole && setting_on("claude.thinking_adapter_enabled") && model.ends_with("-thinking") {
-                m.model = model[0..model.len() - 9].clone()
-                m.thinking = ((std.num.parse_f64(setting("claude.thinking_adapter_budget_tokens_percentage")) ?? 0.8) * 1000.0).to_i64()
-            }
+            m.share = std.num.parse_f64(setting("claude.thinking_adapter_budget_tokens_percentage")) ?? 0.8
         },
         .Gemini => {
             m.pictures = (std.json.decode<Vec<str>>(setting("gemini.supported_imagine_models")) ?? []).contains(model)
             m.safety = setting("gemini.safety_settings")
             m.sign_calls = setting_on("gemini.function_call_thought_signature_enabled")
             m.keep_answer_ids = !setting_on("gemini.remove_function_response_id_enabled")
-            if !whole && setting_on("gemini.thinking_adapter_enabled") {
-                let at = (try model.rfind("-thinking")).ok() ?? 0
-                if model.ends_with("-nothinking") {
-                    m.model = model[0..model.len() - 11].clone()
-                    m.thinking = 0
-                } else if at > 0 {
-                    let tail = model[at + 9..model.len()]
-                    let wanted = if tail.is_empty() { THINK_A_SHARE } else { std.num.parse_i64(tail[1..tail.len()]) ?? -1 }
-                    if wanted >= 0 || wanted == THINK_A_SHARE {
-                        m.model = model[0..at].clone()
-                        m.thinking = wanted
-                    }
-                }
-            }
+            m.share = std.num.parse_f64(setting("gemini.thinking_adapter_budget_tokens_percentage")) ?? 0.6
         },
+    }
+    if named_intent(model) is .Some((base, i)) {
+        // A gateway behind an OpenAI-compatible channel reads `claude-…-thinking` for itself.
+        let fits = match to { .OpenAi => !base.contains("claude-") && !base.contains("gemini-"), _ => true }
+        if fits {
+            m.model = base
+            m.think = i
+        }
     }
     m
 }
-
-/// Stands for "a share of the reply's limit" until the request has been read.
-priv const THINK_A_SHARE: i64 = -2
 
 /// Whether the settings say that the model's name ends in `-thinking` by itself.
 priv fn name_is_whole(model: str) -> bool needs { sql.Db } {
@@ -178,10 +200,131 @@ priv fn with_extra(move call: http.ClientRequest, model: str) -> http.ClientRequ
     call
 }
 
-/// Tokens Claude may think: `thinking` thousandths of the reply's limit, and at least 1,024.
-priv fn claude_budget(a: Ask, m: Manner) -> i64 {
-    let most = if a.max_tokens > 0 { a.max_tokens } else { m.claude_max }
-    std.num.max(most * m.thinking / 1000, 1024)
+/// The JSON object with the fields in `drop` left out and `more` (as `"name":value`) added.
+priv fn refit(c: std.json.Cursor, drop: [str], more: [str]) -> str fails { std.json.Bad } {
+    let parts: Vec<str> = []
+    let walk = c
+    while walk.next_field()? is .Some(f) {
+        let name = f.key_str()?
+        let out = false
+        for d in drop { if d == name { out = true } }
+        if !out { parts.push("${jstr(name)}:${std.text.from_utf8_lossy(c.field(name)?.raw()?)}") }
+    }
+    for m in more { parts.push(m.clone()) }
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// The caller's messages with the leading "system" called "developer".
+priv fn as_developer(list: std.json.Cursor) -> str fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let walk = list
+    while walk.next_elem()? is .Some(m) {
+        if out.is_empty() && m.str_or("role", "")? == "system" { out.push(refit(m, ["role"], ["\"role\":\"developer\""])?) } else { out.push(std.text.from_utf8_lossy(m.raw()?)) }
+    }
+    jlist(out)
+}
+
+/// An OpenAI request for an OpenAI-compatible channel, with its thinking and limits in the words that the model
+/// knows. The error tells the caller what is wrong with the request.
+priv fn reasoned_body(body: [u8], path: str, m: Manner, kind: i64) -> Result<str, str> fails { std.json.Bad } {
+    let c = std.json.Cursor.new(body)
+    let drop: Vec<str> = ["model", "group"]
+    let more: Vec<str> = ["\"model\":${jstr(m.model)}"]
+    let problem = ""
+    if path == "/v1/responses" {
+        if m.think.is_strong() {
+            drop.push("reasoning")
+            let word = "\"effort\":\"${m.think.as_effort().word()}\""
+            let old = c.opt_field("reasoning")?
+            let kept = if old is .Some(r) { if r.kind()? is .Object { refit(r, ["effort"], [word])? } else { "{$word}" } } else { "{$word}" }
+            more.push("\"reasoning\":$kept")
+        }
+        return .Ok(refit(c, drop, more)?)
+    }
+    let nested = c.opt_field("reasoning")?.is_some()
+    let effort = effort_of(c.str_or("reasoning_effort", "")?) ?? .Unsaid
+    if m.router || nested || m.think.is_strong() {
+        let think = chat_intent(c, mut problem)?.with_name(m.think)
+        if !problem.is_empty() { return .Err(problem) }
+        effort = think.as_effort()
+        if m.router {
+            let thought = router_thought(think)
+            drop.push("reasoning_effort")
+            if !thought.is_empty() {
+                drop.push("reasoning")
+                more.push("\"reasoning\":$thought")
+            }
+        } else {
+            // OpenAI and Azure refuse the object that others know.
+            if kind == 1 || kind == 3 { drop.push("reasoning") }
+            if !(effort is .Unsaid) {
+                drop.push("reasoning_effort")
+                more.push("\"reasoning_effort\":\"${effort.word()}\"")
+            }
+        }
+    }
+    if m.router && c.opt_field("usage")?.is_none() { more.push("\"usage\":{\"include\":true}") }
+    let can = chat_can(m.model, effort)
+    if can.new_limit && c.i64_or("max_completion_tokens", 0)? == 0 {
+        let most = c.i64_or("max_tokens", 0)?
+        if most > 0 {
+            drop.push("max_tokens")
+            drop.push("max_completion_tokens")
+            more.push("\"max_completion_tokens\":$most")
+        }
+    }
+    if !can.temperature { drop.push("temperature") }
+    if !can.top_p { for name in ["top_p", "logprobs", "top_logprobs"] { drop.push(name.clone()) } }
+    if can.developer {
+        if c.opt_field("messages")? is .Some(list) {
+            drop.push("messages")
+            more.push("\"messages\":${as_developer(list)?}")
+        }
+    }
+    if m.stream {
+        drop.push("stream_options")
+        more.push("\"stream_options\":{\"include_usage\":true}")
+    }
+    .Ok(refit(c, drop, more)?)
+}
+
+/// A Claude request for a Claude channel. Only a model name that says how to think changes more than the name.
+priv fn named_claude(body: [u8], m: Manner) -> str fails { std.json.Bad } {
+    let c = std.json.Cursor.new(body)
+    let drop: Vec<str> = ["model"]
+    let more: Vec<str> = ["\"model\":${jstr(m.model)}"]
+    if !m.think.is_strong() { return refit(c, drop, more)? }
+    let problem = ""
+    let think = claude_intent(c, mut problem)?.with_name(m.think)
+    let asked = c.i64_or("max_tokens", 0)?
+    let t = claude_thought(m.model, think, if asked > 0 { asked } else { m.claude_max }, asked > 0, m.share)
+    for name in ["max_tokens", "thinking", "output_config"] { drop.push(name.clone()) }
+    more.push("\"max_tokens\":${t.most}")
+    if !t.thinking.is_empty() { more.push("\"thinking\":${t.thinking}") }
+    let word: Vec<str> = if t.effort is .Unsaid { [] } else { ["\"effort\":\"${t.effort.word()}\""] }
+    let config = "{${std.text.join(word, ",")}}"
+    if c.opt_field("output_config")? is .Some(o) { if o.kind()? is .Object { config = refit(o, ["effort"], word)? } }
+    if config != "{}" { more.push("\"output_config\":$config") }
+    if t.strict || t.narrow {
+        drop.push("temperature")
+        drop.push("top_k")
+        let p = c.opt_f64("top_p")? ?? 1.0
+        if t.strict || p < 0.95 || p > 1.0 { drop.push("top_p") }
+    }
+    refit(c, drop, more)?
+}
+
+/// A Gemini request for a Gemini channel, changed only when the model's name says how to think.
+priv fn named_gemini(body: [u8], m: Manner) -> str fails { std.json.Bad } {
+    let c = std.json.Cursor.new(body)
+    if !m.think.is_strong() { return std.text.from_utf8_lossy(body) }
+    let problem = ""
+    let old = either(c, "generationConfig", "generation_config")?
+    let g = old ?? std.json.Cursor.new(b"{}")
+    let think = gemini_intent(g, mut problem)?.with_name(m.think)
+    let thought = gemini_thought(m.model, think, g.i64_or("maxOutputTokens", 0)?, m.share)
+    let more: Vec<str> = if thought.is_empty() { [] } else { ["\"thinkingConfig\":$thought"] }
+    refit(c, ["generationConfig", "generation_config"], ["\"generationConfig\":${refit(g, ["thinkingConfig", "thinking_config"], more)?}"])?
 }
 
 /// Whether the caller asked for usage at the end of a stream.
@@ -255,14 +398,23 @@ pub fn relay_token(req: http.Request, request_id: str) -> Result<(Token, User), 
     .Ok((token, user))
 }
 
-priv fn group_of(token: Token, user: User) -> str {
-    if token.grp.is_empty() || token.grp == "auto" { user.grp.clone() } else { token.grp.clone() }
+/// The groups a key may be served by: one, or for "auto" the list of the settings, in order.
+priv fn groups_of(token: Token, user: User) -> Vec<str> needs { sql.Db } {
+    if token.grp == "auto" { auto_groups(user.grp) } else if token.grp.is_empty() { [user.grp.clone()] } else { [token.grp.clone()] }
 }
 
-priv fn allows_model(token: Token, model: str) -> bool {
+/// The channels for `model`, or for what is left of a name such as `gpt-5-high` without its ending.
+priv fn channels_for_name(model: str, group: str) -> Vec<Channel> needs { sql.Db } fails { sql.Error } {
+    let found = channels_for(model, group)?
+    let base = base_model(model)
+    if found.is_empty() && base != model { channels_for(base, group)? } else { found }
+}
+
+priv fn allows_model(token: Token, model: str) -> bool needs { sql.Db } {
     if !token.model_limits_enabled { return true }
+    let base = base_model(model)
     for m in token.model_limits.split(",") {
-        if m.trim() == model { return true }
+        if m.trim() == model || m.trim() == base { return true }
     }
     false
 }
@@ -284,11 +436,21 @@ pub fn choose(list: [Channel], roll: u64) -> u64 {
 }
 
 /// The upstream model name after the channel's `model_mapping`.
-priv fn mapped_model(c: Channel, model: str) -> str {
+priv fn mapped_model(c: Channel, model: str) -> str needs { sql.Db } {
     let .Some(text) = c.model_mapping else { return model.clone() }
     if text.trim().is_empty() { return model.clone() }
-    let root = std.json.Cursor.new(std.bytes.of_str(text))
-    root.str_or(model, model) ?? model.clone()
+    let table = std.json.Cursor.new(std.bytes.of_str(text))
+    let seen: Vec<str> = [model.clone()]
+    let now = model.clone()
+    // A redirect may lead to another one; a circle ends where it closes.
+    while seen.len() < 20 {
+        let next = table.str_or(now, "") ?? ""
+        if next.is_empty() { next = table.str_or(base_model(now), "") ?? "" }
+        if next.is_empty() || seen.contains(next) { break }
+        seen.push(next.clone())
+        now = next
+    }
+    now
 }
 
 /// Copies the JSON object, replacing `model` and asking a stream to end with its usage. Calls from
@@ -314,7 +476,9 @@ priv fn rewrite_body(body: [u8], model: str, stream: bool, from_playground: bool
 priv fn guess_prompt(body: [u8]) -> u64 {
     let bytes: u64 = 0
     try {
-        let .Some(list) = std.json.Cursor.new(body).opt_field("messages")? else { return 0 }
+        let root = std.json.Cursor.new(body)
+        if root.opt_field("input")? is .Some(input) { return input.raw()?.len() / 4 + 1 }
+        let .Some(list) = root.opt_field("messages")? else { return 0 }
         let walk = list
         while walk.next_elem()? is .Some(m) {
             if m.opt_field("content")? is .Some(content) {
@@ -337,7 +501,7 @@ priv fn playground_caller(req: http.Request, request_id: str) -> Result<(Token, 
     let .Some(user) = current_user(req) else { return .Err(relay_refusal(.OpenAi, 401, "", "Unauthorized, invalid access token", request_id)) }
     let asked = std.json.Cursor.new(req.body_bytes()).str_or("group", "") ?? ""
     if !may_use_group(user, asked) { return .Err(relay_refusal(.OpenAi, 403, "", "You can't use the group $asked", request_id)) }
-    let grp = if asked.is_empty() || asked == "auto" { user.grp.clone() } else { asked }
+    let grp = if asked.is_empty() { user.grp.clone() } else { asked }
     .Ok((Token { user_id: user.id, name: "playground-$grp", unlimited_quota: true, grp }, user))
 }
 
@@ -359,12 +523,22 @@ pub fn plan_relay(req: http.Request, asked_path: str, request_id: str) -> Planne
     if !allows_model(token, model) {
         return .Refuse(relay_refusal(way, 403, "", "This token has no access to model $model", request_id))
     }
-    let group = group_of(token, user)
+    let groups = groups_of(token, user)
+    if groups.is_empty() { return .Refuse(relay_refusal(way, 503, "", "None of the auto groups is open to this user", request_id)) }
+    let group = groups[0].clone()
+    let found: Vec<Channel> = []
+    for g in groups {
+        found = channels_for_name(model, g)?
+        if !found.is_empty() {
+            group = g.clone()
+            break
+        }
+    }
     if over_limit(user.id, group)? is .Some(why) { return .Refuse(relay_refusal(way, 429, "rate_limit_exceeded", why, request_id)) }
     let options: Vec<Channel> = []
-    for c in channels_for(model, group)? {
+    for c in found {
         // Only chat can be translated; the other paths need a channel that speaks the caller's format.
-        if c.speech() is .Some(own) { if own == way || !(way is .OpenAi) || path == "/v1/chat/completions" { options.push(c.clone_row()) } }
+        if c.speech() is .Some(own) { if own == way || !(way is .OpenAi) || path == "/v1/chat/completions" || (own is .Gemini && path == "/v1/embeddings") { options.push(c.clone_row()) } }
     }
     let tie = binding_of(path, model, group, root)
     if !tie.apply(mut options)? { return .Refuse(relay_refusal(way, 503, "strict_session_binding_unavailable", "The channel of this session is not available", request_id)) }
@@ -376,14 +550,14 @@ pub fn plan_relay(req: http.Request, asked_path: str, request_id: str) -> Planne
         return .Refuse(relay_refusal(way, 500, "model_price_error", "Model $model has no price. Turn on self-use mode or set one.", request_id))
     }
     let prompt_guess = guess_prompt(body)
-    let guess = estimate(price ?? UNKNOWN_PRICE, group_factor(group), prompt_guess)
+    let guess = estimate(price ?? UNKNOWN_PRICE, factor_for(user.grp, group), prompt_guess)
     let free = guess == 0 && !setting_on("quota_setting.enable_free_model_pre_consume")
     let hold = match set_aside(user, token, guess, free, request_id)? {
         .Ready(h) => h,
         .Short(why) => return .Refuse(relay_refusal(way, 403, "insufficient_user_quota", why, request_id)),
     }
     let flight = Flight {
-        username: user.username.clone(), channel_id: 0, model, group, path: path.clone(), request_id: request_id.clone(),
+        username: user.username.clone(), channel_id: 0, model, group, own_group: user.grp.clone(), path: path.clone(), request_id: request_id.clone(),
         stream, started_ns: std.sys.Clock.now(),
         prompt_guess, token, hold, way, heard: way, beta: req.header("anthropic-beta") ?? "",
         voice: Voice { way, stream, model: model.clone(), created: now_s(), id: "chatcmpl-$request_id", tell_usage: wants_usage(root) },
@@ -394,7 +568,8 @@ pub fn plan_relay(req: http.Request, asked_path: str, request_id: str) -> Planne
         .Err(why) => {
             let at = now_s()
             let _ = sql.tx_write<i64>({ mut tx: sql.Tx => flight.hold.settle(mut tx, flight.token.user_id, flight.token.id, 0, flight.request_id, at)? })?
-            .Refuse(relay_refusal(way, 500, "channel_error", why, request_id))
+            let theirs = is_callers(why)
+            .Refuse(relay_refusal(way, if theirs { 400 } else { 500 }, if theirs { "invalid_request" } else { "channel_error" }, why, request_id))
         },
     }
 }
@@ -458,7 +633,8 @@ pub fn test_flight(c: Channel, asked: str, kind: str, stream: bool, username: st
     if model.is_empty() { return .Err("The channel has no model to test with") }
     let path = match test_path(kind, model) { .Ok(p) => p, .Err(why) => return .Err(why) }
     let own = path == "/v1/embeddings" || path == "/v1/responses"
-    if own && !c.speaks_openai() { return .Err("Channels of this type cannot be tested on this endpoint yet") }
+    let gemini = path == "/v1/embeddings" && c.speech() is .Some(.Gemini)
+    if own && !gemini && !c.speaks_openai() { return .Err("Channels of this type cannot be tested on this endpoint yet") }
     let flows = stream && path != "/v1/embeddings"
     let body = test_body(path, model, flows)
     let way = speech_of(path)
@@ -494,11 +670,18 @@ pub fn read_usage(json: [u8]) -> Option<Usage> {
         let .Some(u) = holder.opt_field("usage")? else { return .None }
         if u.kind()? is .Null { return .None }
         let details = u.opt_field("prompt_tokens_details")? ?? (u.opt_field("input_tokens_details")? ?? u)
-        let cached = if details.kind()? is .Null { 0 } else { details.u64_or("cached_tokens", 0)? }
+        let known = details.kind()? is .Object
+        let cached = if known { details.u64_or("cached_tokens", 0)? } else { 0 }
+        let written: u64 = 0
+        let long: u64 = 0
+        if known {
+            for name in ["cache_write_tokens", "cached_creation_tokens", "cache_creation_input_tokens"] { written = std.num.max(written, details.u64_or(name, 0)?) }
+            if details.opt_field("cache_write_tokens_details")? is .Some(w) { if w.kind()? is .Object { long = std.num.min(w.u64_or("ttl_12h_tokens", 0)?, written) } }
+        }
         .Some(Usage {
             prompt: u.u64_or("prompt_tokens", u.u64_or("input_tokens", 0)?)?,
             completion: u.u64_or("completion_tokens", u.u64_or("output_tokens", 0)?)?,
-            cached,
+            cached, written, written_long: long,
         })
     } catch { std.json.Bad { .. } => .None }
 }
@@ -520,7 +703,7 @@ pub fn Flight.take_chunk(mut f: Flight, chunk: [u8], done: bool, now_ns: u64, mu
         if done {
             let held = std.mem.replace(mut f.pending, std.bytes.Bytes.new())
             f.hear_one(held.view_of(), mut out)
-            if !same { f.voice.finish(mut out) }
+            if !same && f.path != "/v1/embeddings" { f.voice.finish(mut out) }
             f.usage = f.voice.usage
         }
         return
@@ -546,6 +729,10 @@ pub fn Flight.take_chunk(mut f: Flight, chunk: [u8], done: bool, now_ns: u64, mu
 
 /// Notes the usage in one event or whole reply, and says it to a caller who speaks another format.
 priv fn Flight.hear_one(mut f: Flight, json: [u8], mut out: std.bytes.Bytes) {
+    if f.path == "/v1/embeddings" && f.heard is .Gemini {
+        out.push_str(embed_reply(json, f.model, f.prompt_guess, mut f.voice.usage) ?? error_json(.OpenAi, 500, "bad_response_body", "The upstream answered with something else than embeddings"))
+        return
+    }
     if f.heard is .OpenAi && f.way is .OpenAi {
         if read_usage(json) is .Some(u) { f.voice.usage.grow(u) }
         return
@@ -574,13 +761,28 @@ priv fn Flight.tried_json(f: Flight) -> str {
 }
 
 /// For a model without a price in self-use mode.
-priv const UNKNOWN_PRICE: Price = Price { per_call: -1.0, model: 37.5, completion: 1.0, cache: 1.0 }
+priv const UNKNOWN_PRICE: Price = Price { per_call: -1.0, model: 37.5, completion: 1.0, cache: 1.0, write: CACHE_WRITE }
 
 /// The price to set aside for a request: its input, times a factor from the settings, or the price of one call.
 priv fn estimate(p: Price, factor: f64, prompt: u64) -> i64 needs { sql.Db } {
     if p.per_call >= 0.0 { return (p.per_call * factor * QUOTA_PER_UNIT.to_f64() + 0.5).to_i64() }
     let margin = std.num.parse_f64(setting("quota_setting.pre_consume_multiplier").trim()) ?? 1.0
     (prompt.to_f64() * margin * p.model * factor).to_i64()
+}
+
+/// What the log says about input written to the cache, as more fields of its details.
+priv fn cache_facts(u: Usage, p: Price, heard: Speech) -> str {
+    if u.written == 0 { return "" }
+    let out = ",\"cache_creation_ratio\":${jnum(p.write)},\"cache_creation_tokens\":${u.written},\"cache_write_tokens\":${u.written}"
+    let long = std.num.min(u.written_long, u.written)
+    if long == 0 { return out }
+    if heard is .Claude {
+        if u.written > long { out.push(",\"cache_creation_ratio_5m\":${jnum(p.write)},\"cache_creation_tokens_5m\":${u.written - long}") }
+        out.push(",\"cache_creation_ratio_1h\":${jnum(p.write * LONG_WRITE)},\"cache_creation_tokens_1h\":$long")
+    } else {
+        out.push(",\"cache_creation_ratio_12h\":${jnum(p.write * LONG_WRITE)},\"cache_creation_tokens_12h\":$long")
+    }
+    out
 }
 
 /// Charges the user, the key and the channel, and writes the log, all in one transaction.
@@ -593,17 +795,18 @@ pub fn settle(f: Flight) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let usage = if silent {
         Usage { prompt: f.prompt_guess, completion: f.events }
     } else {
-        Usage { prompt: f.usage.prompt, completion: f.usage.completion, cached: f.usage.cached }
+        f.usage
     }
-    let factor = group_factor(f.group)
-    let charged = Price { per_call: if price.per_call < 0.0 { price.per_call } else { price.per_call * factor }, model: price.model * factor, completion: price.completion, cache: price.cache }
+    let special = special_factor(f.own_group, f.group)
+    let factor = special ?? group_factor(f.group)
+    let charged = Price { per_call: if price.per_call < 0.0 { price.per_call } else { price.per_call * factor }, model: price.model * factor, completion: price.completion, cache: price.cache, write: price.write }
     let quota = if ok { quota_for(charged, usage) } else { 0 }
     if !ok { ban_channel(f.channel_id, f.status, std.text.from_utf8_lossy(f.pending.view_of()))? }
     let kind = if ok { LOG_CONSUME } else { LOG_ERROR }
     let frt: i64 = if f.stream && f.first_ns > 0 { ((f.first_ns - f.started_ns) / 1_000_000).to_i64() } else { -1000 }
     let talk = if f.heard == f.way { "[${jstr(f.way.label())}]" } else { "[${jstr(f.way.label())},${jstr(f.heard.label())}]" }
     let head = "{\"admin_info\":{\"usage_billing_path\":\"${if silent { "local" } else { "upstream" }}\",\"use_channel\":${f.tried_json()}},\"request_conversion\":$talk,${if f.heard is .Claude { "\"claude\":true," } else { "" }}"
-    let tail = "\"cache_ratio\":${jnum(price.cache)},\"cache_tokens\":${usage.cached},\"completion_ratio\":${jnum(price.completion)},\"frt\":$frt,\"group_ratio\":${jnum(factor)},\"model_price\":${jnum(price.per_call)},\"model_ratio\":${jnum(price.model)},\"request_path\":${jstr(f.path)},\"user_group_ratio\":-1}"
+    let tail = "\"cache_ratio\":${jnum(price.cache)},\"cache_tokens\":${usage.cached},\"completion_ratio\":${jnum(price.completion)},\"frt\":$frt,\"group_ratio\":${jnum(factor)},\"model_price\":${jnum(price.per_call)},\"model_ratio\":${jnum(price.model)},\"request_path\":${jstr(f.path)},\"user_group_ratio\":${jnum(special ?? -1.0)}${cache_facts(usage, price, f.heard)}}"
     let content = if ok { "" } else { "The upstream answered with status ${f.status}" }
     let at = now_s()
     let keep = !ok || setting_on("LogConsumeEnabled")
@@ -629,7 +832,9 @@ pub fn relay_models(req: http.Request, request_id: str) -> http.Response needs {
         .Err(reply) => return reply,
     }
     let items: Vec<str> = []
-    for m in models_for(group_of(token, user))? {
+    let all: Vec<str> = []
+    for g in groups_of(token, user) { for m in models_for(g)? { if !all.contains(m) { all.push(m.clone()) } } }
+    for m in all {
         if allows_model(token, m) {
             items.push("{\"id\":${jstr(m)},\"object\":\"model\",\"created\":1626777600,\"owned_by\":\"openai\",\"supported_endpoint_types\":[\"openai\"]}")
         }

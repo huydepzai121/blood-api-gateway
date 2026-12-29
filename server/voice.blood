@@ -62,11 +62,16 @@ priv fn hear_chat(c: std.json.Cursor, mut out: Vec<Piece>) fails { std.json.Bad 
 
 priv fn claude_usage(u: std.json.Cursor) -> Usage fails { std.json.Bad } {
     let cached = u.u64_or("cache_read_input_tokens", 0)?
-    Usage {
-        prompt: u.u64_or("input_tokens", 0)? + cached + u.u64_or("cache_creation_input_tokens", 0)?,
-        completion: u.u64_or("output_tokens", 0)?,
-        cached,
+    let short: u64 = 0
+    let long: u64 = 0
+    if u.opt_field("cache_creation")? is .Some(w) {
+        if w.kind()? is .Object {
+            short = w.u64_or("ephemeral_5m_input_tokens", 0)?
+            long = w.u64_or("ephemeral_1h_input_tokens", 0)?
+        }
     }
+    let written = std.num.max(u.u64_or("cache_creation_input_tokens", 0)?, short + long)
+    Usage { prompt: u.u64_or("input_tokens", 0)? + cached + written, completion: u.u64_or("output_tokens", 0)?, cached, written, written_long: long }
 }
 
 priv fn claude_reason(why: str) -> str {
@@ -189,6 +194,8 @@ pub fn Usage.grow(mut u: Usage, more: Usage) {
     u.prompt = std.num.max(u.prompt, more.prompt)
     u.completion = std.num.max(u.completion, more.completion)
     u.cached = std.num.max(u.cached, more.cached)
+    u.written = std.num.max(u.written, more.written)
+    u.written_long = std.num.max(u.written_long, more.written_long)
 }
 
 pub fn Voice.say(mut v: Voice, move pieces: Vec<Piece>, mut out: std.bytes.Bytes) {
@@ -313,13 +320,14 @@ priv fn Voice.gemini_why(v: Voice) -> str {
 
 priv fn Voice.chat_usage(v: Voice) -> str {
     let u = v.usage
-    "{\"prompt_tokens\":${u.prompt},\"completion_tokens\":${u.completion},\"total_tokens\":${u.prompt + u.completion},\"prompt_tokens_details\":{\"cached_tokens\":${u.cached}}}"
+    "{\"prompt_tokens\":${u.prompt},\"completion_tokens\":${u.completion},\"total_tokens\":${u.prompt + u.completion},\"prompt_tokens_details\":{\"cached_tokens\":${u.cached}${if u.written > 0 { ",\"cached_creation_tokens\":${u.written}" } else { "" }}}}"
 }
 
 priv fn Voice.claude_counts(v: Voice) -> str {
     let u = v.usage
-    let fresh = if u.prompt > u.cached { u.prompt - u.cached } else { 0 }
-    "{\"input_tokens\":$fresh,\"cache_read_input_tokens\":${u.cached},\"output_tokens\":${u.completion}}"
+    let fresh = if u.prompt > u.cached + u.written { u.prompt - u.cached - u.written } else { 0 }
+    let wrote = if u.written > 0 { "\"cache_creation_input_tokens\":${u.written},\"cache_creation\":{\"ephemeral_5m_input_tokens\":${u.written - std.num.min(u.written_long, u.written)},\"ephemeral_1h_input_tokens\":${u.written_long}}," } else { "" }
+    "{\"input_tokens\":$fresh,\"cache_read_input_tokens\":${u.cached},$wrote\"output_tokens\":${u.completion}}"
 }
 
 priv fn Voice.gemini_end(v: Voice, parts: [str]) -> str {

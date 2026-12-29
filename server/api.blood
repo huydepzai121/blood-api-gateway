@@ -94,7 +94,12 @@ priv fn respond(req: http.Request, path: str, web_dir: str, started: i64, rid: s
         "GET /api/user/models" => {
             let group = query_value(query, "group")
             if !may_use_group(user, group) { return refuse("You can't use the group $group") }
-            return ok_data(names(models_for(if group.is_empty() || group == "auto" { user.grp.clone() } else { group })?))
+            if group == "auto" {
+                let all: Vec<str> = []
+                for g in auto_groups(user.grp) { for m in models_for(g)? { if !all.contains(m) { all.push(m.clone()) } } }
+                return ok_data(names(all))
+            }
+            return ok_data(names(models_for(if group.is_empty() { user.grp.clone() } else { group })?))
         },
         "GET /api/token" | "GET /api/token/search" => return list_tokens(user, query)?,
         "POST /api/token" => return add_token(user, req)?,

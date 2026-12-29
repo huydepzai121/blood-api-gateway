@@ -38,6 +38,7 @@ priv struct PriceForm {
     input: Option<f64> = .None,
     output: Option<f64> = .None,
     cache_read: Option<f64> = .None,
+    cache_write: Option<f64> = .None,
     /// Goes back to the built-in price.
     reset: bool = false,
 }
@@ -142,20 +143,27 @@ priv fn price_json(name: str) -> str needs { sql.Db } {
     let own = own_price(name).is_some()
     let input = p.model * RATIO_DOLLARS
     let call = if p.per_call >= 0.0 { jnum(p.per_call) } else { "null" }
-    "{\"per_call\":$call,\"input\":${jnum(input)},\"output\":${jnum(input * p.completion)},\"cache_read\":${jnum(input * p.cache)},\"own\":$own}"
+    "{\"per_call\":$call,\"input\":${jnum(input)},\"output\":${jnum(input * p.completion)},\"cache_read\":${jnum(input * p.cache)},\"cache_write\":${jnum(input * p.write)},\"own\":$own}"
 }
 
 @derive(sql.Row)
-priv struct PriceRow { per_call: f64, input: f64, completion: f64, cache: f64 }
+priv struct PriceRow { per_call: f64, input: f64, completion: f64, cache: f64, cache_write: f64 }
 
 priv fn own_price(name: str) -> Option<PriceRow> needs { sql.Db } {
-    sql"SELECT per_call, input, completion, cache FROM model_prices WHERE model_name = $name".query_opt<PriceRow>() ?? .None
+    sql"SELECT per_call, input, completion, cache, cache_write FROM model_prices WHERE model_name = $name".query_opt<PriceRow>() ?? .None
 }
 
-/// What a request for `name` costs: the administrator's price, or the built-in one.
-pub fn price_in_force(name: str) -> Option<Price> needs { sql.Db } {
-    if own_price(name) is .Some(r) { return .Some(Price { per_call: r.per_call, model: r.input, completion: r.completion, cache: r.cache }) }
+priv fn price_as_named(name: str) -> Option<Price> needs { sql.Db } {
+    if own_price(name) is .Some(r) { return .Some(Price { per_call: r.per_call, model: r.input, completion: r.completion, cache: r.cache, write: r.cache_write }) }
     price_of(name)
+}
+
+/// What a request for `name` costs: the administrator's price, or the built-in one. A name that only adds
+/// how to think, such as `gpt-5-high`, costs what the model does, unless it has a price of its own.
+pub fn price_in_force(name: str) -> Option<Price> needs { sql.Db } {
+    if price_as_named(name) is .Some(p) { return .Some(p) }
+    let base = base_model(name)
+    if base == name { .None } else { price_as_named(base) }
 }
 
 priv fn all_models() -> Vec<Model> needs { sql.Db } fails { sql.Error } {
@@ -278,7 +286,7 @@ pub fn save_price(req: http.Request) -> http.Response needs { sql.Db } fails { s
         let _ = sql"DELETE FROM model_prices WHERE model_name = $name".exec()?
         return ok_empty()
     }
-    for x in [f.per_call ?? 0.0, f.input ?? 0.0, f.output ?? 0.0, f.cache_read ?? 0.0] {
+    for x in [f.per_call ?? 0.0, f.input ?? 0.0, f.output ?? 0.0, f.cache_read ?? 0.0, f.cache_write ?? 0.0] {
         if !(x >= 0.0 && x <= 1_000_000.0) { return refuse("Price must be a number from 0 to 1000000") }
     }
     if f.per_call.is_none() && f.input.is_none() { return refuse("Input price is required") }
@@ -287,8 +295,9 @@ pub fn save_price(req: http.Request) -> http.Response needs { sql.Db } fails { s
     let default_out = if built_in is .Some(p) { p.completion } else { 1.0 }
     let out = if f.output is .Some(x) { if input > 0.0 { x / input } else { 0.0 } } else { default_out }
     let cache = if f.cache_read is .Some(x) { if input > 0.0 { x / input } else { 0.0 } } else { 1.0 }
-    if input == 0.0 && ((f.output ?? 0.0) > 0.0 || (f.cache_read ?? 0.0) > 0.0) { return refuse("Other prices need an input price above 0") }
-    let _ = sql"INSERT INTO model_prices(model_name, per_call, input, completion, cache) VALUES($name, ${f.per_call ?? -1.0}, ${input / RATIO_DOLLARS}, $out, $cache) ON CONFLICT(model_name) DO UPDATE SET per_call = excluded.per_call, input = excluded.input, completion = excluded.completion, cache = excluded.cache".exec()?
+    let write = if f.cache_write is .Some(x) { if input > 0.0 { x / input } else { 0.0 } } else { CACHE_WRITE }
+    if input == 0.0 && ((f.output ?? 0.0) > 0.0 || (f.cache_read ?? 0.0) > 0.0 || (f.cache_write ?? 0.0) > 0.0) { return refuse("Other prices need an input price above 0") }
+    let _ = sql"INSERT INTO model_prices(model_name, per_call, input, completion, cache, cache_write) VALUES($name, ${f.per_call ?? -1.0}, ${input / RATIO_DOLLARS}, $out, $cache, $write) ON CONFLICT(model_name) DO UPDATE SET per_call = excluded.per_call, input = excluded.input, completion = excluded.completion, cache = excluded.cache, cache_write = excluded.cache_write".exec()?
     ok_empty()
 }
 

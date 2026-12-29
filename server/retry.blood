@@ -199,7 +199,7 @@ priv fn judge(f: Flight, status: u16, reply: str, ms: i64) -> str needs { sql.Db
 pub fn test_problem(f: Flight, status: u16, reply: str) -> str {
     let bytes = std.bytes.of_str(reply)
     if status == 200 {
-        if f.path == "/v1/embeddings" { return if reply.contains("\"embedding\"") { "" } else { "The channel answered, but not with embeddings" } }
+        if f.path == "/v1/embeddings" { return if reply.contains("\"embedding") { "" } else { "The channel answered, but not with embeddings" } }
         if f.path == "/v1/responses" { return if reply.contains("\"output\"") { "" } else { "The channel answered, but not with a response" } }
         if f.stream {
             for line in reply.split("\n") {
