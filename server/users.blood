@@ -8,8 +8,8 @@ priv fn User.admin_json(u: User, remark: str) -> str {
     let out = "{\"id\":${u.id},\"username\":${jstr(u.username)},\"password\":\"\",\"original_password\":\"\",\"display_name\":${jstr(u.display_name)},"
     out.push("\"role\":${u.role},\"status\":${u.status},\"email\":${jstr(u.email)},\"github_id\":\"\",\"discord_id\":\"\",\"oidc_id\":\"\",")
     out.push("\"wechat_id\":\"\",\"telegram_id\":\"\",\"verification_code\":\"\",\"quota\":${u.quota},\"used_quota\":${u.used_quota},")
-    out.push("\"request_count\":${u.request_count},\"group\":${jstr(u.grp)},\"aff_code\":${jstr(u.aff_code)},\"aff_count\":0,\"aff_quota\":0,")
-    out.push("\"aff_history_quota\":0,\"inviter_id\":0,\"DeletedAt\":null,\"linux_do_id\":\"\",\"setting\":${jstr(u.setting)},")
+    out.push("\"request_count\":${u.request_count},\"group\":${jstr(u.grp)},\"aff_code\":${jstr(u.aff_code)},\"aff_count\":${u.aff_count},\"aff_quota\":${u.aff_quota},")
+    out.push("\"aff_history_quota\":${u.aff_history},\"inviter_id\":${u.inviter_id},\"DeletedAt\":null,\"linux_do_id\":\"\",\"setting\":${jstr(u.setting)},")
     if !remark.is_empty() { out.push("\"remark\":${jstr(remark)},") }
     out.push("\"stripe_customer\":\"\",\"created_at\":${u.created_at},\"last_login_at\":${u.last_login_at}}")
     out

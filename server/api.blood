@@ -19,6 +19,13 @@ pub fn answer(req: http.Request, path: str, web_dir: str, started: i64, rid: str
     fails { sql.Error }
 {
     if path == "/v1/models" && req.method() is .Get { return relay_models(req, rid)? }
+    if req.method() is .Get {
+        match path {
+            "/dashboard/billing/subscription" | "/v1/dashboard/billing/subscription" => return billing(req, false, rid)?,
+            "/dashboard/billing/usage" | "/v1/dashboard/billing/usage" => return billing(req, true, rid)?,
+            _ => {},
+        }
+    }
     if path.starts_with("/v1/") || path == "/v1" {
         return missing("${req.method().name()} $path")
     }
@@ -35,6 +42,8 @@ pub fn answer(req: http.Request, path: str, web_dir: str, started: i64, rid: str
         "POST /api/setup" => return set_up(req)?,
         "GET /api/notice" => return ok_data(jstr(setting("Notice"))),
         "GET /api/about" => return ok_data(jstr(setting("About"))),
+        "GET /api/user-agreement" => return ok_data(jstr(setting("legal.user_agreement"))),
+        "GET /api/privacy-policy" => return ok_data(jstr(setting("legal.privacy_policy"))),
         "GET /api/home_page_content" => return ok_data(jstr(setting("HomePageContent"))),
         "GET /api/pricing" => return if may_see(req, "nav.pricing") { price_list(current_user(req))? } else { forbidden() },
         "GET /api/perf-metrics/summary" => return if may_see(req, "nav.pricing") { health_summary(query, current_user(req))? } else { forbidden() },
@@ -59,9 +68,11 @@ pub fn answer(req: http.Request, path: str, web_dir: str, started: i64, rid: str
         "GET /api/token" | "GET /api/token/search" => return list_tokens(user, query)?,
         "POST /api/token" => return add_token(user, req)?,
         "PUT /api/token" => return update_token(user, req, !query_value(query, "status_only").is_empty())?,
-        "GET /api/log/self" => return list_logs(query, .Some(user.id))?,
+        "GET /api/log/self" => return if too_long(query) is .Some(why) { refuse(why) } else { list_logs(query, .Some(user.id))? },
         "PUT /api/user/self" => return update_self(user, req)?,
         "GET /api/user/aff" => return invite_code(user)?,
+        "POST /api/user/aff_transfer" => return take_rewards(user, req)?,
+        "GET /api/uptime/status" => return ok_data(if setting_on("console_setting.uptime_kuma_enabled") { option_value("kept.uptime", "[]") } else { "[]" }),
         "GET /api/user/topup/info" => return topup_info(),
         "POST /api/user/topup" => return redeem(user, req)?,
         "GET /api/user/topup/self" => return list_orders(query, .Some(user.id))?,
@@ -72,7 +83,7 @@ pub fn answer(req: http.Request, path: str, web_dir: str, started: i64, rid: str
         "GET /api/verify/methods" => return proof_methods(query),
         "POST /api/verify" => return verify_person(user, req)?,
         "GET /api/data/self" => return hourly(query, .Some(user.id), false)?,
-        "GET /api/log/self/stat" => return log_stat(query, .Some(user.id))?,
+        "GET /api/log/self/stat" => return if too_long(query) is .Some(why) { refuse(why) } else { log_stat(query, .Some(user.id))? },
         _ => {},
     }
     let parts = clean.split("/")
@@ -174,7 +185,7 @@ pub fn names(list: [str]) -> str {
 }
 
 /// Settings this version cannot change yet, at New API's defaults.
-priv const STATUS_DEFAULTS: str = "\"chats\":[{\"Cherry Studio\":\"cherrystudio://providers/api-keys?v=1&data={cherryConfig}\"},{\"AionUI\":\"aionui://provider/add?v=1&data={aionuiConfig}\"},{\"流畅阅读\":\"fluentread\"},{\"CC Switch\":\"ccswitch\"},{\"DeepChat\":\"deepchat://provider/install?v=1&data={deepchatConfig}\"},{\"AQBot\":\"aqbot://providers?{aqbotConfig}\"},{\"Lobe Chat 官方示例\":\"https://chat-preview.lobehub.com/?settings={\\\"keyVaults\\\":{\\\"openai\\\":{\\\"apiKey\\\":\\\"{key}\\\",\\\"baseURL\\\":\\\"{address}/v1\\\"}}}\"},{\"AI as Workspace\":\"https://aiaw.app/set-provider?provider={\\\"type\\\":\\\"openai\\\",\\\"settings\\\":{\\\"apiKey\\\":\\\"{key}\\\",\\\"baseURL\\\":\\\"{address}/v1\\\",\\\"compatibility\\\":\\\"strict\\\"}}\"},{\"AMA 问天\":\"ama://set-api-key?server={address}&key={key}\"},{\"OpenCat\":\"opencat://team/join?domain={address}&token={key}\"}],\"custom_currency_exchange_rate\":1,\"custom_currency_symbol\":\"¤\",\"data_export_default_time\":\"hour\",\"default_use_auto_group\":false,\"discord_client_id\":\"\",\"enable_batch_update\":false,\"enable_data_export\":true,\"enable_drawing\":true,\"enable_task\":true,\"github_client_id\":\"\",\"linuxdo_client_id\":\"\",\"linuxdo_minimum_trust_level\":0,\"log_export_enabled\":false,\"log_max_range_days\":365,\"mj_notify_enabled\":false,\"oidc_authorization_endpoint\":\"\",\"oidc_client_id\":\"\",\"oidc_display_name\":\"OIDC\",\"passkey_allow_insecure\":false,\"passkey_attachment\":\"\",\"passkey_display_name\":\"New API\",\"passkey_rp_id\":\"localhost\",\"passkey_rp_ids\":[\"localhost\"],\"passkey_user_verification\":\"preferred\",\"quota_remind_enabled\":true,\"quota_remind_threshold\":1000,\"telegram_bot_name\":\"\",\"telegram_oauth_configured\":false,\"turnstile_site_key\":\"\",\"wechat_qrcode\":\"\""
+priv const STATUS_DEFAULTS: str = "\"chats\":[{\"Cherry Studio\":\"cherrystudio://providers/api-keys?v=1&data={cherryConfig}\"},{\"AionUI\":\"aionui://provider/add?v=1&data={aionuiConfig}\"},{\"流畅阅读\":\"fluentread\"},{\"CC Switch\":\"ccswitch\"},{\"DeepChat\":\"deepchat://provider/install?v=1&data={deepchatConfig}\"},{\"AQBot\":\"aqbot://providers?{aqbotConfig}\"},{\"Lobe Chat 官方示例\":\"https://chat-preview.lobehub.com/?settings={\\\"keyVaults\\\":{\\\"openai\\\":{\\\"apiKey\\\":\\\"{key}\\\",\\\"baseURL\\\":\\\"{address}/v1\\\"}}}\"},{\"AI as Workspace\":\"https://aiaw.app/set-provider?provider={\\\"type\\\":\\\"openai\\\",\\\"settings\\\":{\\\"apiKey\\\":\\\"{key}\\\",\\\"baseURL\\\":\\\"{address}/v1\\\",\\\"compatibility\\\":\\\"strict\\\"}}\"},{\"AMA 问天\":\"ama://set-api-key?server={address}&key={key}\"},{\"OpenCat\":\"opencat://team/join?domain={address}&token={key}\"}],\"custom_currency_exchange_rate\":1,\"custom_currency_symbol\":\"¤\",\"default_use_auto_group\":false,\"discord_client_id\":\"\",\"enable_batch_update\":false,\"enable_drawing\":true,\"enable_task\":true,\"github_client_id\":\"\",\"linuxdo_client_id\":\"\",\"linuxdo_minimum_trust_level\":0,\"log_export_enabled\":false,\"mj_notify_enabled\":false,\"oidc_authorization_endpoint\":\"\",\"oidc_client_id\":\"\",\"oidc_display_name\":\"OIDC\",\"passkey_allow_insecure\":false,\"passkey_attachment\":\"\",\"passkey_display_name\":\"New API\",\"passkey_rp_id\":\"localhost\",\"passkey_rp_ids\":[\"localhost\"],\"passkey_user_verification\":\"preferred\",\"quota_remind_enabled\":true,\"quota_remind_threshold\":1000,\"telegram_bot_name\":\"\",\"telegram_oauth_configured\":false,\"turnstile_site_key\":\"\",\"wechat_qrcode\":\"\""
 
 /// A list setting as JSON, or an empty list while its switch is off.
 priv fn shown_list(key: str, on: str) -> str needs { sql.Db } { if setting_on(on) { setting(key) } else { "[]" } }
@@ -194,11 +205,12 @@ priv fn status(started: i64) -> http.Response needs { sql.Db } {
     out.push("\"email_verification\":false,\"turnstile_check\":false,\"github_oauth\":false,\"discord_oauth\":false,")
     out.push("\"linuxdo_oauth\":false,\"oidc_enabled\":false,\"telegram_oauth\":false,\"wechat_login\":false,\"passkey_login\":false,")
     out.push("\"checkin_enabled\":false,\"default_collapse_sidebar\":${setting_on("DefaultCollapseSidebar")},")
-    out.push("\"user_agreement_enabled\":false,\"privacy_policy_enabled\":false,\"HeaderNavModules\":\"\",\"SidebarModulesAdmin\":\"\",")
+    out.push("\"user_agreement_enabled\":${!setting("legal.user_agreement").trim().is_empty()},\"privacy_policy_enabled\":${!setting("legal.privacy_policy").trim().is_empty()},\"HeaderNavModules\":\"\",\"SidebarModulesAdmin\":\"\",")
     out.push("\"announcements_enabled\":${setting_on("console_setting.announcements_enabled")},\"announcements\":${shown_list("list.announcements", "console_setting.announcements_enabled")},")
     out.push("\"api_info_enabled\":${setting_on("console_setting.api_info_enabled")},\"api_info\":${shown_list("list.api_info", "console_setting.api_info_enabled")},")
     out.push("\"faq_enabled\":${setting_on("console_setting.faq_enabled")},\"faq\":${shown_list("list.faq", "console_setting.faq_enabled")},")
     out.push("\"uptime_kuma_enabled\":${setting_on("console_setting.uptime_kuma_enabled")},\"server_address\":${jstr(setting("ServerAddress"))},")
+    out.push("\"enable_data_export\":${setting_on("DataExportEnabled")},\"data_export_default_time\":${jstr(setting("DataExportDefaultTime"))},\"log_max_range_days\":${setting_int("log_setting.max_range_days")},")
     out.push("\"hidden\":${jlist(hidden)},")
     out.push(STATUS_DEFAULTS)
     out.push("}")

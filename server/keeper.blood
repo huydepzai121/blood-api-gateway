@@ -1,0 +1,202 @@
+/// Work the gateway does on its own: testing channels on a schedule, turning failing ones off and
+/// recovered ones on, and reading the status pages shown on the dashboard.
+namespace server
+
+/// The database belongs to the thread that serves requests, so the slow calls are made by a second
+/// thread and the two trade jobs and results over a `Desk`.
+pub struct Desk {
+    jobs: Vec<Job> = [],
+    news: Vec<News> = [],
+    /// Jobs given out whose news has not come back.
+    waiting: i64 = 0,
+    /// When channels were last tested and status pages last read, in seconds.
+    tested: i64,
+    asked: i64 = 0,
+    /// The status pages asked last, so that a change shows at once.
+    pages: str = "",
+}
+
+priv enum Job {
+    Test { flight: Flight, call: http.ClientRequest, mode: str }
+    Pages(Vec<StatusPage>)
+}
+
+priv enum News {
+    Tested { channel: i64, mode: str, ms: i64, status: u16, reply: str, problem: str }
+    Pages(str)
+}
+
+/// Does the jobs one after another until the server stops.
+pub fn run_errands(desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    try {
+        while true {
+            let next = std.sync.Shared.with_mutex(desk, { mut d => (try d.jobs.remove(0)).ok() })
+            let .Some(job) = move next else {
+                std.tasks.sleep(std.time.seconds(1))?
+                continue
+            }
+            let news = do_job(move job)
+            std.sync.Shared.with_mutex(desk, { mut d => d.news.push(move news) })
+        }
+    } catch { std.tasks.Cancelled => {} }
+}
+
+priv fn do_job(move job: Job) -> News needs { http.Client, std.sys.Clock } {
+    match move job {
+        .Pages(list) => {
+            let groups: Vec<str> = []
+            for p in list { groups.push(p.read()) }
+            .Pages(jlist(groups))
+        },
+        .Test { flight, call, mode } => {
+            let from = std.sys.Clock.now()
+            let limit = http.ClientTimeout { connect_ms: 10_000, headers_ms: 60_000, total_ms: 90_000, idle_ms: 60_000 }
+            let got = try http.Client.execute(call.with_timeout(limit))
+            let ms = std.num.max(((std.sys.Clock.now() - from) / 1_000_000).to_i64(), 1)
+            let (status, reply): (u16, str) = match got {
+                .Ok(r) => (r.status, std.text.from_utf8_lossy(r.body)),
+                .Err(_) => (502, ""),
+            }
+            .Tested { channel: flight.channel_id, mode, ms, status, reply: reply.clone(), problem: test_problem(flight, status, reply) }
+        },
+    }
+}
+
+/// Once a second: files the news and gives out the jobs that are due.
+pub layer Ticker.Keeper(desk: std.sync.Shared<std.sync.Mutex<Desk>>): http.Ticker needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        look_around(desk) catch { e => std.sys.Stdio.eprintln("background work failed: $e") }
+        .Continue
+    }
+}
+
+priv fn look_around(desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error } {
+    let now = now_s()
+    let news = std.sync.Shared.with_mutex(desk, { mut d =>
+        d.waiting -= d.news.len().to_i64()
+        std.mem.replace(mut d.news, [])
+    })
+    for n in move news {
+        match move n {
+            .Pages(text) => set_option("kept.uptime", text)?,
+            .Tested { channel, mode, ms, status, reply, problem } => file_test(channel, mode, ms, status, reply, problem)?,
+        }
+    }
+    let (waiting, tested, asked, known) = std.sync.Shared.with_mutex(desk, { d => (d.waiting, d.tested, d.asked, d.pages.clone()) })
+    if waiting > 0 { return }
+    let jobs: Vec<Job> = []
+    if !setting_on("monitor_setting.auto_test_channel_enabled") {
+        tested = now
+    } else if (now - tested).to_f64() >= std.num.max(std.num.parse_f64(setting("monitor_setting.auto_test_channel_minutes").trim()) ?? 10.0, 0.1) * 60.0 {
+        tested = now
+        let mode = setting("monitor_setting.channel_test_mode")
+        for c in all_channels()? {
+            if !covered(c, mode) || c.speech().is_none() { continue }
+            if test_flight(c, "", "", new_request_id()) is .Ok(pair) {
+                let (flight, call) = move pair
+                jobs.push(.Test { flight, call, mode: mode.clone() })
+            }
+        }
+    }
+    let list = if setting_on("console_setting.uptime_kuma_enabled") { setting("list.uptime") } else { "" }
+    if list != known || (now - asked >= 60 && !list.is_empty()) {
+        asked = now
+        jobs.push(.Pages(std.json.decode<Vec<StatusPage>>(list) ?? []))
+    }
+    std.sync.Shared.with_mutex(desk, { mut d =>
+        d.tested = tested
+        d.asked = asked
+        d.pages = move list
+        d.waiting = jobs.len().to_i64()
+        d.jobs = move jobs
+    })
+}
+
+/// Whether a scheduled test in `mode` covers the channel. Those turned off by hand are left alone.
+priv fn covered(c: Channel, mode: str) -> bool {
+    if c.status != CHANNEL_ENABLED && c.status != CHANNEL_AUTO_OFF { return false }
+    match mode {
+        "auto_ban_only" => c.auto_ban == 1,
+        "passive_recovery" => c.status == CHANNEL_AUTO_OFF,
+        _ => true,
+    }
+}
+
+/// Notes how a channel did and turns it on or off when the settings ask for it.
+priv fn file_test(id: i64, mode: str, ms: i64, status: u16, reply: str, problem: str) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    let _ = sql"UPDATE channels SET test_time = ${now_s()}, response_time = $ms WHERE id = $id".exec()?
+    let .Some(c) = Channel.find(id) else { return }
+    let may_ban = mode != "passive_recovery"
+    if !problem.is_empty() {
+        if may_ban { ban_channel(id, status, reply)? }
+        return
+    }
+    if c.status == CHANNEL_AUTO_OFF {
+        if setting_on("AutomaticEnableChannelEnabled") {
+            let _ = sql"UPDATE channels SET status = $CHANNEL_ENABLED WHERE id = $id AND status = $CHANNEL_AUTO_OFF".exec()?
+            std.sys.Stdio.eprintln("channel #$id works again and was turned on")
+        }
+        return
+    }
+    let most = setting_int("ChannelDisableThreshold")
+    if may_ban && most > 0 && ms > most * 1000 && setting_on("AutomaticDisableChannelEnabled") {
+        let n = sql"UPDATE channels SET status = $CHANNEL_AUTO_OFF WHERE id = $id AND auto_ban = 1 AND status = $CHANNEL_ENABLED".exec()?
+        if n > 0 { std.sys.Stdio.eprintln("channel #$id took $ms ms to answer and was turned off") }
+    }
+}
+
+// ── Status pages ─────────────────────────────────────────────────────────────
+
+/// A line of the Uptime Kuma list in the settings.
+@derive(std.Json)
+priv struct StatusPage { category: str = "", url: str = "", slug: str = "" }
+
+/// Asks one Uptime Kuma page. A page that cannot be read shows no monitors.
+priv fn StatusPage.read(p: StatusPage) -> str needs { http.Client } {
+    let base = p.url.trim().clone()
+    if base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    let monitors: Vec<str> = if base.is_empty() || p.slug.is_empty() { [] } else {
+        read_monitors(fetch_text("$base/api/status-page/${p.slug}"), fetch_text("$base/api/status-page/heartbeat/${p.slug}")) ?? []
+    }
+    "{\"categoryName\":${jstr(p.category)},\"monitors\":${jlist(monitors)}}"
+}
+
+priv fn fetch_text(url: str) -> str needs { http.Client } {
+    let limit = http.ClientTimeout { connect_ms: 5_000, headers_ms: 10_000, total_ms: 10_000, idle_ms: 10_000 }
+    let r = http.Client.execute(http.ClientRequest.get(url).with_timeout(limit)) ?? return ""
+    if r.status == 200 { std.text.from_utf8_lossy(r.body) } else { "" }
+}
+
+/// Joins a status page with its heartbeats: name, group, last state and uptime over a day.
+priv fn read_monitors(page: str, beats: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let beat_root = std.json.Cursor.new(std.bytes.of_str(beats))
+    let .Some(list) = std.json.Cursor.new(std.bytes.of_str(page)).opt_field("publicGroupList")? else { return out }
+    let ups = beat_root.opt_field("uptimeList")?
+    let lines = beat_root.opt_field("heartbeatList")?
+    while list.next_elem()? is .Some(g) {
+        let group = g.str_or("name", "")?
+        let .Some(all) = g.opt_field("monitorList")? else { continue }
+        while all.next_elem()? is .Some(m) {
+            let id = m.i64_or("id", 0)?
+            let up = match ups { .Some(u) => u.opt_f64("${id}_24")? ?? 0.0, .None => 0.0 }
+            let state: i64 = 0
+            if lines is .Some(l) {
+                if l.opt_field("$id")? is .Some(found) {
+                    let each = found
+                    while each.next_elem()? is .Some(b) { state = b.i64_or("status", 0)? }
+                }
+            }
+            out.push("{\"name\":${jstr(m.str_or("name", "")?)},\"uptime\":${jnum(up)},\"status\":$state,\"group\":${jstr(group)}}")
+        }
+    }
+    out
+}
+
+test "status pages are joined with their heartbeats" {
+    let page = "{\"publicGroupList\":[{\"name\":\"API\",\"monitorList\":[{\"id\":7,\"name\":\"Chat\"}]}]}"
+    let beats = "{\"heartbeatList\":{\"7\":[{\"status\":0},{\"status\":1}]},\"uptimeList\":{\"7_24\":0.995}}"
+    let got = read_monitors(page, beats) ?? []
+    assert got.len() == 1
+    assert got[0] == "{\"name\":\"Chat\",\"uptime\":0.995,\"status\":1,\"group\":\"API\"}"
+}

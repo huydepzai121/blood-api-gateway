@@ -16,6 +16,7 @@ priv const SUMS: str = "count(*) AS count, coalesce(sum(quota), 0) AS quota, coa
 
 /// Usage per hour and model, of everyone or of `owner`; or per hour and user with `by_user`.
 pub fn hourly(query: str, owner: Option<i64>, by_user: bool) -> http.Response needs { sql.Db } fails { sql.Error } {
+    if !setting_on("DataExportEnabled") { return ok_data("[]") }
     let from = query_int(query, "start_timestamp", 0)
     let to = query_int(query, "end_timestamp", 0)
     let parts: Vec<sql.Query> = [sql"type = $LOG_CONSUME AND ${sql.unsafe_raw(HOUR)} >= $from AND ${sql.unsafe_raw(HOUR)} <= $to"]

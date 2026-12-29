@@ -1,0 +1,78 @@
+/// Session affinity: later turns of a conversation go to the channel that answered the earlier ones,
+/// so that the upstream's prompt cache keeps working. New API's two standard rules are built in.
+namespace server
+
+/// How a request is tied to a channel.
+pub struct Binding {
+    /// Digest of the rule, the group and the conversation, or "" when nothing ties the request.
+    pub key: str = "",
+    /// The channel that answered before, or 0.
+    pub channel: i64 = 0,
+    /// Whether no other channel may answer.
+    pub strict: bool = false,
+}
+
+/// The conversation the caller names, by the rule for its model and path, or "".
+priv fn conversation(path: str, model: str, root: std.json.Cursor) -> str {
+    try {
+        if path == "/v1/responses" && model.starts_with("gpt-") {
+            root.str_or("prompt_cache_key", "")?.trim().clone()
+        } else if path == "/v1/messages" && model.starts_with("claude-") {
+            let .Some(about) = root.opt_field("metadata")? else { return "" }
+            about.str_or("user_id", "")?.trim().clone()
+        } else { "" }
+    } catch { std.json.Bad { .. } => "" }
+}
+
+pub fn binding_of(path: str, model: str, group: str, root: std.json.Cursor) -> Binding needs { sql.Db, std.sys.Clock } {
+    if !setting_on("channel_affinity_setting.enabled") { return Binding {} }
+    let mode = setting("channel_affinity_setting.session_mode")
+    if mode == "off" { return Binding {} }
+    let who = conversation(path, model, root)
+    if who.is_empty() { return Binding {} }
+    let key = digest("$path\n$group\n$who")
+    let found: Option<i64> = sql"SELECT channel_id FROM channel_affinity WHERE key = $key AND expires_at > ${now_s()}".scalar_opt<i64>() ?? .None
+    Binding { key, channel: found ?? 0, strict: mode == "strict" }
+}
+
+/// Puts the bound channel first among `options`. False when a strict binding cannot be kept.
+pub fn Binding.apply(b: Binding, mut options: Vec<Channel>) -> bool needs { sql.Db } fails { sql.Error } {
+    if b.channel == 0 { return true }
+    for i in 0..options.len() {
+        if options[i].id == b.channel {
+            // `choose` looks at the channels that share the first one's priority.
+            let own = options[i].clone_row()
+            own.priority = 9_000_000_000_000_000_000
+            let others = std.mem.replace(mut options, [move own])
+            if !b.strict { for c in move others { if c.id != b.channel { options.push(move c) } } }
+            return true
+        }
+    }
+    if !setting_on("channel_affinity_setting.keep_on_channel_disabled") {
+        let _ = sql"DELETE FROM channel_affinity WHERE key = ${b.key}".exec()?
+    }
+    !b.strict
+}
+
+/// Remembers which channel answered. `first` is the one asked first.
+pub fn bind_session(key: str, first: i64, answered: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if key.is_empty() { return }
+    let now = now_s()
+    let id = if setting_on("channel_affinity_setting.switch_on_success") { answered } else { first }
+    let life = setting_int("channel_affinity_setting.default_ttl_seconds")
+    let until = now + (if life > 0 { life } else { 3600 })
+    let _ = sql"DELETE FROM channel_affinity WHERE expires_at <= $now".exec()?
+    let _ = sql"INSERT INTO channel_affinity(key, channel_id, expires_at) VALUES($key, $id, $until) ON CONFLICT(key) DO UPDATE SET channel_id = excluded.channel_id, expires_at = excluded.expires_at".exec()?
+    let most = setting_int("channel_affinity_setting.max_entries")
+    let extra = (sql"SELECT count(*) FROM channel_affinity".scalar<i64>()?) - (if most > 0 { most } else { 100_000 })
+    if extra > 0 { let _ = sql"DELETE FROM channel_affinity WHERE key IN (SELECT key FROM channel_affinity ORDER BY expires_at LIMIT $extra)".exec()? }
+}
+
+test "conversations are read from the request" {
+    let codex = std.json.Cursor.new(b"{\"prompt_cache_key\":\"abc\"}")
+    assert conversation("/v1/responses", "gpt-5", codex) == "abc"
+    assert conversation("/v1/chat/completions", "gpt-5", codex) == ""
+    let claude = std.json.Cursor.new(b"{\"metadata\":{\"user_id\":\"u1\"}}")
+    assert conversation("/v1/messages", "claude-opus", claude) == "u1"
+    assert conversation("/v1/messages", "gpt-5", claude) == ""
+}

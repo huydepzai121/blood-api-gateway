@@ -51,6 +51,15 @@ priv fn add_range(mut parts: Vec<sql.Query>, query: str) {
     if to > 0 { parts.push(sql"l.created_at <= $to") }
 }
 
+/// Why an account holder may not ask for this range, from the longest one the settings allow.
+pub fn too_long(query: str) -> Option<str> needs { sql.Db, std.sys.Clock } {
+    let days = std.num.max(setting_int("log_setting.max_range_days"), 1)
+    let from = query_int(query, "start_timestamp", 0)
+    let to = query_int(query, "end_timestamp", 0)
+    let end = if to > 0 { std.num.min(to, now_s()) } else { now_s() }
+    if from > 0 && end - from > days * 86_400 { .Some("The time range cannot exceed $days days") } else { .None }
+}
+
 pub fn list_logs(query: str, owner: Option<i64>) -> http.Response needs { sql.Db } fails { sql.Error } {
     let page = Page.of(query)
     let parts = log_filters(query, owner)

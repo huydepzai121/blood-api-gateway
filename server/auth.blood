@@ -13,13 +13,14 @@ pub const ROLE_ADMIN: i64 = 10
 pub const ROLE_ROOT: i64 = 100
 
 /// The columns of `User`, for `sql.unsafe_raw`.
-priv const USER_COLUMNS: str = "id, username, password, display_name, role, status, email, quota, used_quota, request_count, \"group\" AS grp, aff_code, setting, created_at, last_login_at"
+priv const USER_COLUMNS: str = "id, username, password, display_name, role, status, email, quota, used_quota, request_count, \"group\" AS grp, aff_code, setting, created_at, last_login_at, aff_count, aff_quota, aff_history, inviter_id"
 
 @derive(sql.Row)
 pub struct User {
     pub id: i64, pub username: str, pub password: str, pub display_name: str, pub role: i64, pub status: i64,
     pub email: str, pub quota: i64, pub used_quota: i64, pub request_count: i64, pub grp: str, pub aff_code: str,
     pub setting: str, pub created_at: i64, pub last_login_at: i64,
+    pub aff_count: i64, pub aff_quota: i64, pub aff_history: i64, pub inviter_id: i64,
 }
 
 @derive(sql.Row)
@@ -36,10 +37,10 @@ pub fn User.json(u: User) -> str {
     } else {
         "{\"sidebar_modules\":{},\"sidebar_settings\":true}"
     }
-    let out = "{\"aff_code\":${jstr(u.aff_code)},\"aff_count\":0,\"aff_history_quota\":0,\"aff_quota\":0,"
+    let out = "{\"aff_code\":${jstr(u.aff_code)},\"aff_count\":${u.aff_count},\"aff_history_quota\":${u.aff_history},\"aff_quota\":${u.aff_quota},"
     out.push("\"display_name\":${jstr(u.display_name)},\"email\":${jstr(u.email)},\"group\":${jstr(u.grp)},")
     out.push("\"discord_id\":\"\",\"github_id\":\"\",\"linux_do_id\":\"\",\"oidc_id\":\"\",\"telegram_id\":\"\",\"wechat_id\":\"\",")
-    out.push("\"has_password\":true,\"id\":${u.id},\"inviter_id\":0,\"permissions\":$perms,\"quota\":${u.quota},")
+    out.push("\"has_password\":true,\"id\":${u.id},\"inviter_id\":${u.inviter_id},\"permissions\":$perms,\"quota\":${u.quota},")
     out.push("\"request_count\":${u.request_count},\"role\":${u.role},\"setting\":${jstr(u.setting)},\"sidebar_modules\":\"\",")
     out.push("\"status\":${u.status},\"stripe_customer\":\"\",\"used_quota\":${u.used_quota},\"username\":${jstr(u.username)}}")
     out
@@ -100,7 +101,7 @@ priv fn session_reply(user: User, access: str, refresh: str, s: SessionRow, agen
 }
 
 @derive(std.Json)
-priv struct Credentials { username: str = "", password: str = "" }
+priv struct Credentials { username: str = "", password: str = "", aff_code: str = "" }
 
 /// Verifies against this when the account doesn't exist, so timing doesn't reveal usernames.
 priv const NO_ACCOUNT: str = "argon2id$$00000000000000000000000000000000$$0000000000000000000000000000000000000000000000000000000000000000"
@@ -189,6 +190,8 @@ pub fn register(req: http.Request) -> http.Response needs { sql.Db, std.sys.Cloc
     let taken = sql"SELECT count(*) FROM users WHERE username = $name".scalar<i64>()?
     if taken > 0 { return refuse("Username already exists or has been deleted") }
     let hash = hash_password(form.password)?
-    let _ = sql"INSERT INTO users(username, password, display_name, role, quota, created_at) VALUES($name, $hash, $name, $ROLE_USER, ${std.num.max(setting_int("QuotaForNewUser"), 0)}, ${now_s()})".exec()?
+    let inviter = inviter_of(form.aff_code)
+    let id = sql"INSERT INTO users(username, password, display_name, role, quota, aff_code, inviter_id, created_at) VALUES($name, $hash, $name, $ROLE_USER, ${std.num.max(setting_int("QuotaForNewUser"), 0)}, ${random_text(4)}, $inviter, ${now_s()}) RETURNING id".scalar<i64>()?
+    welcome(id, inviter)?
     ok_empty()
 }

@@ -66,6 +66,7 @@ CREATE TABLE IF NOT EXISTS perf_metrics(
   output_tokens INTEGER NOT NULL, generation_ms INTEGER NOT NULL, PRIMARY KEY(model_name, "group", bucket_ts));
 CREATE TABLE IF NOT EXISTS relay_hits(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, at INTEGER NOT NULL, ok INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_relay_hits ON relay_hits(user_id, at);
+CREATE TABLE IF NOT EXISTS channel_affinity(key TEXT PRIMARY KEY, channel_id INTEGER NOT NULL, expires_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS security_proofs(
   hash TEXT PRIMARY KEY, session_hash TEXT NOT NULL, scope TEXT NOT NULL, context TEXT NOT NULL, expires_at INTEGER NOT NULL);
 "#
@@ -75,6 +76,12 @@ pub fn create_schema() needs { sql.Db } fails { sql.Error } {
     // Columns added after the first version, for databases made by it.
     let has = try sql"SELECT remark FROM users LIMIT 1".scalar_opt<str>()
     if has.is_err() { sql.exec_script("ALTER TABLE users ADD COLUMN remark TEXT NOT NULL DEFAULT ''")? }
+    let invites = try sql"SELECT aff_quota FROM users LIMIT 1".scalar_opt<i64>()
+    if invites.is_err() {
+        for name in ["aff_count", "aff_quota", "aff_history", "inviter_id"] {
+            sql.exec_script("ALTER TABLE users ADD COLUMN $name INTEGER NOT NULL DEFAULT 0")?
+        }
+    }
 }
 
 pub fn is_set_up() -> bool needs { sql.Db } {

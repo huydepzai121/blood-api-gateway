@@ -37,15 +37,20 @@ pub layer Exchange.Gateway(web_dir: str, started: i64, flights: std.sync.Shared<
     }
 
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
-        std.sync.Shared.with_mutex(flights, { mut all =>
+        let answered = std.sync.Shared.with_mutex(flights, { mut all =>
+            let done: (str, i64, i64) = ("", 0, 0)
             if all.get_view(meta.request_id) is .Some(_) {
                 let status = head.status
                 let _ = all.modify(meta.request_id, { mut f =>
                     f.status = status
                     if f.heard != f.way { head.headers.remove("content-length") }
+                    if status == 200 && !f.session.is_empty() { done = (f.session.clone(), f.tried[0], f.channel_id) }
                 })
             }
+            done
         })
+        // Before the reply leaves, so that the caller's next turn finds it.
+        bind_session(answered.0, answered.1, answered.2) catch { e => std.sys.Stdio.eprintln("a session was not kept: $e") }
     }
 
     fn pipe_chunk(_meta: http.RequestMeta, flight: http.FlightId, chunk: [u8], done: bool, mut out: std.bytes.Bytes) -> http.PullStep {

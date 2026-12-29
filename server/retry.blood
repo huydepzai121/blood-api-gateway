@@ -165,16 +165,19 @@ priv fn decide(flights: std.sync.Shared<std.sync.Mutex<Map<u64, Flight>>>, react
 priv fn judge(f: Flight, status: u16, reply: str, ms: i64) -> str needs { sql.Db, std.sys.Clock } {
     let _ = try sql"UPDATE channels SET test_time = ${now_s()}, response_time = $ms WHERE id = ${f.channel_id}".exec()
     let seconds = jnum(ms.to_f64() / 1000.0)
+    let why = test_problem(f, status, reply)
+    "{\"success\":${why.is_empty()},\"message\":${jstr(why)},\"time\":$seconds}"
+}
+
+/// Why the answer to a channel test is not good enough, or "".
+pub fn test_problem(f: Flight, status: u16, reply: str) -> str {
     let bytes = std.bytes.of_str(reply)
     if status == 200 {
-        let stopped = false
-        for p in hear(f.heard, bytes) { if p is .Stop(_) { stopped = true } }
-        if stopped { return "{\"success\":true,\"message\":\"\",\"time\":$seconds}" }
-        return "{\"success\":false,\"message\":\"The channel answered, but not with a chat completion\",\"time\":$seconds}"
+        for p in hear(f.heard, bytes) { if p is .Stop(_) { return "" } }
+        return "The channel answered, but not with a chat completion"
     }
     let why = failure_text(bytes)
-    let message = if why.is_empty() { "The channel answered with status $status" } else { "$why (status $status)" }
-    "{\"success\":false,\"message\":${jstr(message)},\"time\":$seconds}"
+    if why.is_empty() { "The channel answered with status $status" } else { "$why (status $status)" }
 }
 
 /// `error.message` of an OpenAI-style error reply, or "".

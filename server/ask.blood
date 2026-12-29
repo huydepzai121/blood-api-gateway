@@ -39,6 +39,8 @@ pub struct Manner {
     pub claude_max: i64 = 8192,
     /// Tokens the model may think, 0 to switch thinking off, -1 to leave it to the model.
     pub thinking: i64 = -1,
+    /// Whether the model also draws, so that pictures are asked for beside text.
+    pub pictures: bool = false,
     pub safety: str = "{}",
     pub sign_calls: bool = true,
     pub keep_answer_ids: bool = false,
@@ -480,6 +482,7 @@ priv fn write_gemini(a: Ask, m: Manner) -> str {
     if a.temperature is .Some(x) { config.push("\"temperature\":${jnum(x)}") }
     if a.top_p is .Some(x) { config.push("\"topP\":${jnum(x)}") }
     if !a.stops.is_empty() { config.push("\"stopSequences\":${names_json(a.stops)}") }
+    if m.pictures { config.push("\"responseModalities\":[\"TEXT\",\"IMAGE\"]") }
     if m.thinking >= 0 { config.push("\"thinkingConfig\":{\"thinkingBudget\":${m.thinking},\"includeThoughts\":${m.thinking > 0}}") }
     let guards: Vec<str> = []
     for h in HARMS { guards.push("{\"category\":\"$h\",\"threshold\":${jstr(picked(m.safety, h, "OFF"))}}") }
