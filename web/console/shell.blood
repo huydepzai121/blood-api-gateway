@@ -140,6 +140,8 @@ pub fn draw_layers(s: State, mut v: web.View<Msg>) {
         .DropOff => confirm_dialog(s, "Delete All Disabled Channels?", "This will permanently delete all manually and automatically disabled channels. This action cannot be undone.", "Continue", mut v),
         .FixChannels => ask_dialog(s, "Repair channel consistency?", "This will rebuild the channel routing index from every channel configuration, including supported models, groups, priorities, and weights. Routing may be briefly incomplete while the rebuild is running. Continue?", "Repair", false, mut v),
         .Balance => draw_balance(s, mut v),
+        .EngineLook => draw_engine(s, mut v),
+        .NewCodes => draw_new_codes(s, mut v),
         .CopyChannel => draw_copy_channel(s, mut v),
         .PickModels => draw_pick_models(s, mut v),
         .TestModels => draw_test_models(s, mut v),

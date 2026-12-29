@@ -15,6 +15,11 @@ pub enum Tool {
     Fetch(i64)
     Test(i64)
     Weigh
+    /// The state of a vLLM or SGLang server: open it, ask again, by itself every five seconds, and as a file.
+    Look(i64)
+    LookAgain
+    LookAuto
+    LookSave
     KeepUsed
     MakeCopy
     /// Models for the open form.

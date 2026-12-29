@@ -37,6 +37,15 @@ pub layer Exchange.Gateway(web_dir: str, started: i64, flights: std.sync.Shared<
                     },
                 }
             }
+            if engine_asked(path) is .Some((engine, sglang)) && req.method() is .Get {
+                return match plan_engine(req, engine, sglang, rid)? {
+                    .Refuse(r) => .Reply(r),
+                    .Send { flight, upstream } => {
+                        std.sync.Shared.with_mutex(flights, { mut all => all.insert(meta.request_id, move flight) })
+                        .Pipe { upstream, flight: http.FlightId.new(meta.request_id) }
+                    },
+                }
+            }
             let detects = path == "/api/channel/upstream_updates/detect" && req.method() is .Post
             let finds = path == "/api/custom-oauth-provider/discovery" && req.method() is .Post
             let wechats = path == "/api/oauth/wechat/bind" && req.method() is .Post

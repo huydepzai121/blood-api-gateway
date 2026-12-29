@@ -2,6 +2,11 @@
 namespace console
 
 pub fn draw_codes(s: State, mut v: web.View<Msg>) {
+    v.span { v =>
+        v.attr("id", FILE_SAVER)
+        v.attr("hidden", "")
+        v.attr("data-bw-hook", "save")
+    }
     page_title("Redemption Codes", mut v) { v =>
         v.button { v =>
             v.class(BTN_SMALL)
@@ -353,6 +358,96 @@ pub fn draw_delete_code(s: State, id: i64, mut v: web.View<Msg>) {
         if c.id == id {
             delete_dialog(s, "Are you sure?", "This will permanently delete redemption code ", c.name, ". This action cannot be undone.", mut v)
         }
+    }
+}
+
+/// A box or a choice with its words beside it.
+priv fn file_pick(id: str, label: str, on: bool, round: bool, msg: Msg, mut v: web.View<Msg>) {
+    box(mut v, "flex items-center gap-2") { v =>
+        if round {
+            v.button { v =>
+                v.class(RADIO_DOT)
+                v.attr("type", "button")
+                v.attr("id", id)
+                v.attr("role", "radio")
+                v.attr("aria-checked", if on { "true" } else { "false" })
+                v.attr("aria-label", label)
+                v.attr("data-slot", "radio-group-item")
+                if on { v.attr("data-checked", "") }
+                if !on { v.attr("data-unchecked", "") }
+                v.on_click(msg)
+                if on {
+                    v.span { v =>
+                        v.class("flex size-4 items-center justify-center")
+                        v.attr("data-slot", "radio-group-indicator")
+                        leaf(mut v, "span", "bg-primary-foreground absolute top-1/2 left-1/2 size-2 -translate-x-1/2 -translate-y-1/2 rounded-full", "")
+                    }
+                }
+            }
+        } else {
+            mark_box(if on { 2 } else { 0 }, label, msg, mut v)
+        }
+        v.label { v =>
+            v.class(LABEL_LINE)
+            v.attr("data-slot", "label")
+            v.on_click(msg)
+            v.text(label)
+        }
+    }
+}
+
+pub fn draw_new_codes(s: State, mut v: web.View<Msg>) {
+    let f = s.fresh
+    v.div { v =>
+        v.class(OVERLAY_DIALOG)
+        if true { v.attr("data-open", "") }
+        v.attr("role", "presentation")
+        v.attr("data-slot", "dialog-overlay")
+        v.on_click(.CloseDialog)
+    }
+    v.div { v =>
+        v.class(DIALOG_FORM)
+        if true { v.attr("data-open", "") }
+        v.attr("role", "dialog")
+        v.attr("aria-modal", "true")
+        v.attr("aria-label", "Redemption codes created")
+        v.attr("tabindex", "-1")
+        v.attr("data-slot", "dialog-content")
+        v.attr("style", "--dialog-content-height: auto;")
+        dialog_head("", "Redemption codes created", s.tr("Successfully created {{count}} redemption codes").replace("{{count}}", "${f.keys.len()}"), mut v)
+        box(mut v, "-mx-1 min-h-0 overflow-x-hidden overflow-y-auto overscroll-contain h-[var(--dialog-content-height)]") { v =>
+            box(mut v, DIALOG_BODY_FIVE) { v =>
+                file_pick("codes-save", "Save as a file", f.saves, false, .NewCodes(.Save), mut v)
+                if f.saves {
+                    box(mut v, "space-y-4 pl-6") { v =>
+                        v.div { v =>
+                            v.class("w-full gap-2 flex flex-wrap gap-x-5 gap-y-3")
+                            v.attr("role", "radiogroup")
+                            v.attr("data-slot", "radio-group")
+                            v.attr("aria-label", "Save redemption codes")
+                            file_pick("codes-txt", "Save as TXT", !f.marked, true, .NewCodes(.Text), mut v)
+                            file_pick("codes-md", "Save as Markdown", f.marked, true, .NewCodes(.Marked), mut v)
+                        }
+                        box(mut v, "flex flex-wrap gap-6") { v =>
+                            file_pick("codes-name", "Include name", f.names, false, .NewCodes(.Names), mut v)
+                            file_pick("codes-quota", "Include quota", f.quotas, false, .NewCodes(.Quotas), mut v)
+                        }
+                    }
+                }
+            }
+        }
+        v.div { v =>
+            v.class(DIALOG_BAR)
+            v.attr("data-slot", "dialog-footer")
+            v.button { v =>
+                v.class(BTN_PRIMARY)
+                v.attr("type", "button")
+                v.attr("data-slot", "button")
+                v.on_click(.NewCodes(.Done))
+                v.text("Done")
+            }
+        }
+        dialog_cross(.CloseDialog, mut v)
     }
 }
 

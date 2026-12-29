@@ -243,6 +243,8 @@ pub enum Dialog {
     WaffoForm
     PancakeBare
     None
+    /// Codes just made, offered as a file.
+    NewCodes
     /// The search over all pages.
     Hunt
     CcSwitch
@@ -255,6 +257,7 @@ pub enum Dialog {
     FixChannels
     /// Tools about the channel in `ChannelDesk.of`.
     Balance
+    EngineLook
     CopyChannel
     PickModels
     TestModels
@@ -952,6 +955,7 @@ pub enum Msg {
     SaveVendor
     TestChannel(i64)
     Desk(Tool)
+    NewCodes(CodesAct)
     Notice(NoticeStep)
     ToggleOption(u64)
     /// Line and place of the choice.
@@ -1395,6 +1399,8 @@ pub struct State {
     pub channel_status: i64 = 0
     pub channel_table: bool = false
     pub desk: ChannelDesk = ChannelDesk {}
+    pub engine: EngineDesk = EngineDesk {}
+    pub fresh: NewCodes = NewCodes {}
     pub sort: u32 = 0
     pub sort_up: bool = false
     pub channel_form: ChannelForm = ChannelForm {}

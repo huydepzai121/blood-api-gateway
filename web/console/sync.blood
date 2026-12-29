@@ -28,7 +28,7 @@ priv fn sync_box(part: u32, label: str, msg: Msg, off: bool, mut v: web.View<Msg
     }
 }
 
-priv fn sync_wait(text: str, mut v: web.View<Msg>) {
+pub fn sync_wait(text: str, mut v: web.View<Msg>) {
     v.div { v =>
         v.class("flex min-h-[200px] flex-col items-center justify-center gap-3")
         v.attr("role", "status")
@@ -40,7 +40,7 @@ priv fn sync_wait(text: str, mut v: web.View<Msg>) {
     }
 }
 
-priv fn sync_oops(text: str, label: str, small: bool, msg: Msg, mut v: web.View<Msg>) {
+pub fn sync_oops(title: str, text: str, label: str, small: bool, msg: Msg, mut v: web.View<Msg>) {
     v.div { v =>
         v.class("${EMPTY_FACTS.replace(" min-h-36 p-4", "")} p-6 min-h-[300px]")
         v.attr("role", "alert")
@@ -58,7 +58,7 @@ priv fn sync_oops(text: str, label: str, small: bool, msg: Msg, mut v: web.View<
             v.div { v =>
                 v.class("text-sm font-medium tracking-tight")
                 v.attr("data-slot", "empty-title")
-                v.text("Oops! Something went wrong")
+                v.text(title)
             }
             v.div { v =>
                 v.class("text-muted-foreground text-sm/relaxed")
@@ -586,7 +586,7 @@ priv fn price_ask(s: State, mut v: web.View<Msg>) {
             leaf(mut v, "p", "text-muted-foreground text-sm", rate_line(s))
         }
         if !s.sync.refused.is_empty() {
-            sync_oops(s.sync.refused, "Reload pricing", false, .Sync(.Prices), mut v)
+            sync_oops("Oops! Something went wrong", s.sync.refused, "Reload pricing", false, .Sync(.Prices), mut v)
         }
         box(mut v, "overflow-hidden rounded-md border max-h-96 overflow-y-auto") { v =>
             v.div { v =>
@@ -965,7 +965,7 @@ priv fn draw_prices(s: State, mut v: web.View<Msg>) {
                         if d.problem.is_empty() {
                             price_body(s, mut v)
                         } else {
-                            sync_oops(d.problem, "Retry", false, .Sync(.Ask), mut v)
+                            sync_oops("Oops! Something went wrong", d.problem, "Retry", false, .Sync(.Ask), mut v)
                         }
                     }
                     box(mut v, "flex shrink-0 flex-wrap items-center justify-between gap-2 border-t pt-3") { v =>
@@ -1125,7 +1125,7 @@ priv fn facts_first(s: State, mut v: web.View<Msg>) {
         if f.loading {
             sync_wait("Loading...", mut v)
         } else if !f.problem.is_empty() {
-            sync_oops(f.problem, "Retry", true, .Sync(.Load), mut v)
+            sync_oops("Oops! Something went wrong", f.problem, "Retry", true, .Sync(.Load), mut v)
         } else if f.ready {
             facts_list(s, mut v)
         }
@@ -1470,7 +1470,7 @@ priv fn facts_third(s: State, mut v: web.View<Msg>) {
         leaf(mut v, "p", "text-sm", "${s.tr("New vendors")}: ${if makers.is_empty() { s.tr("None") } else { joined(makers, ", ") }}")
         leaf(mut v, "p", "text-muted-foreground text-sm", "Importing metadata does not add channels, enable model access, or configure prices.")
         if !f.refused.is_empty() {
-            sync_oops(f.refused, "Preview again", false, .Sync(.Afresh), mut v)
+            sync_oops("Oops! Something went wrong", f.refused, "Preview again", false, .Sync(.Afresh), mut v)
         }
     }
 }
@@ -1771,7 +1771,7 @@ priv fn draw_missing(s: State, mut v: web.View<Msg>) {
                 if m.loading {
                     sync_wait("Loading...", mut v)
                 } else if !m.problem.is_empty() {
-                    sync_oops(m.problem, "Retry", true, .Sync(.Seek), mut v)
+                    sync_oops("Oops! Something went wrong", m.problem, "Retry", true, .Sync(.Seek), mut v)
                 } else if m.names.is_empty() {
                     v.div { v =>
                         v.class("text-muted-foreground py-12 text-center")

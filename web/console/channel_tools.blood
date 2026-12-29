@@ -192,6 +192,14 @@ pub fn draw_balance(s: State, mut v: web.View<Msg>) {
     }
 }
 
+priv fn engine_place(s: State, p: EnginePlace) -> str {
+    let out = s.tr(if p.error.is_empty() { "Available" } else { "Unavailable" })
+    if p.status > 0 { out.push(" · HTTP ${p.status}") }
+    if p.error == "invalid_response" { out.push(" · ${s.tr("Invalid response")}") }
+    if p.error == "response_too_large" { out.push(" · ${s.tr("Response too large")}") }
+    out
+}
+
 pub fn draw_copy_channel(s: State, mut v: web.View<Msg>) {
     let c = s.desk.of
     v.div { v =>
@@ -1193,5 +1201,203 @@ pub fn draw_test_sizes(s: State, mut v: web.View<Msg>) {
                 }
             }
         }
+    }
+}
+
+/// The state of a vLLM or SGLang server.
+pub fn draw_engine(s: State, mut v: web.View<Msg>) {
+    let e = s.engine
+    let sg = s.desk.of.kind == 63
+    let title = if sg { "SGLang status" } else { "vLLM status" }
+    v.div { v =>
+        v.class(OVERLAY_DIALOG)
+        if true { v.attr("data-open", "") }
+        v.attr("role", "presentation")
+        v.attr("data-slot", "dialog-overlay")
+        v.on_click(.CloseDialog)
+    }
+    v.div { v =>
+        v.class(PICTURE_DIALOG)
+        if true { v.attr("data-open", "") }
+        v.attr("role", "dialog")
+        v.attr("aria-modal", "true")
+        v.attr("aria-label", title)
+        v.attr("tabindex", "-1")
+        v.attr("data-slot", "dialog-content")
+        v.attr("style", "--dialog-content-height: auto;")
+        v.div { v =>
+            v.class("flex flex-col gap-2 flex-shrink-0 text-start")
+            v.attr("data-slot", "dialog-header")
+            v.h2 { v =>
+                v.class("text-base leading-none font-medium")
+                v.attr("data-slot", "dialog-title")
+                v.text(title)
+            }
+            v.p { v =>
+                v.class("text-muted-foreground *:[a]:hover:text-foreground text-sm *:[a]:underline *:[a]:underline-offset-3")
+                v.attr("data-slot", "dialog-description")
+                v.attr("translate", "no")
+                v.text(s.desk.of.name)
+            }
+        }
+        box(mut v, "-mx-1 min-h-0 overflow-x-hidden overflow-y-auto overscroll-contain h-[var(--dialog-content-height)]") { v =>
+            box(mut v, DIALOG_BODY_FIVE) { v =>
+                box(mut v, "flex flex-wrap items-center gap-2") { v =>
+                    v.button { v =>
+                        v.class(BTN_OUTLINE)
+                        v.attr("type", "button")
+                        v.attr("data-slot", "button")
+                        v.disabled(e.busy)
+                        v.on_click(.Desk(.LookAgain))
+                        v.text("Refresh")
+                    }
+                    v.button { v =>
+                        v.class(BTN_OUTLINE)
+                        v.attr("type", "button")
+                        v.attr("data-slot", "button")
+                        v.on_click(.Desk(.Fetch(s.desk.of.id)))
+                        v.text("Sync models")
+                    }
+                    v.button { v =>
+                        v.class(BTN_OUTLINE)
+                        v.attr("type", "button")
+                        v.attr("data-slot", "button")
+                        v.on_click(.Desk(.Test(s.desk.of.id)))
+                        v.text("Test Connection")
+                    }
+                    v.button { v =>
+                        v.class(BTN_OUTLINE)
+                        v.attr("type", "button")
+                        v.attr("data-slot", "button")
+                        v.disabled(e.shot.is_none())
+                        v.on_click(.Desk(.LookSave))
+                        v.text("Export snapshot")
+                    }
+                    box(mut v, "flex items-center gap-2") { v =>
+                        switch(e.auto, "Auto refresh (5s)", .Desk(.LookAuto), mut v)
+                        v.label { v =>
+                            v.class(LABEL_LINE)
+                            v.attr("data-slot", "label")
+                            v.on_click(.Desk(.LookAuto))
+                            v.text("Auto refresh (5s)")
+                        }
+                    }
+                }
+                match e.shot {
+                    .None => {
+                        if e.failed.is_empty() {
+                            sync_wait("Loading...", mut v)
+                        } else {
+                            sync_oops(if sg { "Failed to load SGLang status" } else { "Failed to load vLLM status" }, e.failed, "Retry", true, .Desk(.LookAgain), mut v)
+                        }
+                    }
+                    .Some(shot) => {
+                        let bare = match shot.endpoints.get_view("/metrics") { .Some(p) => !p.error.is_empty(), .None => false }
+                        if sg && bare {
+                            v.div { v =>
+                                v.class(ALERT_PLAIN)
+                                v.attr("role", "alert")
+                                v.attr("data-slot", "alert")
+                                v.div { v =>
+                                    v.class(ALERT_TEXT)
+                                    v.attr("data-slot", "alert-description")
+                                    v.text("Start SGLang with --enable-metrics to expose Prometheus metrics.")
+                                }
+                            }
+                        }
+                        if !e.failed.is_empty() {
+                            v.div { v =>
+                                v.class(ALERT_BAD)
+                                v.attr("role", "alert")
+                                v.attr("data-slot", "alert")
+                                v.div { v =>
+                                    v.class(ALERT_TEXT)
+                                    v.attr("data-slot", "alert-description")
+                                    v.text("Refresh failed. Showing the last successful snapshot.")
+                                }
+                            }
+                        }
+                        box(mut v, "flex flex-wrap gap-x-6 gap-y-2 text-sm") { v =>
+                            span(mut v, "") { v =>
+                                v.text({"${s.tr("Version")}: "})
+                                leaf(mut v, "strong", "break-all", if shot.version.is_empty() { "Unavailable" } else { shot.version.clone() })
+                            }
+                            leaf(mut v, "span", "", "${s.tr("Last updated")}: ${clock_text(s, shot.sampled_at / 1000, "%-m/%-d/%Y, %-I:%M:%S %p")}")
+                        }
+                        v.el("dl") { v =>
+                            v.class("grid grid-cols-2 gap-2 text-sm sm:grid-cols-4")
+                            for (path, place) in shot.endpoints.entries() {
+                                box(mut v, "rounded-md border p-2") { v =>
+                                    v.el("dt") { v =>
+                                        v.class("font-mono text-xs")
+                                        v.attr("translate", "no")
+                                        v.text(path)
+                                    }
+                                    leaf(mut v, "dd", if place.error.is_empty() { "text-foreground" } else { "text-destructive" }, engine_place(s, place))
+                                }
+                            }
+                        }
+                        v.section { v =>
+                            v.class("space-y-2")
+                            v.attr("aria-label", "Models")
+                            leaf(mut v, "h3", "font-medium", "Models")
+                            if shot.models.is_empty() {
+                                let lost = match shot.endpoints.get_view("/v1/models") { .Some(p) => !p.error.is_empty(), .None => false }
+                                leaf(mut v, "p", "text-muted-foreground text-sm", if lost { "Unavailable" } else { "No models found" })
+                            }
+                            for m in shot.models {
+                                box(mut v, "space-y-1 rounded-md border p-3 text-sm") { v =>
+                                    v.p { v =>
+                                        v.class("font-medium break-all")
+                                        v.attr("translate", "no")
+                                        v.text(m.id)
+                                    }
+                                    leaf(mut v, "p", "text-muted-foreground break-all", "${s.tr("Model source")}: ${if m.root.is_empty() { s.tr("Unavailable") } else { m.root.clone() }}")
+                                    leaf(mut v, "p", "", "${s.tr("Max context tokens")}: ${if m.max_model_len is .Some(n) { grouped(n) } else { s.tr("Unavailable") }}")
+                                }
+                            }
+                        }
+                        for g in shot.groups(sg, e.gained, s) {
+                            v.section { v =>
+                                v.class("space-y-2")
+                                v.attr("aria-label", g.title)
+                                leaf(mut v, "h3", "font-medium", g.title)
+                                if !g.hint.is_empty() {
+                                    leaf(mut v, "p", "text-muted-foreground text-xs", g.hint)
+                                }
+                                v.el("dl") { v =>
+                                    v.class("grid gap-2 sm:grid-cols-2")
+                                    for r in g.rows {
+                                        box(mut v, "grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-start gap-x-4 gap-y-1 rounded-md border p-3 text-sm") { v =>
+                                            leaf(mut v, "dt", "text-muted-foreground break-words", r.label)
+                                            leaf(mut v, "dd", "font-medium whitespace-nowrap tabular-nums", r.shown(s))
+                                            if !r.detail.is_empty() {
+                                                v.el("dd") { v =>
+                                                    v.class("text-muted-foreground col-span-2 break-all text-xs")
+                                                    v.attr("translate", "no")
+                                                    v.text(r.detail)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        v.div { v =>
+            v.class(DIALOG_BAR)
+            v.attr("data-slot", "dialog-footer")
+            v.button { v =>
+                v.class(BTN_OUTLINE)
+                v.attr("type", "button")
+                v.attr("data-slot", "button")
+                v.on_click(.CloseDialog)
+                v.text("Close")
+            }
+        }
+        dialog_cross(.CloseDialog, mut v)
     }
 }

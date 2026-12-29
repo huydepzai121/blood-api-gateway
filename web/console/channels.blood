@@ -9,6 +9,11 @@ priv const SORTS: [(str, str); 5] = [
 pub fn sort_key(sort: u32) -> str { SORTS[sort.to_u64()].0.clone() }
 
 pub fn draw_channels(s: State, mut v: web.View<Msg>) {
+    v.span { v =>
+        v.attr("id", FILE_SAVER)
+        v.attr("hidden", "")
+        v.attr("data-bw-hook", "save")
+    }
     box(mut v, "shrink-0 px-3 pt-3 pb-2.5 sm:px-4 sm:pt-5 sm:pb-3") { v =>
         box(mut v, TITLE_ROW) { v =>
             box(mut v, "min-w-0 flex-1") { v =>
@@ -530,7 +535,11 @@ priv fn channel_card(s: State, c: ChannelRow, mut v: web.View<Msg>) {
                             v.class(BALANCE_DD)
                             box(mut v, "-ml-1.5 flex items-center gap-1") { v =>
                                 badge(BALANCE_USED, s.bare_quota(c.used_quota), mut v)
-                                badge(BALANCE_LEFT, trim_decimal(c.balance * s.site.purse().rate, 2), mut v)
+                                if c.kind == 62 || c.kind == 63 {
+                                    engine_button(c, mut v)
+                                } else {
+                                    badge(BALANCE_LEFT, trim_decimal(c.balance * s.site.purse().rate, 2), mut v)
+                                }
                             }
                         }
                     }
@@ -801,10 +810,25 @@ priv fn channel_tag(c: ChannelRow, mut v: web.View<Msg>) {
     }
 }
 
+priv fn engine_button(c: ChannelRow, mut v: web.View<Msg>) {
+    v.button { v =>
+        v.class(ENGINE_BTN)
+        v.attr("type", "button")
+        v.attr("aria-haspopup", "dialog")
+        v.attr("data-slot", "button")
+        v.on_click(.Desk(.Look(c.id)))
+        badge(ENGINE_BADGE, if c.kind == 63 { "SGLang status" } else { "vLLM status" }, mut v)
+    }
+}
+
 priv fn channel_money(s: State, c: ChannelRow, mut v: web.View<Msg>) {
     box(mut v, "-ml-1.5 flex items-center gap-1") { v =>
         badge(USED_BADGE, "${s.quota(c.used_quota)}${if s.shows_tokens() { " Tokens" } else { "" }}", mut v)
-        badge(LEFT_BADGE, "${s.credit(c.balance, 2)}${if s.shows_tokens() { " Tokens" } else { "" }}", mut v)
+        if c.kind == 62 || c.kind == 63 {
+            engine_button(c, mut v)
+        } else {
+            badge(LEFT_BADGE, "${s.credit(c.balance, 2)}${if s.shows_tokens() { " Tokens" } else { "" }}", mut v)
+        }
     }
 }
 

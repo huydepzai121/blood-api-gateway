@@ -25,6 +25,7 @@ It is a modified version, started in December 2026, and not an official New API 
 - Redemption codes, the wallet, invitation rewards, and online top-up through Stripe Checkout, Creem, Waffo, Waffo Pancake or an Epay gateway with MD5 or RSA signatures.
 - Subscription plans: bought with balance, through Epay, Stripe, Creem or Waffo Pancake, or given by an administrator; quotas that fill up again, group changes while a plan lasts, a limit per person, and the choice of what pays first.
 - Playground: streamed replies, editing, asking again, parameters, reasoning, export.
+- The state of a vLLM or SGLang server behind a channel (version, models, load, rates since the last reading), saved as a file if wanted, and new redemption codes as text or as a Markdown table.
 - Usage Logs with details, time ranges, columns and CSV export, Audit Logs, and System Info with servers, background tasks and log cleanup.
 - The console in seven languages: English, Vietnamese, Chinese (simplified and traditional), French, Japanese and Russian.
 - A search over all pages (Ctrl K), and theme settings: colours, letters, corners, density, sidebar, width and direction.
@@ -40,7 +41,6 @@ It is a modified version, started in December 2026, and not an official New API 
 - Payment methods named by a react-icons name show no picture; a picture address works.
 - Passkey attestation is not checked, and domains are not compared with the public suffix list. Tested with Chromium's virtual authenticator, not with a real device.
 - E-mail needs a server with TLS 1.3 and a valid certificate; there is no way to skip the check, and no NTLM sign-in.
-- Exports of tables other than the usage logs.
 - Price sync takes no prices for images and audio, and shows prices by formula without being able to take them. The sources are asked one after another. The order of the Model Square and the prefill groups are missing.
 - Channel options of the tabs "Request & Response" and "Channel Extra Settings" (overrides, proxy, HTTP version), and the floating panel that sets up redirects from a list of fetched models. On a phone the bar for marked channels is shown here, while New API hides it.
 - Plugins: those that relay chats or change requests on their way (they are listed, but do not run), the `openai_image` and `openai_responses` protocols, streamed submissions, Vertex AI's signed sign-in, `utils.fetch`, and prices by formula. Channel types that only exist through a plugin of your own can't be picked in the channel form.
@@ -92,7 +92,7 @@ python3 tools/billing.py                           # see its first lines
 RUN=folder node tools/settings-flow.cjs             # own database
 RUN=folder node tools/formats.mjs                   # official OpenAI, Claude and Gemini clients
 node tools/flow.cjs http://localhost:3000 shots     # empty database
-node tools/{account,auth,chat,playground,square,pay,stripe,twofa,passkey,checkin,audit,logs,system,plans,channels,flocks,sync,notices,groups,cache,currency,look,signin,tasks,gates,rigs,plugins}-flow.cjs # a test server; the first lines of each say what it needs
+node tools/{account,auth,chat,playground,square,pay,stripe,twofa,passkey,checkin,audit,logs,system,plans,channels,flocks,sync,notices,groups,cache,currency,look,signin,takeout,tasks,gates,rigs,plugins}-flow.cjs # a test server; the first lines of each say what it needs
 ```
 
 The browser tests need Playwright. Browsers allow passkeys on localhost only, so `tools/passkey-flow.cjs` wants `http://localhost:PORT`. They change settings and balances, so never run them against a real server.

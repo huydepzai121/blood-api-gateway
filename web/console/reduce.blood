@@ -41,6 +41,7 @@ priv const TIMER_CLEAN: u32 = 800000003
 priv const TIMER_NODES: u32 = 800010000
 priv const TIMER_TASKS: u32 = 800020000
 priv const TIMER_WEIGH: u32 = 800030000
+priv const TIMER_ENGINE: u32 = 800070000
 priv const STORE_LANG: u32 = 12
 priv const STORE_THEME: u32 = 15
 priv const STORE_FOLD: u32 = 32
@@ -146,6 +147,7 @@ pub enum Ask {
     TestAll
     WeighAll
     WeighTask
+    Engine(u32)
     Weigh
     CopyChannel
     /// `true` for the open form.
@@ -1890,6 +1892,13 @@ priv fn open_tool(mut s: State, id: i64, to: Dialog, mut cmds: web.Cmds<Msg>) ->
     false
 }
 
+priv fn look_at_engine(mut s: State, mut cmds: web.Cmds<Msg>) {
+    s.engine.busy = true
+    s.engine.turn = (s.engine.turn + 1) % 10_000
+    let kind = if s.desk.of.kind == 63 { "sglang" } else { "vllm" }
+    send(mut s, .Engine(s.engine.turn), "GET", "/api/channel/${s.desk.of.id}/$kind/status", "", mut cmds)
+}
+
 priv fn fetch_models(mut s: State, mut cmds: web.Cmds<Msg>) {
     s.desk.pick.busy = true
     if s.desk.pick.inside && s.editing_channel == 0 {
@@ -2005,6 +2014,20 @@ priv fn use_tool(mut s: State, tool: Tool, mut cmds: web.Cmds<Msg>) -> bool {
         .Weigh => if !s.desk.weighing {
             s.desk.weighing = true
             send(mut s, .Weigh, "GET", "/api/channel/update_balance/${s.desk.of.id}", "", mut cmds)
+        },
+        .Look(id) => {
+            if !open_tool(mut s, id, .EngineLook, mut cmds) { return false }
+            s.engine = EngineDesk { turn: s.engine.turn }
+            look_at_engine(mut s, mut cmds)
+        }
+        .LookAgain => if !s.engine.busy { look_at_engine(mut s, mut cmds) },
+        .LookAuto => {
+            s.engine.auto = !s.engine.auto
+            if s.engine.auto && !s.engine.busy { cmds.timeout(TIMER_ENGINE + s.engine.turn, 5000) }
+        }
+        .LookSave => if s.engine.shot is .Some(shot) {
+            let kind = if s.desk.of.kind == 63 { "sglang" } else { "vllm" }
+            cmds.port(FILE_SAVER, "$kind-${s.desk.of.id}-${shot.sampled_at}.json\n${pretty_json(s.engine.text)}")
         },
         .Copy(id) => {
             let _ = open_tool(mut s, id, .CopyChannel, mut cmds)
@@ -3994,7 +4017,7 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                     let list = json_text(joined(s.desk.trial.left(), ","))
                     send(mut s, .DropFailed, "PUT", "/api/channel/", "{\"id\":${s.desk.of.id},\"models\":$list}", mut cmds)
                 }
-                .Balance | .CopyChannel | .PickModels => s.busy = false,
+                .Balance | .EngineLook | .NewCodes | .CopyChannel | .PickModels => s.busy = false,
                 .DeleteUser(id) => ask_proof(mut s, .DeleteUser(id), mut cmds),
                 .StepCodes => ask_proof(mut s, .StepCodes, mut cmds),
                 .StepOff => if s.two.sure { ask_proof(mut s, .StepOff, mut cmds) } else { s.busy = false },
@@ -4561,6 +4584,21 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             },
         },
         .Desk(tool) => return use_tool(mut s, tool, mut cmds),
+        .NewCodes(act) => match act {
+            .Save => s.fresh.saves = !s.fresh.saves,
+            .Text => s.fresh.marked = false,
+            .Marked => s.fresh.marked = true,
+            .Names => s.fresh.names = !s.fresh.names,
+            .Quotas => s.fresh.quotas = !s.fresh.quotas,
+            .Done => {
+                if s.fresh.saves {
+                    let text = s.fresh.file(s.tr("Name"), s.tr("Code"), s.tr("Quota"))
+                    cmds.port(FILE_SAVER, "redemption-codes-${s.now * 1000}.${if s.fresh.marked { "md" } else { "txt" }}\n$text")
+                }
+                s.fresh = NewCodes {}
+                s.dialog = .None
+            },
+        },
         .TestChannel(id) => {
             s.menu = .None
             if s.testing > 0 { return false }
@@ -4863,6 +4901,9 @@ pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool 
             } else if id >= TIMER_NODES && id < TIMER_NODES + 10_000 {
                 if id != TIMER_NODES + s.sys.nodes_turn || s.route != Route.System { return false }
                 load_nodes(mut s, mut cmds)
+            } else if id >= TIMER_ENGINE && id < TIMER_ENGINE + 10_000 {
+                if id != TIMER_ENGINE + s.engine.turn || s.dialog != Dialog.EngineLook || !s.engine.auto || s.engine.busy { return false }
+                look_at_engine(mut s, mut cmds)
             } else if id >= TIMER_WEIGH && id < TIMER_WEIGH + 10_000 {
                 if id == TIMER_WEIGH + s.desk.turn { send(mut s, .WeighTask, "GET", "/api/channel/update_balance/task/${s.desk.task}", "", mut cmds) }
                 return false
@@ -5891,12 +5932,19 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
             }
         }
         .SaveCode(id) => {
-            let made = (std.json.decode<TextsReply>(body) ?? TextsReply {}).data.len()
+            let keys = (std.json.decode<TextsReply>(body) ?? TextsReply {}).data
+            let made = keys.len()
             let done = if id != 0 { "Redemption code updated successfully" }
                 else if made > 1 { "Successfully created $made redemption codes" }
                 else { "Redemption code(s) created successfully" }
             if worked(mut s, r, done, mut cmds) {
                 s.sheet = .None
+                if id == 0 && made > 0 {
+                    let quota = s.site.purse().quota(s.code_form.quota) ?? 0
+                    s.fresh = NewCodes { keys, name: s.code_form.name.trim().clone(), quota: s.quota(quota) }
+                    s.dialog = .NewCodes
+                    cmds.focus_sel("[role=dialog]")
+                }
                 load(mut s, mut cmds)
             }
         }
@@ -6082,6 +6130,12 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
             s.desk.seen = 0
             s.desk.turn = (s.desk.turn + 1) % 10_000
             cmds.timeout(TIMER_WEIGH + s.desk.turn, 5000)
+        }
+        .Engine(turn) => {
+            if turn != s.engine.turn || s.dialog != Dialog.EngineLook { return }
+            s.engine.busy = false
+            if !r.success || !s.engine.take(body) { s.engine.failed = if r.message.is_empty() { "Request failed" } else { r.message.clone() } }
+            if s.engine.auto { cmds.timeout(TIMER_ENGINE + turn, 5000) }
         }
         .WeighTask => {
             let got = (std.json.decode<WeighReply>(body) ?? WeighReply {}).data
