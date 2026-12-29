@@ -146,7 +146,7 @@ priv fn key_table(s: State, mut v: web.View<Msg>) {
                         v.attr("data-unchecked", "")
                     }
                 }
-                for name in ["Name", "Status", "API Key", "Quota ($$)", "Group", "Models", "IP Restriction", "Time", "Expires"] {
+                for name in ["Name", "Status", "API Key", "${s.tr("Quota")} (${s.coin_mark()})", "Group", "Models", "IP Restriction", "Time", "Expires"] {
                     v.th { v =>
                         v.class(TH)
                         v.attr("data-slot", "table-head")
@@ -205,16 +205,16 @@ priv fn key_row(s: State, k: KeyRow, mut v: web.View<Msg>) {
         v.td { v =>
             v.class(TD)
             v.attr("data-slot", "table-cell")
-            let left = if k.unlimited_quota { "Unlimited" } else { dollars(k.remain_quota, 4) }
+            let left = if k.unlimited_quota { "Unlimited" } else { s.bare_quota(k.remain_quota) }
             box(mut v, "w-full min-w-0 max-w-45 space-y-1.5") { v =>
                 v.div { v =>
                     v.class(QUOTA_BUTTON)
-                    v.attr("aria-label", "Remaining $left; Used ${dollars(k.used_quota, 4)}")
+                    v.attr("aria-label", "Remaining $left; Used ${s.bare_quota(k.used_quota)}")
                     v.span { v =>
                         v.class(QUOTA_VALUES)
                         v.attr("data-slot", "api-key-quota-values")
                         leaf(mut v, "span", "min-w-0 truncate text-left font-medium tabular-nums", left)
-                        leaf(mut v, "span", QUOTA_USED, dollars(k.used_quota, 4))
+                        leaf(mut v, "span", QUOTA_USED, s.bare_quota(k.used_quota))
                     }
                 }
                 if !k.unlimited_quota {
@@ -457,15 +457,15 @@ priv fn key_card(s: State, k: KeyRow, mut v: web.View<Msg>) {
                         v.attr("data-slot", "api-key-quota-values")
                         span(mut v, "text-muted-foreground") { v =>
                             v.text("Remaining")
-                            leaf(mut v, "span", "ml-1", "($$)")
+                            leaf(mut v, "span", "ml-1", "(${s.coin_mark()})")
                         }
                         if k.unlimited_quota {
                             leaf(mut v, "span", "min-w-0 truncate text-right text-sm leading-5 font-normal", "Unlimited")
                         } else {
-                            leaf(mut v, "span", KEY_CARD_LEFT, dollars(k.remain_quota, 4))
+                            leaf(mut v, "span", KEY_CARD_LEFT, s.bare_quota(k.remain_quota))
                         }
                         leaf(mut v, "span", "text-muted-foreground", "Used")
-                        leaf(mut v, "span", KEY_CARD_USED, dollars(k.used_quota, 4))
+                        leaf(mut v, "span", KEY_CARD_USED, s.bare_quota(k.used_quota))
                     }
                 }
                 if !k.unlimited_quota {
@@ -1090,7 +1090,7 @@ pub fn draw_key_sheet(s: State, id: i64, mut v: web.View<Msg>) {
                 v.class(SECTION)
                 section_head(SECTION_ICON_OK, "wallet-cards", "Quota Settings", "Set quota amount and limits", mut v)
                 if !f.unlimited {
-                    input_field(s, .KeyQuota, "quota", "Quota (USD)", "Enter quota in USD", f.quota_error, "Enter the quota amount in USD", mut v)
+                    input_field(s, .KeyQuota, "quota", s.in_coin("Quota ({{currency}})"), s.quota_hint(), f.quota_error, s.quota_help(), mut v)
                 }
                 v.div { v =>
                     v.class(SWITCH_ROW)

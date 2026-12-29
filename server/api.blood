@@ -294,7 +294,7 @@ priv fn chats_of(presets: str) -> str {
 }
 
 /// Settings this version cannot change yet, at New API's defaults.
-priv const STATUS_DEFAULTS: str = "\"custom_currency_exchange_rate\":1,\"custom_currency_symbol\":\"¤\",\"enable_batch_update\":false,\"enable_drawing\":true,\"enable_task\":true,\"mj_notify_enabled\":false,\"passkey_allow_insecure\":false,\"passkey_attachment\":\"\",\"passkey_display_name\":\"New API\",\"passkey_rp_id\":\"localhost\",\"passkey_rp_ids\":[\"localhost\"],\"passkey_user_verification\":\"preferred\",\"telegram_bot_name\":\"\",\"telegram_oauth_configured\":false,\"wechat_qrcode\":\"\""
+priv const STATUS_DEFAULTS: str = "\"enable_batch_update\":false,\"enable_drawing\":true,\"enable_task\":true,\"mj_notify_enabled\":false,\"passkey_allow_insecure\":false,\"passkey_attachment\":\"\",\"passkey_display_name\":\"New API\",\"passkey_rp_id\":\"localhost\",\"passkey_rp_ids\":[\"localhost\"],\"passkey_user_verification\":\"preferred\",\"telegram_bot_name\":\"\",\"telegram_oauth_configured\":false,\"wechat_qrcode\":\"\""
 
 /// A list setting as JSON, or an empty list while its switch is off.
 priv fn shown_list(key: str, on: str) -> str needs { sql.Db } { if setting_on(on) { setting(key) } else { "[]" } }
@@ -307,7 +307,7 @@ priv fn status(started: i64) -> http.Response needs { sql.Db } {
     let out = "{\"setup\":${is_set_up()},\"start_time\":$started,\"version\":${jstr(VERSION)},\"system_name\":${jstr(setting("SystemName"))},"
     out.push("\"logo\":${jstr(setting("Logo"))},\"theme\":\"default\",\"footer_html\":${jstr(setting("Footer"))},")
     out.push("\"docs_link\":${jstr(setting("general_setting.docs_link"))},\"quota_per_unit\":$QUOTA_PER_UNIT,")
-    out.push("\"display_in_currency\":true,\"quota_display_type\":\"USD\",\"price\":${jnum(std.num.parse_f64(setting("Price").trim()) ?? 7.3)},\"usd_exchange_rate\":${jnum(std.num.parse_f64(setting("USDExchangeRate").trim()) ?? 7.3)},\"stripe_unit_price\":8,")
+    out.push("\"display_in_currency\":${setting("general_setting.quota_display_type") != "TOKENS"},\"quota_display_type\":${jstr(setting("general_setting.quota_display_type"))},\"custom_currency_symbol\":${jstr(setting("general_setting.custom_currency_symbol"))},\"custom_currency_exchange_rate\":${jnum(std.num.parse_f64(setting("general_setting.custom_currency_exchange_rate").trim()) ?? 1.0)},\"price\":${jnum(std.num.parse_f64(setting("Price").trim()) ?? 7.3)},\"usd_exchange_rate\":${jnum(std.num.parse_f64(setting("USDExchangeRate").trim()) ?? 7.3)},\"stripe_unit_price\":8,")
     out.push("\"self_use_mode_enabled\":${setting_on("SelfUseModeEnabled")},\"demo_site_enabled\":${setting_on("DemoSiteEnabled")},")
     out.push("\"register_enabled\":${setting_on("RegisterEnabled")},\"password_login_enabled\":${setting_on("PasswordLoginEnabled")},")
     out.push("\"password_register_enabled\":${setting_on("PasswordRegisterEnabled")},\"password_login_encryption_enabled\":false,")

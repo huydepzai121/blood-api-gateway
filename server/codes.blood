@@ -170,6 +170,6 @@ pub fn redeem(me: User, req: http.Request) -> http.Response needs { sql.Db, std.
         }
     })?
     if id == 0 { return refuse("Redemption failed, please try again later") }
-    note(me, LOG_TOPUP, "Topped up ＄${six_places(quota * 2)} with a redemption code, code ID $id", "")?
+    note(me, LOG_TOPUP, "Topped up ${shown_quota(quota)} with a redemption code, code ID $id", "")?
     ok_data("$quota")
 }

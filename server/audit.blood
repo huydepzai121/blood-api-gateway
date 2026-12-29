@@ -237,7 +237,7 @@ pub fn Audit.of(req: http.Request, path: str) -> Option<Audit> needs { sql.Db, s
             }
         },
         "POST /api/redemption" => {
-            let each = dollars(b.quota)
+            let each = shown_quota(b.quota)
             a.done("redemption.create", "Created ${b.count} redemption codes named ${b.name} ($each each)")
             a.params.push(("name", jstr(b.name)))
             a.params.push(("count", "${b.count}"))

@@ -10,7 +10,9 @@ priv const HOOK_AGE_S: i64 = 300
 
 /// What a purchase costs, in hundredths of the currency, and the quota it brings.
 pub struct StripeSale {
+    /// As the buyer asked for it: dollars, or tokens.
     pub amount: i64 = 0,
+    pub dollars: f64 = 0.0,
     pub cents: i64 = 0,
     pub credit: i64 = 0,
     /// Price of one dollar of balance, in the currency.
@@ -32,18 +34,20 @@ priv fn cents_of(x: f64) -> i64 { (x * 100.0 + 0.500001).to_i64() }
 priv fn sale_of(me: User, amount: i64) -> StripeSale needs { sql.Db } {
     let unit = std.num.parse_f64(setting("StripeUnitPrice").trim()) ?? 0.0
     let ratio = group_ratio(me)
-    let total = amount.to_f64() * unit * ratio * amount_discount(amount)
+    let dollars = asked_dollars(amount)
+    let total = dollars * unit * ratio * amount_discount(amount)
     // The ratio of the buyer's group raises both the price and what it buys; a discount lowers only the price.
-    let credit = (amount.to_f64() * QUOTA_PER_UNIT.to_f64() * ratio + 0.000001).to_i64()
-    StripeSale { amount, cents: cents_of(total), credit, unit }
+    let credit = (amount.to_f64() * asked_unit().to_f64() * ratio + 0.000001).to_i64()
+    StripeSale { amount, dollars, cents: cents_of(total), credit, unit }
 }
 
 priv fn sale_problem(me: User, sale: StripeSale) -> Option<str> needs { sql.Db } {
     if !stripe_on() { return .Some("Unsupported payment channel") }
-    let least = setting_int("StripeMinTopUp")
+    let least = least_amount("StripeMinTopUp")
     if sale.amount < least { return .Some("Top-up amount cannot be less than $least") }
     if sale.amount <= 0 { return .Some("Invalid top-up amount") }
-    if sale.amount > STRIPE_MOST { return .Some("Top-up amount cannot exceed $STRIPE_MOST") }
+    let most = STRIPE_MOST * (QUOTA_PER_UNIT.to_i64() / asked_unit())
+    if sale.amount > most { return .Some("Top-up amount cannot exceed $most") }
     if sale.cents <= 1 || sale.credit <= 0 { return .Some("Payment amount is too low") }
     if sale.credit > MAX_WALLET || me.quota > MAX_WALLET - sale.credit { return .Some("Wallet quota limit exceeded") }
     .None
@@ -51,9 +55,10 @@ priv fn sale_problem(me: User, sale: StripeSale) -> Option<str> needs { sql.Db }
 
 priv fn cents_text(cents: i64) -> str { std.text.fmt_f64_fixed(cents.to_f64() / 100.0, 2) }
 
-/// Whether the configured price, taken `amount` times, is exactly the total.
+/// Whether the configured price, taken once for each dollar, is exactly the total.
 priv fn StripeSale.is_plain(sale: StripeSale) -> bool {
-    let whole = sale.unit * sale.amount.to_f64() * 100.0
+    if sale.dollars != std.f64.round(sale.dollars) { return false }
+    let whole = sale.unit * sale.dollars * 100.0
     let gap = whole - sale.cents.to_f64()
     gap < 0.0001 && gap > -0.0001
 }
@@ -77,8 +82,8 @@ test "amounts in the smallest unit of a currency" {
     assert minor_amount(1234, "kwd") == .Some(12340)
     assert minor_amount(1250, "isk") is .None
     assert minor_amount(100, "") is .None
-    let plain = StripeSale { amount: 10, cents: 8000, credit: 0, unit: 8.0 }
-    let cut = StripeSale { amount: 10, cents: 7600, credit: 0, unit: 8.0 }
+    let plain = StripeSale { amount: 10, dollars: 10.0, cents: 8000, credit: 0, unit: 8.0 }
+    let cut = StripeSale { amount: 10, dollars: 10.0, cents: 7600, credit: 0, unit: 8.0 }
     assert plain.is_plain()
     assert !cut.is_plain()
 }
@@ -86,7 +91,7 @@ test "amounts in the smallest unit of a currency" {
 /// `POST /api/user/stripe/amount`: what the amount costs by card.
 pub fn stripe_quote(me: User, req: http.Request) -> http.Response needs { sql.Db } {
     let f = std.json.decode_bytes<PayForm>(req.body_bytes()) ?? return pay_error("Invalid parameters")
-    let sale = sale_of(me, std.num.clamp(f.amount, 0, STRIPE_MOST + 1))
+    let sale = sale_of(me, std.num.clamp(f.amount, 0, MAX_WALLET))
     if sale_problem(me, sale) is .Some(why) { return pay_error(why) }
     json_reply(200, "{\"message\":\"success\",\"data\":\"${cents_text(sale.cents)}\"}")
 }
@@ -106,12 +111,12 @@ pub fn plan_stripe(req: http.Request, rid: str) -> Planned needs { sql.Db, std.s
     // The original trusts a list of domains from its environment, which is empty unless someone fills it.
     if !f.success_url.is_empty() { return .Refuse(json_reply(400, "{\"data\":\"\",\"message\":\"Payment success redirect URL is not in the trusted domain list\",\"success\":false}")) }
     if !f.cancel_url.is_empty() { return .Refuse(json_reply(400, "{\"data\":\"\",\"message\":\"Payment cancel redirect URL is not in the trusted domain list\",\"success\":false}")) }
-    let sale = sale_of(me, std.num.clamp(f.amount, 0, STRIPE_MOST + 1))
+    let sale = sale_of(me, std.num.clamp(f.amount, 0, MAX_WALLET))
     if sale_problem(me, sale) is .Some(why) { return .Refuse(pay_error(why)) }
     let errand = Errand { step: .Checkout, user_id: me.id, sale }
     let price = percent(setting("StripePriceId").trim())
     if errand.sale.is_plain() {
-        let item: Vec<(str, str)> = [("line_items[0][price]", setting("StripePriceId").trim().clone()), ("line_items[0][quantity]", "${errand.sale.amount}")]
+        let item: Vec<(str, str)> = [("line_items[0][price]", setting("StripePriceId").trim().clone()), ("line_items[0][quantity]", "${errand.sale.dollars.to_i64()}")]
         let .Some(call) = checkout_call(me, item) else { return .Refuse(pay_error(failed)) }
         return .Send { flight: Flight.for_errand(errand, rid), upstream: call }
     }
@@ -231,7 +236,7 @@ pub fn stripe_step(mut e: Errand, status: u16, reply: str) -> Next needs { sql.D
     }
     let money = e.sale.cents.to_f64() / 100.0
     let trade_no = stripe_trade_no(got.id)
-    let _ = sql"INSERT INTO top_ups(user_id, amount, credit_quota, money, trade_no, payment_method, payment_provider, create_time, status) VALUES(${me.id}, ${e.sale.amount}, ${e.sale.credit}, $money, $trade_no, $STRIPE, $STRIPE, ${now_s()}, $UNPAID)".exec()?
+    let _ = sql"INSERT INTO top_ups(user_id, amount, credit_quota, money, trade_no, payment_method, payment_provider, create_time, status) VALUES(${me.id}, ${e.sale.dollars.to_i64()}, ${e.sale.credit}, $money, $trade_no, $STRIPE, $STRIPE, ${now_s()}, $UNPAID)".exec()?
     .Done(json_reply(200, "{\"data\":{\"pay_link\":${jstr(link)}},\"message\":\"success\"}"))
 }
 
@@ -322,7 +327,7 @@ priv fn stripe_paid(trade_no: str, customer: str) -> http.Response needs { sql.D
         .Credited(o) => {
             if !customer.is_empty() { let _ = sql"UPDATE users SET stripe_customer = $customer WHERE id = ${o.user_id}".exec()? }
             if User.find(o.user_id) is .Some(u) {
-                note(u, LOG_TOPUP, "Online top-up succeeded, amount added: ＄${six_places(o.credit_quota * 2)}, payment amount: ${jnum(o.money)}", "")?
+                note(u, LOG_TOPUP, "Online top-up succeeded, amount added: ${shown_quota(o.credit_quota)}, payment amount: ${jnum(o.money)}", "")?
             }
             http.Response.status(200)
         }

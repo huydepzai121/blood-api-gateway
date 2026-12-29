@@ -52,7 +52,9 @@ priv fn add_name(item: Item) -> str { item.options[0..(try item.options.find("|"
 priv fn State.shows_part(s: State, item: Item) -> bool {
     if item.key == "groups-json" { return s.gp.json }
     if item.key == "tab" { return item.label == "${s.option_tab}" }
-    for i in 0..s.option_items.len() { if s.option_items[i].key == item.key && !(s.option_items[i].part is .When) { return s.option_text(i) == item.label } }
+    for i in 0..s.option_items.len() { if s.option_items[i].key == item.key && !(s.option_items[i].part is .When) {
+        return if item.label.starts_with("!") { s.option_text(i) != item.label[1..item.label.len()] } else { s.option_text(i) == item.label }
+    } }
     false
 }
 
@@ -92,9 +94,9 @@ priv fn draw_items(s: State, mut v: web.View<Msg>) {
 }
 
 /// `($$0)` in a help text stands for the money the number above it is worth.
-priv fn help_of(item: Item, value: str) -> str {
+priv fn help_of(s: State, item: Item, value: str) -> str {
     let quota = std.num.parse_i64(value.trim()) ?? 0
-    item.help.replace("($$0)", "($$${dollars(quota, 6)})")
+    item.help.replace("($$0)", "(${s.quota(quota)})")
 }
 
 priv fn section_at(n: u32) -> Section { SECTIONS[std.num.min(n.to_u64(), SECTIONS.len() - 1)] }
@@ -165,16 +167,16 @@ priv fn draw_item(s: State, item: Item, i: u64, mut v: web.View<Msg>) {
             toggle_line(item, i, value == "true", "flex min-w-0 flex-row items-center justify-between gap-4 py-2", mut v)
         }
         .Field => {
-            option_input(item, i, value, "text", "", mut v)
+            option_input(s, item, i, value, "text", "", mut v)
         }
         .Number => {
-            option_input(item, i, value, "number", "", mut v)
+            option_input(s, item, i, value, "number", "", mut v)
         }
         .Counted => {
-            option_input(item, i, value, "number", item.hint, mut v)
+            option_input(s, item, i, value, "number", item.hint, mut v)
         }
         .Secret => {
-            option_input(item, i, value, "password", "", mut v)
+            option_input(s, item, i, value, "password", "", mut v)
         }
         .Area => {
             v.div { v =>
@@ -196,7 +198,7 @@ priv fn draw_item(s: State, item: Item, i: u64, mut v: web.View<Msg>) {
                     v.prop_str("value", value)
                     v.on_input(.Type(.Option(i)))
                 }
-                option_help(item, value, mut v)
+                option_help(s, item, value, mut v)
             }
         }
         .Json => {
@@ -229,11 +231,11 @@ priv fn draw_item(s: State, item: Item, i: u64, mut v: web.View<Msg>) {
                     }
                     icon(mut v, "caret", "24", "text-muted-foreground pointer-events-none size-4")
                 }
-                option_help(item, value, mut v)
+                option_help(s, item, value, mut v)
             }
         }
         .Radios => {
-            option_radios(item, i, value, mut v)
+            option_radios(s, item, i, value, mut v)
         }
         .Table => {
             option_table(s, item, i, mut v)
@@ -256,12 +258,12 @@ priv fn option_label(item: Item, value: str) -> str {
     all[0].1.clone()
 }
 
-priv fn option_help(item: Item, value: str, mut v: web.View<Msg>) {
+priv fn option_help(s: State, item: Item, value: str, mut v: web.View<Msg>) {
     if !item.help.is_empty() {
         v.p { v =>
             v.class("text-muted-foreground text-sm")
             v.attr("data-slot", "form-description")
-            v.text(help_of(item, value))
+            v.text(help_of(s, item, value))
         }
     }
 }
@@ -289,7 +291,7 @@ priv fn toggle_line(item: Item, i: u64, on: bool, class: str, mut v: web.View<Ms
     }
 }
 
-priv fn option_input(item: Item, i: u64, value: str, kind: str, unit: str, mut v: web.View<Msg>) {
+priv fn option_input(s: State, item: Item, i: u64, value: str, kind: str, unit: str, mut v: web.View<Msg>) {
     v.div { v =>
         v.class("grid gap-2")
         v.attr("data-slot", "form-item")
@@ -297,7 +299,7 @@ priv fn option_input(item: Item, i: u64, value: str, kind: str, unit: str, mut v
             v.class(LABEL)
             v.attr("data-slot", "form-label")
             v.attr("for", "opt-$i")
-            v.text(item.label)
+            v.text(if item.key == "USDExchangeRate" && s.option_text(s.option_place("general_setting.quota_display_type")) == "CNY" { "CNY per USD" } else { item.label })
         }
         if unit.is_empty() {
             plain_input(item, i, value, kind, mut v)
@@ -307,7 +309,7 @@ priv fn option_input(item: Item, i: u64, value: str, kind: str, unit: str, mut v
                 leaf(mut v, "span", "text-muted-foreground text-sm", unit)
             }
         }
-        option_help(item, value, mut v)
+        option_help(s, item, value, mut v)
     }
 }
 
@@ -318,6 +320,7 @@ priv fn plain_input(item: Item, i: u64, value: str, kind: str, mut v: web.View<M
         v.attr("name", item.key)
         v.attr("type", kind)
         v.attr("step", "any")
+        v.disabled(item.key == "=QuotaPerUnit")
         v.attr("autocomplete", if kind == "password" { "new-password" } else { "off" })
         v.attr("data-slot", "form-control")
         v.attr("placeholder", if item.part is .Counted { "" } else { item.hint.clone() })
@@ -326,7 +329,7 @@ priv fn plain_input(item: Item, i: u64, value: str, kind: str, mut v: web.View<M
     }
 }
 
-priv fn option_radios(item: Item, i: u64, value: str, mut v: web.View<Msg>) {
+priv fn option_radios(s: State, item: Item, i: u64, value: str, mut v: web.View<Msg>) {
     v.div { v =>
         v.class("grid gap-2")
         v.attr("data-slot", "form-item")
@@ -368,7 +371,7 @@ priv fn option_radios(item: Item, i: u64, value: str, mut v: web.View<Msg>) {
                 }
             }
         }
-        option_help(item, value, mut v)
+        option_help(s, item, value, mut v)
     }
 }
 
@@ -503,7 +506,7 @@ priv fn json_editor(s: State, item: Item, i: u64, value: str, mut v: web.View<Ms
                 }
             }
         }
-        option_help(item, value, mut v)
+        option_help(s, item, value, mut v)
     }
 }
 

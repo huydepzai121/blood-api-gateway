@@ -872,7 +872,7 @@ priv fn card_price(s: State, o: Offer, kind: u32, label: str, mut v: web.View<Ms
     box(mut v, "flex min-w-0 flex-col gap-1") { v =>
         leaf(mut v, "span", "text-muted-foreground text-xs", label)
         span(mut v, "font-mono text-sm font-semibold tabular-nums") { v =>
-            v.text("$$${s.price_shown(o, kind)}")
+            v.text("${s.price_shown(o, kind)}")
             leaf(mut v, "span", "text-muted-foreground text-xs font-normal", " / ${s.unit()}")
         }
     }
@@ -967,7 +967,7 @@ priv fn square_card(s: State, at: u64, mut v: web.View<Msg>) {
                     } else {
                         box(mut v, "col-span-full flex min-w-0 flex-col gap-1") { v =>
                             span(mut v, "font-mono text-sm font-semibold tabular-nums") { v =>
-                                v.text("$$${s.price_shown(o, 3)}")
+                                v.text("${s.price_shown(o, 3)}")
                                 span(mut v, "text-muted-foreground text-xs font-normal") { v =>
                                     v.text(" / ")
                                     v.text("request")
@@ -1203,7 +1203,7 @@ priv fn square_row(s: State, at: u64, mut v: web.View<Msg>) {
                         row_price(s, o, 3, "Per-request", mut v)
                     }
                 }
-                leaf(mut v, "span", "text-muted-foreground block text-xs font-normal break-words whitespace-normal sm:truncate", if o.by_token() { "USD / ${s.unit()} tokens" } else { "USD / request" })
+                leaf(mut v, "span", "text-muted-foreground block text-xs font-normal break-words whitespace-normal sm:truncate", if o.by_token() { "${s.price_coin()} / ${s.unit()} ${s.tr("tokens")}" } else { "${s.price_coin()} / ${s.tr("request")}" })
             }
         }
         v.td { v =>
@@ -1211,7 +1211,7 @@ priv fn square_row(s: State, at: u64, mut v: web.View<Msg>) {
             v.attr("data-slot", "table-cell")
             if o.by_token() && o.cache_ratio is .Some(_) {
                 box(mut v, "max-w-full min-w-0") { v =>
-                    leaf(mut v, "span", "font-mono text-sm tabular-nums", "$$${s.price_shown(o, 2)}")
+                    leaf(mut v, "span", "font-mono text-sm tabular-nums", "${s.price_shown(o, 2)}")
                     leaf(mut v, "div", "text-muted-foreground/50 text-[10px]", "/ ${s.unit()}")
                 }
             } else {
@@ -1424,7 +1424,7 @@ priv fn base_box(s: State, o: Offer, kind: u32, label: str, mut v: web.View<Msg>
     box(mut v, "bg-muted/20 rounded-lg border p-3") { v =>
         leaf(mut v, "div", "text-muted-foreground text-xs", label)
         box(mut v, "text-foreground mt-1 font-mono text-base font-semibold tabular-nums") { v =>
-            v.text("$$${s.price_at(o, kind, 1.0)}")
+            v.text("${s.price_at(o, kind, 1.0)}")
             unit_note(s, mut v)
         }
     }
@@ -1468,7 +1468,7 @@ priv fn model_overview(s: State, o: Offer, mut v: web.View<Msg>) {
                 } else {
                     box(mut v, "flex items-baseline justify-between") { v =>
                         leaf(mut v, "span", "text-muted-foreground text-sm", "Per request")
-                        leaf(mut v, "span", "text-foreground font-mono text-sm font-semibold tabular-nums", "$$${s.price_at(o, 3, 1.0)}")
+                        leaf(mut v, "span", "text-foreground font-mono text-sm font-semibold tabular-nums", "${s.price_at(o, 3, 1.0)}")
                     }
                 }
             }
@@ -1522,7 +1522,7 @@ priv fn cache_line(s: State, o: Offer, kind: u32, label: str, mut v: web.View<Ms
     box(mut v, "flex items-baseline justify-between gap-4") { v =>
         leaf(mut v, "span", "text-muted-foreground/70 text-sm", label)
         span(mut v, "text-muted-foreground font-mono text-sm tabular-nums") { v =>
-            v.text("$$${s.price_at(o, kind, 1.0)}")
+            v.text("${s.price_at(o, kind, 1.0)}")
             unit_note(s, mut v)
         }
     }
@@ -1602,7 +1602,7 @@ priv fn group_prices(s: State, o: Offer, mut v: web.View<Msg>) {
                                 }
                                 num_cell(PLAIN_TD_DIM, "${trim_decimal(q.ratio(g), 4)}x", mut v)
                                 for k in kinds {
-                                    num_cell(PLAIN_TD_END, "$$${s.price_at(o, k, q.ratio(g))}", mut v)
+                                    num_cell(PLAIN_TD_END, "${s.price_at(o, k, q.ratio(g))}", mut v)
                                 }
                             }
                         }

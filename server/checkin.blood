@@ -48,7 +48,7 @@ pub fn check_in(user: User) -> http.Response needs { sql.Db, std.sys.Clock, std.
         fresh
     })?
     if !paid { return refuse("Already checked in today") }
-    note(user, LOG_SYSTEM, "Daily check-in, received ${dollars(reward)}", "")?
+    note(user, LOG_SYSTEM, "Daily check-in, received ${shown_quota(reward)}", "")?
     json_reply(200, "{\"data\":{\"quota_awarded\":$reward,\"checkin_date\":${jstr(today)}},\"message\":\"Check-in successful\",\"message_key\":\"Check-in successful\",\"success\":true}")
 }
 

@@ -308,7 +308,7 @@ priv fn audit_role(n: str) -> str {
 
 priv fn State.audit_quota(s: State, list: [AuditValue], name: str) -> str {
     for v in list {
-        if v.name == name && v.is_number() { return "$$${log_dollars(std.num.parse_i64(v.text) ?? 0)}" }
+        if v.name == name && v.is_number() { return s.log_quota(std.num.parse_i64(v.text) ?? 0) }
         if v.name == name && !v.text.trim().is_empty() && v.kind is .Str { return v.text.clone() }
     }
     s.tr("Not recorded")

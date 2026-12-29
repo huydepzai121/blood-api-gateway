@@ -39,10 +39,10 @@ priv fn dot_class(l: LogRow) -> str { "inline-block size-1.5 shrink-0 rounded-fu
 /// `Standard · $$2.5 / $$10/M`, the price of a million input and output tokens; or the log's own text.
 priv fn details_text(s: State, l: LogRow) -> str {
     let x = log_extra(l)
-    if l.kind == 2 && x.model_price > 0.0 { return "Per-call · $$${trim_decimal(x.model_price, 6)}" }
+    if l.kind == 2 && x.model_price > 0.0 { return "${s.tr("Per-call")} · ${s.billed(x.model_price, 4, 6)}" }
     if l.kind != 2 || x.model_ratio <= 0.0 { return s.log_words(l) }
     let input = x.model_ratio * 2.0
-    "Standard · $$${trim_decimal(input, 4)} / $$${trim_decimal(input * x.completion_ratio, 4)}/M"
+    "${s.tr("Standard")} · ${s.billed(input, 4, 6)} / ${s.billed(input * x.completion_ratio, 4, 6)}/M"
 }
 
 /// Whether the details hold cache prices too, which the list counts as "+1".
@@ -179,7 +179,7 @@ priv fn stat_chip(colour: str, label: str, text: str, mut v: web.View<Msg>) {
 
 priv fn log_stats(s: State, mut v: web.View<Msg>) {
     box(mut v, "flex flex-wrap items-center gap-2") { v =>
-        stat_chip("bg-sky-500/70", "Usage", if s.hide_names { "••••" } else { "$$${log_dollars(s.stat.quota)}" }, mut v)
+        stat_chip("bg-sky-500/70", "Usage", if s.hide_names { "••••" } else { "${s.log_quota(s.stat.quota)}" }, mut v)
         stat_chip("bg-rose-500/65", "RPM", "${s.stat.rpm}", mut v)
         stat_chip("bg-slate-400/70", "TPM", "${s.stat.tpm}", mut v)
     }
@@ -652,7 +652,7 @@ priv fn log_cost(s: State, l: LogRow, mut v: web.View<Msg>) {
                         icon(mut v, "svg-204a", "24", "size-3.5")
                     }
                 }
-                leaf(mut v, "span", "whitespace-nowrap", "$$${log_dollars(if by_plan && x.subscription_consumed >= 0 { x.subscription_consumed } else { l.quota })}")
+                leaf(mut v, "span", "whitespace-nowrap", "${s.log_quota(if by_plan && x.subscription_consumed >= 0 { x.subscription_consumed } else { l.quota })}")
             }
         }
     }

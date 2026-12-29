@@ -482,8 +482,8 @@ priv fn channel_card(s: State, c: ChannelRow, mut v: web.View<Msg>) {
                         v.el("dd") { v =>
                             v.class(BALANCE_DD)
                             box(mut v, "-ml-1.5 flex items-center gap-1") { v =>
-                                badge(BALANCE_USED, dollars(c.used_quota, 4), mut v)
-                                badge(BALANCE_LEFT, trim_decimal(c.balance, 2), mut v)
+                                badge(BALANCE_USED, s.bare_quota(c.used_quota), mut v)
+                                badge(BALANCE_LEFT, trim_decimal(c.balance * s.site.purse().rate, 2), mut v)
                             }
                         }
                     }
@@ -632,7 +632,7 @@ priv fn channel_cell(s: State, c: ChannelRow, name: str, mut v: web.View<Msg>) {
         "Tag" => channel_tag(c, mut v),
         "Priority" => spinner(c, true, mut v),
         "Weight" => spinner(c, false, mut v),
-        "Used / Remaining" => channel_money(c, mut v),
+        "Used / Remaining" => channel_money(s, c, mut v),
         "Response" => badge(BADGE_MUTED, response_text(c), mut v),
         "Last Tested" => tested(s, c, mut v),
         _ => leaf(mut v, "span", "text-muted-foreground inline-block font-mono tabular-nums", "${c.id}"),
@@ -676,10 +676,10 @@ priv fn channel_tag(c: ChannelRow, mut v: web.View<Msg>) {
     }
 }
 
-priv fn channel_money(c: ChannelRow, mut v: web.View<Msg>) {
+priv fn channel_money(s: State, c: ChannelRow, mut v: web.View<Msg>) {
     box(mut v, "-ml-1.5 flex items-center gap-1") { v =>
-        badge(USED_BADGE, "$$${dollars(c.used_quota, 4)}", mut v)
-        badge(LEFT_BADGE, "$$${trim_decimal(c.balance, 2)}", mut v)
+        badge(USED_BADGE, "${s.quota(c.used_quota)}${if s.shows_tokens() { " Tokens" } else { "" }}", mut v)
+        badge(LEFT_BADGE, "${s.credit(c.balance, 2)}${if s.shows_tokens() { " Tokens" } else { "" }}", mut v)
     }
 }
 

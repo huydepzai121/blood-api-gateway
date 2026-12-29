@@ -117,7 +117,7 @@ pub fn two_decimals(x: f64) -> str {
     "${cents / 100}.${cents / 10 % 10}${cents % 10}"
 }
 
-pub fn quota_or_all(s: State, quota: i64) -> str { if quota > 0 { "$$${dollars(quota, 4)}" } else { s.tr("Unlimited") } }
+pub fn quota_or_all(s: State, quota: i64) -> str { if quota > 0 { s.quota(quota) } else { s.tr("Unlimited") } }
 
 pub struct PlanForm {
     pub title: str = ""
@@ -145,10 +145,10 @@ pub struct PlanForm {
     pub length_error: str = ""
 }
 
-pub fn PlanForm.of(p: PlanRow) -> PlanForm {
+pub fn PlanForm.of(p: PlanRow, purse: Purse) -> PlanForm {
     PlanForm {
         title: p.title.clone(), subtitle: p.subtitle.clone(), price: trim_decimal(p.price_amount, 6),
-        quota: trim_decimal(p.total_amount.to_f64() / QUOTA_PER_UNIT.to_f64(), 6), up: p.upgrade_group.clone(), down: p.downgrade_group.clone(),
+        quota: purse.typed(p.total_amount), up: p.upgrade_group.clone(), down: p.downgrade_group.clone(),
         limit: "${p.max_purchase_per_user}", order: "${p.sort_order}", enabled: p.enabled, by_balance: p.allow_balance_pay,
         overflow: p.allow_wallet_overflow, unit: p.duration_unit.clone(), length: "${std.num.max(p.duration_value, 1)}", seconds: "${p.custom_seconds}",
         cycle: p.quota_reset_period.clone(), cycle_seconds: "${p.quota_reset_custom_seconds}", stripe: p.stripe_price_id.clone(),
@@ -159,22 +159,22 @@ pub fn PlanForm.of(p: PlanRow) -> PlanForm {
 priv fn whole(text: str) -> i64 { std.num.parse_i64(text.trim()) ?? 0 }
 
 /// Notes what is wrong with the form, and tells whether it can be sent.
-pub fn PlanForm.check(mut f: PlanForm) -> bool {
+pub fn PlanForm.check(mut f: PlanForm, purse: Purse) -> bool {
     f.title_error = if f.title.is_empty() { "Please enter plan title" } else { "" }
     let price = std.num.parse_f64(f.price.trim()) ?? -1.0
     f.price_error = if price < 0.0 { "Please enter amount" } else { "" }
-    f.quota_error = if f.quota.trim().is_empty() || parse_dollars(f.quota) is .Some(_) { "" } else { "Please enter a valid amount" }
+    f.quota_error = if f.quota.trim().is_empty() || purse.quota(f.quota) is .Some(_) { "" } else { "Please enter a valid amount" }
     f.length_error = if f.unit != "custom" && whole(f.length) < 1 { "Too small: expected number to be >=1" } else { "" }
     f.title_error.is_empty() && f.price_error.is_empty() && f.quota_error.is_empty() && f.length_error.is_empty()
 }
 
-pub fn PlanForm.body(f: PlanForm) -> str {
+pub fn PlanForm.body(f: PlanForm, purse: Purse) -> str {
     let plan = json_object([
         ("title", json_text(f.title)), ("subtitle", json_text(f.subtitle)), ("price_amount", trim_decimal(std.num.parse_f64(f.price.trim()) ?? 0.0, 6)),
         ("currency", "\"USD\""), ("duration_unit", json_text(f.unit)), ("duration_value", "${whole(f.length)}"), ("custom_seconds", "${whole(f.seconds)}"),
         ("quota_reset_period", json_text(f.cycle)), ("quota_reset_custom_seconds", "${if f.cycle == "custom" { whole(f.cycle_seconds) } else { 0 }}"),
         ("enabled", "${f.enabled}"), ("sort_order", "${whole(f.order)}"), ("allow_balance_pay", "${f.by_balance}"), ("allow_wallet_overflow", "${f.overflow}"),
-        ("max_purchase_per_user", "${whole(f.limit)}"), ("total_amount", "${parse_dollars(f.quota) ?? 0}"), ("upgrade_group", json_text(f.up)),
+        ("max_purchase_per_user", "${whole(f.limit)}"), ("total_amount", "${purse.quota(f.quota) ?? 0}"), ("upgrade_group", json_text(f.up)),
         ("downgrade_group", json_text(f.down)), ("stripe_price_id", json_text(f.stripe)), ("creem_product_id", json_text(f.creem)),
         ("waffo_pancake_product_id", json_text(f.waffo)),
     ])
@@ -305,15 +305,15 @@ test "plans are written, sorted and sent" {
     assert ids(d) == "213"
     d.sort = .Some(2)
     assert ids(d) == "312"
-    let f = PlanForm.of(PlanRow { title: "x", price_amount: 9.9, total_amount: 5_000_000 })
+    let f = PlanForm.of(PlanRow { title: "x", price_amount: 9.9, total_amount: 5_000_000 }, Purse {})
     assert f.price == "9.9"
     assert f.quota == "10"
-    assert f.check()
-    assert f.body().contains("\"total_amount\":5000000")
+    assert f.check(Purse {})
+    assert f.body(Purse {}).contains("\"total_amount\":5000000")
     f.length = "0"
-    assert !f.check()
+    assert !f.check(Purse {})
     f.unit = "custom"
-    assert f.check()
+    assert f.check(Purse {})
     assert SubRow { end_time: 86_401 }.days_left(1) == 1
     assert SubRow { amount_total: 200, amount_used: 1 }.part_used() == 1
 }

@@ -20,8 +20,8 @@ pub fn draw_wallet(s: State, mut v: web.View<Msg>) {
     box(mut v, ACCOUNT_BODY) { v =>
         box(mut v, "mx-auto flex w-full max-w-7xl flex-col gap-4 sm:gap-5") { v =>
             box(mut v, "grid grid-cols-3 divide-x rounded-lg border") { v =>
-                wallet_stat(STAT_ICON_GREEN, "wallet-cards", "Current Balance", "$$${dollars(s.user.quota, 4)}", "Remaining quota", mut v)
-                wallet_stat(STAT_ICON_BLUE, "chart-column", "Total Usage", "$$${dollars(s.user.used_quota, 4)}", "Total consumed quota", mut v)
+                wallet_stat(STAT_ICON_GREEN, "wallet-cards", "Current Balance", "${s.quota(s.user.quota)}", "Remaining quota", mut v)
+                wallet_stat(STAT_ICON_BLUE, "chart-column", "Total Usage", "${s.quota(s.user.used_quota)}", "Total consumed quota", mut v)
                 wallet_stat(STAT_ICON_VIOLET, "activity", "API Requests", grouped(s.user.request_count), "Total requests made", mut v)
             }
             box(mut v, if s.plans.on_card() { "grid gap-4 xl:grid-cols-[minmax(0,1.05fr)_minmax(360px,0.95fr)] xl:items-start" } else { "grid gap-4" }) { v =>
@@ -140,8 +140,8 @@ pub fn draw_wallet(s: State, mut v: web.View<Msg>) {
                         }
                     }
                     box(mut v, "grid grid-cols-3 gap-1.5 text-center") { v =>
-                        referral_stat("Pending", "$$${dollars(s.user.aff_quota, 4)}", mut v)
-                        referral_stat("Total Earned", "$$${dollars(s.user.aff_history_quota, 4)}", mut v)
+                        referral_stat("Pending", "${s.quota(s.user.aff_quota)}", mut v)
+                        referral_stat("Total Earned", "${s.quota(s.user.aff_history_quota)}", mut v)
                         referral_stat("Invites", "${s.user.aff_count}", mut v)
                     }
                     box(mut v, "flex items-center gap-2") { v =>
@@ -319,7 +319,7 @@ priv fn preset_button(s: State, amount: i64, mut v: web.View<Msg>) {
         v.attr("data-slot", "button")
         v.on_click(.TopupPreset(amount))
         box(mut v, "flex w-full items-center justify-between") { v =>
-            leaf(mut v, "div", "text-base font-semibold sm:text-lg", grouped(amount))
+            leaf(mut v, "div", "text-base font-semibold sm:text-lg", commas(amount.to_f64() * (if s.site.purse().coin == Coin.Dollar { 1.0 } else { s.site.usd_exchange_rate })))
             if part < 1.0 {
                 leaf(mut v, "div", "text-xs font-medium text-green-600", "${((1.0 - part) * 100.0 + 0.5).to_i64()}% OFF")
             }
@@ -396,7 +396,7 @@ pub fn draw_pay_confirm(s: State, mut v: web.View<Msg>) {
         box(mut v, "space-y-3 py-3 sm:space-y-4 sm:py-4") { v =>
             box(mut v, "flex items-center justify-between") { v =>
                 leaf(mut v, "span", "text-muted-foreground text-sm", "Topup Amount")
-                leaf(mut v, "span", "text-lg font-semibold", "$$${grouped(w.count())}")
+                leaf(mut v, "span", "text-lg font-semibold", s.local(w.count().to_f64() * (if s.site.purse().coin == Coin.Dollar { 1.0 } else { s.site.usd_exchange_rate }), 2, 2))
             }
             box(mut v, "flex items-center justify-between") { v =>
                 leaf(mut v, "span", "text-muted-foreground text-sm", "You Pay")
@@ -498,7 +498,7 @@ pub fn draw_transfer(s: State, mut v: web.View<Msg>) {
                             v.attr("data-slot", "label")
                             v.text("Available Rewards")
                         }
-                        leaf(mut v, "div", "text-2xl font-semibold", "$$${dollars(s.user.aff_quota, 4)}")
+                        leaf(mut v, "div", "text-2xl font-semibold", "${s.quota(s.user.aff_quota)}")
                     }
                     box(mut v, "space-y-3") { v =>
                         v.label { v =>
@@ -512,8 +512,8 @@ pub fn draw_transfer(s: State, mut v: web.View<Msg>) {
                             v.attr("id", "transfer-amount")
                             v.attr("type", "number")
                             v.attr("data-slot", "input")
-                            v.attr("min", "1")
-                            v.attr("max", dollars(s.user.aff_quota, 4))
+                            v.attr("min", s.site.purse().typed(QUOTA_PER_UNIT))
+                            v.attr("max", s.site.purse().typed(s.user.aff_quota))
                             v.attr("step", "any")
                             v.prop_str("value", s.transfer)
                             v.on_input(.Type(.TransferAmount))
@@ -521,7 +521,7 @@ pub fn draw_transfer(s: State, mut v: web.View<Msg>) {
                         v.p { v =>
                             v.class("text-muted-foreground text-xs")
                             v.text("Minimum:")
-                            v.text(" $$1")
+                            v.text(" ${s.quota(QUOTA_PER_UNIT)}")
                         }
                     }
                 }
@@ -798,7 +798,7 @@ priv fn order_card(s: State, o: Order, mut v: web.View<Msg>) {
                     v.attr("data-slot", "label")
                     v.text("Amount")
                 }
-                leaf(mut v, "div", "text-sm font-semibold", "$$${local_price(o.amount)}")
+                leaf(mut v, "div", "text-sm font-semibold", s.credit(o.amount, 2))
             }
             box(mut v, "space-y-1") { v =>
                 v.label { v =>
@@ -953,8 +953,8 @@ pub fn draw_profile(s: State, mut v: web.View<Msg>) {
                     }
                     box(mut v, "border-t") { v =>
                         box(mut v, "divide-border/60 grid grid-cols-3 divide-x") { v =>
-                            profile_stat(STAT_ICON_GREEN, "wallet-cards", "Current Balance", "$$${dollars(s.user.quota, 4)}", "Remaining quota", mut v)
-                            profile_stat(STAT_ICON_BLUE, "chart-column", "Total Usage", "$$${dollars(s.user.used_quota, 4)}", "Total consumed quota", mut v)
+                            profile_stat(STAT_ICON_GREEN, "wallet-cards", "Current Balance", "${s.quota(s.user.quota)}", "Remaining quota", mut v)
+                            profile_stat(STAT_ICON_BLUE, "chart-column", "Total Usage", "${s.quota(s.user.used_quota)}", "Total consumed quota", mut v)
                             profile_stat(STAT_ICON_VIOLET, "activity", "API Requests", grouped(s.user.request_count), "Total requests made", mut v)
                         }
                     }
@@ -1137,7 +1137,7 @@ priv fn checkin_card(s: State, mut v: web.View<Msg>) {
                                     icon(mut v, if c.shut { "chevron-down" } else { "chevron-up" }, "24", "h-4 w-4")
                                 }
                             }
-                            leaf(mut v, "p", "text-muted-foreground mt-1 line-clamp-2 text-xs sm:text-sm", if done && paid >= 0 { "Today +$$${dollars(paid, 4)}" } else { "Check in daily to receive random quota rewards" })
+                            leaf(mut v, "p", "text-muted-foreground mt-1 line-clamp-2 text-xs sm:text-sm", if done && paid >= 0 { "Today +${s.quota(paid)}" } else { "Check in daily to receive random quota rewards" })
                         }
                     }
                     let off = c.busy || done
@@ -1157,8 +1157,8 @@ priv fn checkin_card(s: State, mut v: web.View<Msg>) {
                 let sum = month_reward(c)
                 box(mut v, "grid grid-cols-3 gap-px border-b") { v =>
                     checkin_stat("${c.now.total_checkins}", "Total check-ins", mut v)
-                    checkin_stat("$$${whole_dollars(sum)}", "This month", mut v)
-                    checkin_stat("$$${whole_dollars(c.now.total_quota)}", "Total earned", mut v)
+                    checkin_stat("${s.whole_quota(sum)}", "This month", mut v)
+                    checkin_stat("${s.whole_quota(c.now.total_quota)}", "Total earned", mut v)
                 }
                 box(mut v, "p-4 sm:p-6") { v =>
                     box(mut v, "space-y-3 sm:space-y-4") { v =>
@@ -1183,7 +1183,7 @@ priv fn checkin_card(s: State, mut v: web.View<Msg>) {
                                 }
                             }
                         }
-                        checkin_days(c, today, mut v)
+                        checkin_days(s, c, today, mut v)
                         leaf(mut v, "div", "text-muted-foreground border-t pt-3 text-center text-[11px] sm:pt-4 sm:text-xs", "You can only check in once per day")
                         box(mut v, "bg-muted/30 text-muted-foreground rounded-lg border p-3 text-xs") { v =>
                             v.ul { v =>
@@ -1207,7 +1207,7 @@ priv fn checkin_stat(value: str, label: str, mut v: web.View<Msg>) {
     }
 }
 
-priv fn checkin_days(c: Checkin, today: str, mut v: web.View<Msg>) {
+priv fn checkin_days(s: State, c: Checkin, today: str, mut v: web.View<Msg>) {
     let first = month_start(c.month)
     let size = month_start(c.month + 1) - first
     let before = month_start(c.month) - month_start(c.month - 1)
@@ -1236,7 +1236,7 @@ priv fn checkin_days(c: Checkin, today: str, mut v: web.View<Msg>) {
                     v.class(if now { DAY_TODAY } else if paid >= 0 { DAY_DONE } else { DAY_CELL })
                     v.attr("type", "button")
                     v.attr("data-slot", "button")
-                    v.attr("title", if paid >= 0 { "Checked in +$$${dollars(paid, 4)}" } else { "" })
+                    v.attr("title", if paid >= 0 { "Checked in +${s.quota(paid)}" } else { "" })
                     leaf(mut v, "span", "tabular-nums", "$n")
                     if paid >= 0 && !now {
                         leaf(mut v, "span", "bg-success absolute bottom-0.5 size-1 rounded-full sm:bottom-1", "")
@@ -1350,26 +1350,26 @@ priv fn profile_settings(s: State, mut v: web.View<Msg>) {
                                 setting_switch("Low balance reminder", "Remind me once when my balance drops below the threshold", n.low ?? true, .Notice(.LowBalance), mut v)
                             }
                             if s.site.quota_remind_enabled && (n.low ?? true) {
-                                let usual = dollars(s.site.quota_remind_threshold, 6)
+                                let usual = s.site.purse().typed(s.site.quota_remind_threshold)
                                 box(mut v, "border-border/70 ml-2 min-w-0 border-l pl-3 space-y-1.5 pb-1") { v =>
                                     v.label { v =>
                                         v.class(LABEL_LINE)
                                         v.attr("data-slot", "label")
                                         v.attr("for", "threshold")
-                                        v.text(s.say("{{name}} (USD)", [("name", s.tr("Reminder threshold"))]))
+                                        v.text("${s.tr("Reminder threshold")} (${s.coin_name()})")
                                     }
                                     v.input { v =>
                                         v.class(SETTING_INPUT)
                                         v.attr("id", "threshold")
                                         v.attr("type", "number")
                                         v.attr("min", "0")
-                                        v.attr("step", "0.000001")
+                                        v.attr("step", if s.shows_tokens() { "1" } else { "0.000001" })
                                         v.attr("placeholder", usual)
                                         v.attr("data-slot", "input")
                                         v.prop_str("value", s.field_text(.NoticeLine))
                                         v.on_input(.Type(.NoticeLine))
                                     }
-                                    leaf(mut v, "p", "text-muted-foreground text-xs", s.say("Leave empty to use the site default ({{amount}})", [("amount", "$$$usual")]))
+                                    leaf(mut v, "p", "text-muted-foreground text-xs", s.say("Leave empty to use the site default ({{amount}})", [("amount", s.quota(s.site.quota_remind_threshold))]))
                                 }
                             }
                             if admin {

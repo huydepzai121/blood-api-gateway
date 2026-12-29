@@ -516,7 +516,7 @@ pub fn draw_plan_sheet(s: State, id: i64, mut v: web.View<Msg>) {
                 input_field(s, .PlanSubtitle, "subtitle", "Plan Subtitle", "e.g. Suitable for light usage", "", "", mut v)
                 box(mut v, "grid grid-cols-1 gap-3 sm:grid-cols-2") { v =>
                     plan_number(s, .PlanPrice, "price_amount", "Plan Price", "0", "0.01", "", f.price_error, "Amount the user pays to purchase this plan; the actual currency depends on the payment gateway.", false, mut v)
-                    plan_number(s, .PlanQuota, "total_amount", "Quota (USD)", "0", "0.01", "Enter quota in USD", f.quota_error, "Total quota included in the plan, usable per billing period. 0 means unlimited.", false, mut v)
+                    plan_number(s, .PlanQuota, "total_amount", s.in_coin("Quota ({{currency}})"), "0", if s.shows_tokens() { "1" } else { "0.01" }, s.quota_hint(), f.quota_error, "Total quota included in the plan, usable per billing period. 0 means unlimited.", false, mut v)
                 }
                 box(mut v, "grid grid-cols-1 gap-3 sm:grid-cols-2") { v =>
                     v.div { v =>
@@ -974,7 +974,7 @@ priv fn sub_row(s: State, b: SubRow, mut v: web.View<Msg>) {
             v.class(SUB_CELL)
             v.attr("data-slot", "table-cell")
             box(mut v, "block max-w-full min-w-0 truncate") { v =>
-                leaf(mut v, "div", "truncate", if b.amount_total > 0 { "$$${dollars(b.amount_used, 4)}/$$${dollars(b.amount_total, 4)}" } else { "Unlimited" })
+                leaf(mut v, "div", "truncate", if b.amount_total > 0 { "${s.quota(b.amount_used)}/${s.quota(b.amount_total)}" } else { "Unlimited" })
             }
         }
         v.td { v =>
@@ -1190,7 +1190,7 @@ priv fn own_sub(s: State, b: SubRow, mut v: web.View<Msg>) {
                 v.span { v =>
                     v.class("cursor-help")
                     v.attr("title", "${s.tr("Raw Quota")}: ${b.amount_used}/${b.amount_total} · ${s.tr("Remaining")} $left")
-                    v.text("$$${dollars(b.amount_used, 4)}/$$${dollars(b.amount_total, 4)} · ${s.tr("Remaining")} $$${dollars(left, 4)}")
+                    v.text("${s.quota(b.amount_used)}/${s.quota(b.amount_total)} · ${s.tr("Remaining")} ${s.quota(left)}")
                 }
                 leaf(mut v, "span", "ml-2", "${s.tr("Used")} $used%")
             } else {
@@ -1404,11 +1404,11 @@ pub fn draw_buy_plan(s: State, id: i64, mut v: web.View<Msg>) {
                     box(mut v, "flex flex-col gap-2 rounded-md border p-3") { v =>
                         box(mut v, "flex items-center justify-between gap-2 text-xs") { v =>
                             leaf(mut v, "span", "text-muted-foreground", "Required")
-                            leaf(mut v, "span", "", "$$${dollars(cost, 4)}")
+                            leaf(mut v, "span", "", "${s.quota(cost)}")
                         }
                         box(mut v, "flex items-center justify-between gap-2 text-xs") { v =>
                             leaf(mut v, "span", "text-muted-foreground", "Available")
-                            leaf(mut v, "span", "", "$$${dollars(std.num.max(s.user.quota, 0), 4)}")
+                            leaf(mut v, "span", "", "${s.quota(std.num.max(s.user.quota, 0))}")
                         }
                         if !p.allow_balance_pay {
                             v.div { v =>

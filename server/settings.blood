@@ -209,6 +209,9 @@ priv fn setting_problem(o: Setting) -> Option<str> {
     if o.key == "payment_setting.epay_sign_type" && v != "MD5" { return .Some("Only MD5 signatures work in this version") }
     if o.key == "PayAddress" && !v.is_empty() && !v.starts_with("https://") && !v.starts_with("http://") { return .Some("Invalid parameters") }
     if o.key == "monitor_setting.channel_test_mode" && v != "scheduled_all" && v != "auto_ban_only" && v != "passive_recovery" { return .Some("Invalid parameters") }
+    if o.key == "general_setting.quota_display_type" && v != "USD" && v != "CNY" && v != "CUSTOM" && v != "TOKENS" { return .Some("Invalid parameters") }
+    if (o.key == "general_setting.custom_currency_exchange_rate" || o.key == "USDExchangeRate") && (std.num.parse_f64(v) ?? 0.0) < 0.0001 { return .Some("Exchange rate must be greater than 0") }
+    if o.key == "general_setting.custom_currency_symbol" && (v.is_empty() || v.char_count() > 8) { return .Some("Custom currency symbol is required") }
     if o.key == "channel_affinity_setting.session_mode" && v != "off" && v != "prefer" && v != "strict" { return .Some("Invalid parameters") }
     if o.key.starts_with("kept.") { return .Some("Invalid parameters") }
     if o.key == "fetch_setting.allowed_ports" && !ports_problem(v).is_empty() { return .Some(ports_problem(v)) }

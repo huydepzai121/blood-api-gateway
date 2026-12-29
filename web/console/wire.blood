@@ -61,6 +61,10 @@ pub struct Site {
     /// What a dollar of quota costs here, and the exchange rate, both in the local currency.
     pub price: f64 = 1.0
     pub usd_exchange_rate: f64 = 1.0
+    /// "USD", "CNY", "CUSTOM" or "TOKENS": how quota is shown.
+    pub quota_display_type: str = "USD"
+    pub custom_currency_symbol: str = "¤"
+    pub custom_currency_exchange_rate: f64 = 1.0
     pub server_address: str = ""
     pub default_collapse_sidebar: bool = false
     pub default_use_auto_group: bool = false
@@ -699,24 +703,6 @@ pub fn trim_decimal(x: f64, digits: u32) -> str {
     "$sign$whole.$frac"
 }
 
-/// Quota units as dollars: two decimals from one dollar up, `small` below it.
-pub fn dollars(quota: i64, small: u32) -> str {
-    let x = quota.to_f64() / QUOTA_PER_UNIT.to_f64()
-    let size = if x < 0.0 { 0.0 - x } else { x }
-    trim_decimal(x, if size >= 1.0 { 2 } else { small })
-}
-
-/// An amount as the logs show it: four decimals from one dollar up, six below.
-pub fn log_dollars(quota: i64) -> str {
-    let x = quota.to_f64() / QUOTA_PER_UNIT.to_f64()
-    trim_decimal(x, if x >= 1.0 || x <= 0.0 - 1.0 { 4 } else { 6 })
-}
-
-/// Like `dollars`, but without cents from one dollar up.
-pub fn whole_dollars(quota: i64) -> str {
-    if quota >= QUOTA_PER_UNIT { "${((quota.to_f64() / QUOTA_PER_UNIT.to_f64()) + 0.5).to_i64()}" } else { dollars(quota, 4) }
-}
-
 @derive(std.Json)
 pub struct CheckinDay { pub checkin_date: str = "", pub quota_awarded: i64 = 0 }
 
@@ -757,13 +743,6 @@ test "months of the calendar" {
 pub fn one_decimal(x: f64) -> str {
     let n = (x * 10.0 + 0.5).to_i64()
     "${n / 10}.${n % 10}"
-}
-
-/// Quota units for a dollar amount typed by the user, or `None`.
-pub fn parse_dollars(text: str) -> Option<i64> {
-    let x = std.num.parse_f64(text.trim()) ?? return .None
-    if x < 0.0 || x > 1000000000.0 { return .None }
-    .Some((x * QUOTA_PER_UNIT.to_f64() + 0.5).to_i64())
 }
 
 priv fn civil_number(at: std.time.DateTime, directive: str) -> i64 { std.num.parse_i64(std.time.format_civil(at, directive)) ?? 0 }
@@ -835,14 +814,7 @@ pub fn initial(name: str) -> str {
 }
 
 test "money is trimmed like the original" {
-    assert dollars(381, 6) == "0.000762"
-    assert dollars(185, 6) == "0.00037"
-    assert dollars(381, 4) == "0.0008"
-    assert dollars(5_000_000, 4) == "10"
-    assert dollars(0, 4) == "0"
     assert trim_decimal(2.5, 4) == "2.5"
-    assert (parse_dollars("1.5") ?? 0) == 750_000
-    assert parse_dollars("x").is_none()
 }
 
 test "lists split and drop repeats" {

@@ -46,7 +46,7 @@ pub fn draw_users(s: State, mut v: web.View<Msg>) {
                     } else {
                         box(mut v, "divide-y overflow-hidden rounded-lg border") { v =>
                             for u in s.users {
-                                user_card(u, mut v)
+                                user_card(s, u, mut v)
                             }
                         }
                     }
@@ -98,7 +98,7 @@ pub fn user_role_name(role: i64) -> str {
 }
 
 /// Columns with a sort menu, by the number in `Menu.UserSort`.
-priv const USER_SORTS: [str; 5] = ["ID", "Username", "Available Balance ($$)", "User Group", "Time"]
+priv const USER_SORTS: [str; 5] = ["ID", "Username", "Available Balance", "User Group", "Time"]
 
 priv fn user_table(s: State, mut v: web.View<Msg>) {
     v.table { v =>
@@ -166,7 +166,7 @@ priv fn user_sort_th(s: State, n: u32, mut v: web.View<Msg>) {
                 v.attr("id", "menu-user-sort-$n")
                 v.attr("data-slot", "dropdown-menu-trigger")
                 v.on_click(.OpenMenu(.UserSort(n)))
-                leaf(mut v, "span", "", USER_SORTS[n.to_u64()])
+                leaf(mut v, "span", "", if n == 2 { "${s.tr("Available Balance")} (${s.coin_mark()})" } else { USER_SORTS[n.to_u64()].clone() })
                 icon(mut v, if s.user_sort != .Some(n) { "chevrons-up-down" } else if s.user_sort_up { "arrow-up" } else { "arrow-down" }, "24", "ms-2 h-4 w-4")
             }
         }
@@ -208,7 +208,7 @@ priv fn user_row(s: State, u: UserRow, mut v: web.View<Msg>) {
         v.td { v =>
             v.class(TD)
             v.attr("data-slot", "table-cell")
-            user_balance(u, NO_QUOTA, mut v)
+            user_balance(s, u, NO_QUOTA, mut v)
         }
         v.td { v =>
             v.class(TD)
@@ -289,18 +289,18 @@ priv fn user_status_badge(u: UserRow, mut v: web.View<Msg>) {
     }
 }
 
-priv fn user_balance(u: UserRow, none: str, mut v: web.View<Msg>) {
+priv fn user_balance(s: State, u: UserRow, none: str, mut v: web.View<Msg>) {
     box(mut v, "w-full min-w-0") { v =>
         if u.quota == 0 && u.used_quota == 0 {
             badge(none, "No Quota", mut v)
         } else {
             span(mut v, "grid min-w-0 grid-cols-1 gap-y-1 text-sm tabular-nums") { v =>
-                leaf(mut v, "span", "", dollars(u.quota, 4))
+                leaf(mut v, "span", "", s.bare_quota(u.quota))
                 v.span { v =>
                     v.class("text-muted-foreground flex items-baseline gap-1 text-xs font-normal")
                     v.attr("data-table-text", "secondary")
                     leaf(mut v, "span", "", "Used")
-                    leaf(mut v, "span", "", dollars(u.used_quota, 4))
+                    leaf(mut v, "span", "", s.bare_quota(u.used_quota))
                 }
             }
         }
@@ -331,7 +331,7 @@ priv fn user_actions(u: UserRow, mut v: web.View<Msg>) {
     }
 }
 
-priv fn user_card(u: UserRow, mut v: web.View<Msg>) {
+priv fn user_card(s: State, u: UserRow, mut v: web.View<Msg>) {
     v.div { v =>
         v.class(if u.status == 1 { "[background-color:var(--data-table-card-bg,var(--table-row))] px-3 py-2.5" } else { ROW_CARD_OFF })
         v.key("user-${u.id}")
@@ -359,8 +359,8 @@ priv fn user_card(u: UserRow, mut v: web.View<Msg>) {
                             badge(GROUP_BLUE_CARD, u.group, mut v)
                         }
                     }
-                    card_cell("Available Balance ($)", mut v) { v =>
-                        user_balance(u, NO_QUOTA_CARD, mut v)
+                    card_cell("${s.tr("Available Balance")} (${s.coin_mark()})", mut v) { v =>
+                        user_balance(s, u, NO_QUOTA_CARD, mut v)
                     }
                 }
                 box(mut v, "mt-1 -mb-0.5 flex justify-end") { v =>
@@ -774,7 +774,7 @@ pub fn draw_user_sheet(s: State, id: i64, mut v: web.View<Msg>) {
                             v.class(LABEL)
                             v.attr("data-slot", "form-label")
                             v.attr("for", "quota")
-                            v.text("Remaining Quota (USD)")
+                            v.text(s.in_coin("Remaining Quota ({{currency}})"))
                         }
                         box(mut v, "flex gap-2") { v =>
                             v.input { v =>
@@ -783,7 +783,7 @@ pub fn draw_user_sheet(s: State, id: i64, mut v: web.View<Msg>) {
                                 v.attr("type", "text")
                                 v.attr("readonly", "")
                                 v.attr("data-slot", "form-control")
-                                v.prop_str("value", six_decimals(f.quota))
+                                v.prop_str("value", if s.shows_tokens() { "${f.quota}" } else { six_decimals((f.quota.to_f64() * s.site.purse().rate).to_i64()) })
                             }
                             v.button { v =>
                                 v.class(BTN_OUTLINE)
@@ -794,7 +794,7 @@ pub fn draw_user_sheet(s: State, id: i64, mut v: web.View<Msg>) {
                                 v.text("Adjust Quota")
                             }
                         }
-                        help_text("$$${dollars(f.quota, 4)}", mut v)
+                        help_text("${s.quota(f.quota)}", mut v)
                     }
                     v.div { v =>
                         v.class("grid gap-2")
@@ -1080,8 +1080,8 @@ pub fn draw_delete_user(s: State, id: i64, mut v: web.View<Msg>) {
 
 pub fn draw_quota(s: State, mut v: web.View<Msg>) {
     let f = s.quota_form
-    let change = parse_dollars(f.amount) ?? 0
-    let now = dollars(s.user_form.quota, 4)
+    let change = s.site.purse().quota(f.amount) ?? 0
+    let now = s.quota(s.user_form.quota)
     v.div { v =>
         v.class(OVERLAY_DIALOG)
         if true { v.attr("data-open", "") }
@@ -1103,11 +1103,11 @@ pub fn draw_quota(s: State, mut v: web.View<Msg>) {
             box(mut v, DIALOG_BODY_WIDE) { v =>
                 box(mut v, "space-y-4") { v =>
                     if f.mode == 0 {
-                        leaf(mut v, "div", "text-muted-foreground text-sm", "Current quota: $$$now  +$$${dollars(change, 4)} = $$${dollars(s.user_form.quota + change, 4)}")
+                        leaf(mut v, "div", "text-muted-foreground text-sm", "${s.tr("Current quota")}: $now  +${s.quota(change)} = ${s.quota(s.user_form.quota + change)}")
                     } else if f.mode == 1 {
-                        leaf(mut v, "div", "text-muted-foreground text-sm", "Current quota: $$$now  -$$${dollars(change, 4)} = $$${dollars(s.user_form.quota - change, 4)}")
+                        leaf(mut v, "div", "text-muted-foreground text-sm", "${s.tr("Current quota")}: $now  -${s.quota(change)} = ${s.quota(s.user_form.quota - change)}")
                     } else {
-                        leaf(mut v, "div", "text-muted-foreground text-sm", "Current quota: $$$now → $$${dollars(change, 4)}")
+                        leaf(mut v, "div", "text-muted-foreground text-sm", "${s.tr("Current quota")}: $now → ${s.quota(change)}")
                     }
                     box(mut v, "space-y-2") { v =>
                         v.label { v =>
@@ -1133,7 +1133,7 @@ pub fn draw_quota(s: State, mut v: web.View<Msg>) {
                             v.class(LABEL_LINE)
                             v.attr("data-slot", "label")
                             v.attr("for", "amount")
-                            v.text("Amount (USD)")
+                            v.text("${s.tr("Amount")} (${s.coin_name()})")
                         }
                         v.input { v =>
                             v.class(INPUT)
@@ -1141,7 +1141,7 @@ pub fn draw_quota(s: State, mut v: web.View<Msg>) {
                             v.attr("type", "text")
                             v.attr("inputmode", "decimal")
                             v.attr("autocomplete", "off")
-                            v.attr("placeholder", "Enter amount in USD")
+                            v.attr("placeholder", if s.shows_tokens() { "Enter amount in tokens" } else { s.in_coin("Enter amount in {{currency}}") })
                             v.attr("data-slot", "input")
                             v.prop_str("value", f.amount)
                             v.on_input(.Type(.QuotaAmount))

@@ -192,7 +192,7 @@ priv fn code_row(s: State, c: CodeRow, mut v: web.View<Msg>) {
         v.td { v =>
             v.class(TD)
             v.attr("data-slot", "table-cell")
-            badge(BADGE_MUTED, "$$${dollars(c.quota, 4)}", mut v)
+            badge(BADGE_MUTED, "${s.quota(c.quota)}", mut v)
         }
         v.td { v =>
             v.class(TD)
@@ -289,7 +289,7 @@ priv fn code_card(s: State, c: CodeRow, mut v: web.View<Msg>) {
         }
         box(mut v, "flex items-center justify-between gap-2 text-xs") { v =>
             leaf(mut v, "span", "text-muted-foreground", "Quota")
-            leaf(mut v, "span", "font-medium tabular-nums", "$$${dollars(c.quota, 4)}")
+            leaf(mut v, "span", "font-medium tabular-nums", "${s.quota(c.quota)}")
         }
     }
 }
@@ -438,7 +438,7 @@ pub fn draw_code_sheet(s: State, id: i64, mut v: web.View<Msg>) {
             v.section { v =>
                 v.class(SECTION)
                 input_field(s, .CodeName, "name", "Name", "Enter a name", f.name_error, "Name for this redemption code (1-20 characters)", mut v)
-                input_field(s, .CodeQuota, "quota_dollars", "Quota (USD)", "Enter quota in USD", f.quota_error, "Enter the quota amount in USD", mut v)
+                input_field(s, .CodeQuota, "quota_dollars", s.in_coin("Quota ({{currency}})"), s.quota_hint(), f.quota_error, s.quota_help(), mut v)
                 v.div { v =>
                     v.class("grid gap-2")
                     v.attr("data-slot", "form-item")

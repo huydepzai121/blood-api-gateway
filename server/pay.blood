@@ -16,8 +16,8 @@ priv struct Order {
 }
 
 priv fn Order.json(o: Order) -> str {
-    // The ratio of a group raises what a card payment buys, so its amount follows from the quota.
-    let amount = if o.payment_provider == STRIPE { jnum(o.credit_quota.to_f64() / QUOTA_PER_UNIT.to_f64()) } else { "${o.amount}" }
+    // The ratio of a group raises what a card payment buys, and tokens can be a part of a dollar, so the amount follows from the quota.
+    let amount = jnum(o.credit_quota.to_f64() / QUOTA_PER_UNIT.to_f64())
     let out = "{\"id\":${o.id},\"user_id\":${o.user_id},\"amount\":$amount,\"credit_quota\":${o.credit_quota},\"money\":${jnum(o.money)},"
     out.push("\"trade_no\":${jstr(o.trade_no)},\"payment_method\":${jstr(o.payment_method)},\"payment_provider\":${jstr(o.payment_provider)},")
     out.push("\"create_time\":${o.create_time},\"complete_time\":${o.complete_time},\"status\":${jstr(o.status)}}")
@@ -30,14 +30,25 @@ priv struct PayForm { amount: i64 = 0, payment_method: str = "" }
 @derive(std.Json)
 priv struct TradeForm { trade_no: str = "" }
 
+/// How much quota a requested amount of 1 stands for: a dollar, or one token where the site counts in tokens.
+priv fn asked_unit() -> i64 needs { sql.Db } {
+    if setting("general_setting.quota_display_type") == "TOKENS" { 1 } else { QUOTA_PER_UNIT.to_i64() }
+}
+
+/// A smallest amount from the settings, which are in dollars, in the unit people ask for.
+priv fn least_amount(key: str) -> i64 needs { sql.Db } { setting_int(key) * (QUOTA_PER_UNIT.to_i64() / asked_unit()) }
+
+/// An asked amount in dollars.
+priv fn asked_dollars(amount: i64) -> f64 needs { sql.Db } { amount.to_f64() * asked_unit().to_f64() / QUOTA_PER_UNIT.to_f64() }
+
 /// What the console needs to offer: ways to pay, amounts and discounts.
 pub fn topup_info() -> http.Response needs { sql.Db } {
     let on = agreed()
     let ways = if on { offered_ways() } else { "[]" }
     let out = "{\"amount_options\":${setting("payment_setting.amount_options")},\"creem_products\":\"[]\",\"discount\":${setting("payment_setting.amount_discount")},"
     out.push("\"enable_creem_topup\":false,\"enable_online_topup\":${on && gateway() is .Some(_) && !ways_to_pay().is_empty()},\"enable_redemption\":$on,")
-    out.push("\"enable_stripe_topup\":${stripe_on()},\"enable_waffo_pancake_topup\":false,\"enable_waffo_topup\":false,\"min_topup\":${setting_int("MinTopUp")},")
-    out.push("\"pay_methods\":$ways,\"payment_compliance_confirmed\":$on,\"payment_compliance_terms_version\":\"v1\",\"stripe_min_topup\":${setting_int("StripeMinTopUp")},")
+    out.push("\"enable_stripe_topup\":${stripe_on()},\"enable_waffo_pancake_topup\":false,\"enable_waffo_topup\":false,\"min_topup\":${least_amount("MinTopUp")},")
+    out.push("\"pay_methods\":$ways,\"payment_compliance_confirmed\":$on,\"payment_compliance_terms_version\":\"v1\",\"stripe_min_topup\":${least_amount("StripeMinTopUp")},")
     out.push("\"topup_link\":${jstr(setting("TopUpLink"))},\"waffo_min_topup\":1,\"waffo_pancake_min_topup\":1,\"waffo_pay_methods\":null}")
     ok_data(out)
 }
@@ -45,7 +56,7 @@ pub fn topup_info() -> http.Response needs { sql.Db } {
 /// The ways to pay, with Stripe among them while it is set up.
 priv fn offered_ways() -> str needs { sql.Db } {
     if !stripe_on() { return setting("PayMethods") }
-    let least = setting_int("StripeMinTopUp")
+    let least = least_amount("StripeMinTopUp")
     let out: Vec<str> = []
     let listed = false
     for way in std.json.decode<Vec<std.Map<str, str>>>(setting("PayMethods")) ?? [] {
@@ -82,7 +93,7 @@ priv fn pay_error(text: str) -> http.Response { json_reply(200, "{\"message\":\"
 /// Price in the gateway's currency: dollars × price × ratio of the buyer's group × discount of that amount.
 priv fn cost_of(me: User, amount: i64) -> f64 needs { sql.Db } {
     let price = std.num.parse_f64(setting("Price").trim()) ?? 0.0
-    amount.to_f64() * price * group_ratio(me) * amount_discount(amount)
+    asked_dollars(amount) * price * group_ratio(me) * amount_discount(amount)
 }
 
 priv fn group_ratio(me: User) -> f64 needs { sql.Db } {
@@ -98,10 +109,10 @@ priv fn amount_discount(amount: i64) -> f64 needs { sql.Db } {
 }
 
 priv fn amount_problem(me: User, amount: i64) -> Option<str> needs { sql.Db } {
-    let least = setting_int("MinTopUp")
+    let least = least_amount("MinTopUp")
     if amount < least { return .Some("Top-up amount cannot be less than $least") }
     if amount <= 0 { return .Some("Invalid top-up amount") }
-    let unit = QUOTA_PER_UNIT.to_i64()
+    let unit = asked_unit()
     if amount > MAX_WALLET / unit { return .Some("Top-up amount cannot exceed ${MAX_WALLET / unit}") }
     if me.quota > MAX_WALLET - amount * unit { return .Some("Wallet quota limit exceeded") }
     if cost_of(me, amount) < 0.01 { return .Some("Payment amount is too low") }
@@ -130,8 +141,9 @@ pub fn start_payment(me: User, req: http.Request) -> http.Response needs { sql.D
     let callback = if back.is_empty() { home.clone() } else { back }
     let .Some(form) = epay_form(g, "TUC${f.amount}", money, trade_no, f.payment_method, "$callback/api/user/epay/notify", "$home/usage-logs") else { return pay_error("Failed to start payment") }
     let price = std.num.parse_f64(money) ?? 0.0
-    let quota = f.amount * QUOTA_PER_UNIT.to_i64()
-    let _ = sql"INSERT INTO top_ups(user_id, amount, credit_quota, money, trade_no, payment_method, payment_provider, create_time, status) VALUES(${me.id}, ${f.amount}, $quota, $price, $trade_no, ${f.payment_method}, $EPAY, $now, $UNPAID)".exec()?
+    let quota = f.amount * asked_unit()
+    let whole = quota / QUOTA_PER_UNIT.to_i64()
+    let _ = sql"INSERT INTO top_ups(user_id, amount, credit_quota, money, trade_no, payment_method, payment_provider, create_time, status) VALUES(${me.id}, $whole, $quota, $price, $trade_no, ${f.payment_method}, $EPAY, $now, $UNPAID)".exec()?
     json_reply(200, form)
 }
 
@@ -203,7 +215,7 @@ priv fn payment_accepted(query: str) -> bool needs { sql.Db, std.sys.Clock } fai
     match settle_order(query_value(query, "out_trade_no"), query_value(query, "type"), EPAY)? {
         .Credited(o) => {
             if User.find(o.user_id) is .Some(u) {
-                note(u, LOG_TOPUP, "Online top-up succeeded, amount added: ＄${six_places(o.credit_quota * 2)}, payment amount: ${std.text.fmt_f64_fixed(o.money, 6)}", "")?
+                note(u, LOG_TOPUP, "Online top-up succeeded, amount added: ${shown_quota(o.credit_quota)}, payment amount: ${std.text.fmt_f64_fixed(o.money, 6)}", "")?
             }
             true
         }
@@ -270,7 +282,7 @@ pub fn complete_order(me: User, req: http.Request) -> http.Response needs { sql.
         .Credited(o) => {
             if User.find(o.user_id) is .Some(u) {
                 let other = "{\"admin_info\":{\"admin_id\":${me.id},\"admin_username\":${jstr(me.username)}}}"
-                note(u, LOG_TOPUP, "Administrator completed the order, amount added: ＄${six_places(o.credit_quota * 2)}, payment amount: ${std.text.fmt_f64_fixed(o.money, 6)}", other)?
+                note(u, LOG_TOPUP, "Administrator completed the order, amount added: ${shown_quota(o.credit_quota)}, payment amount: ${std.text.fmt_f64_fixed(o.money, 6)}", other)?
             }
             ok_empty()
         }

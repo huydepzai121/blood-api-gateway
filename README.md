@@ -33,13 +33,14 @@ It is a modified version, started in December 2026, and not an official New API 
 - Payment through Creem or Waffo, and Epay with RSA signatures.
 - E-mail needs a server with TLS 1.3 and a valid certificate; there is no way to skip the check, and no NTLM sign-in.
 - Theme settings, site search, exports of tables other than the usage logs, batch and tag modes of the channel list, upstream model updates, model and price sync.
-- Saved but without effect: drawing, worker proxy, io.net, Grok, disk cache and performance monitor, keep-alive pings, display currency, dashboard defaults, model price table (prices are set under Models), log files. Notices show as plain text, not Markdown.
+- Saved but without effect: drawing, worker proxy, io.net, Grok, disk cache and performance monitor, keep-alive pings, dashboard defaults, model price table (prices are set under Models), log files.
 - Session affinity follows the two standard rules only, the thinking blacklist takes no `re:` patterns, and scheduled tests run one at a time.
 - Thinking effort is taken from the request and from the usual name endings, but not from `@effort:` or `@thinking:` in a model name, nor from DeepSeek's `-none`, `-low` and `-max` endings.
 - Prices for images and audio, and prices in steps or by formula, are missing. The rows on the Group Pricing page can be dragged with a mouse only; on a phone use the arrows.
 - A channel test can use chat, Responses, Claude, Gemini and embeddings endpoints, but not image generation, reranking or response compaction. Redirects can't be set from a list of fetched models.
 - Model pages leave out the rate limit table, because the original fills it with example figures.
 - Buttons for unfinished features answer "Not part of this version yet".
+- Notices are drawn as Markdown without raw HTML, formulas or diagrams. Balances and usage follow the display currency; the price of a model is always typed in dollars.
 - Payment, e-mail, sign-in services, Claude, Gemini and Uptime Kuma were tested against stand-in servers only, never with real accounts.
 - Blood is pre-alpha and its TLS code has not been audited. Do not put this on the public internet with real keys yet.
 
@@ -71,7 +72,7 @@ python3 tools/billing.py                           # see its first lines
 RUN=folder node tools/settings-flow.cjs             # own database
 RUN=folder node tools/formats.mjs                   # official OpenAI, Claude and Gemini clients
 node tools/flow.cjs http://localhost:3000 shots     # empty database
-node tools/{account,auth,chat,playground,square,pay,stripe,twofa,checkin,audit,logs,system,plans,channels,notices,groups,cache}-flow.cjs # a test server; the first lines of each say what it needs
+node tools/{account,auth,chat,playground,square,pay,stripe,twofa,checkin,audit,logs,system,plans,channels,notices,groups,cache,currency}-flow.cjs # a test server; the first lines of each say what it needs
 ```
 
 The browser tests need Playwright. They change settings and balances, so never run them against a real server.

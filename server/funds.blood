@@ -57,7 +57,7 @@ priv fn Hold.told(move h: Hold, choice: str) -> Hold { h.choice = choice.clone()
 priv fn key_reserve(mut tx: sql.Tx, token: Token, cost: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
     if token.id == 0 || cost == 0 { return .None }
     let n = tx.exec(sql"UPDATE tokens SET used_quota = used_quota + $cost, remain_quota = remain_quota - CASE WHEN unlimited_quota THEN 0 ELSE $cost END WHERE id = ${token.id} AND (unlimited_quota OR remain_quota >= $cost)")?
-    if n == 1 { .None } else { .Some("token quota is not enough, token remain quota: ${dollars(token.remain_quota)}, need quota: ${dollars(cost)}") }
+    if n == 1 { .None } else { .Some("token quota is not enough, token remain quota: ${shown_quota(token.remain_quota)}, need quota: ${shown_quota(cost)}") }
 }
 
 priv fn write_hold(mut tx: sql.Tx, rid: str, user: User, token: Token, h: Hold, now: i64) needs { sql.Db } fails { sql.Error } {
@@ -65,8 +65,8 @@ priv fn write_hold(mut tx: sql.Tx, rid: str, user: User, token: Token, h: Hold, 
 }
 
 priv fn from_balance(user: User, token: Token, cost: i64, rid: str) -> Reserved needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    if user.quota <= 0 { return .Empty("Insufficient user quota, remaining quota: ${dollars(user.quota)}") }
-    let short = "Not enough quota to pre-consume for this request: ${dollars(user.quota)} remaining, ${dollars(cost)} required"
+    if user.quota <= 0 { return .Empty("Insufficient user quota, remaining quota: ${shown_quota(user.quota)}") }
+    let short = "Not enough quota to pre-consume for this request: ${shown_quota(user.quota)} remaining, ${shown_quota(cost)} required"
     if user.quota < cost { return .Empty(short) }
     let trust = (std.num.parse_f64(setting("quota_setting.trust_quota_usd").trim()) ?? 0.0) * QUOTA_PER_UNIT.to_f64()
     let trusted = trust > 0.0 && user.quota.to_f64() > trust && (token.unlimited_quota || token.remain_quota.to_f64() > trust)

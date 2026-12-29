@@ -73,8 +73,8 @@ pub fn draw_overview(s: State, mut v: web.View<Msg>) {
                             }
                         }
                         box(mut v, "grid grid-cols-3 gap-1.5 sm:gap-3") { v =>
-                            stat_card(1, "flame", "Last 24h usage", "$$${dollars(recent, 4)}", "Consumed in the last 24 hours (USD)", sparkline(s, false), mut v)
-                            stat_card(2, "trending-up", "Historical Usage", "$$${dollars(s.user.used_quota, 4)}", "Total consumed (USD)", sparkline(s, false), mut v)
+                            stat_card(1, "flame", "Last 24h usage", "${s.quota(recent)}", "${s.tr("Consumed in the last 24 hours")} (${s.coin_name()})", sparkline(s, false), mut v)
+                            stat_card(2, "trending-up", "Historical Usage", "${s.quota(s.user.used_quota)}", "${s.tr("Total consumed")} (${s.coin_name()})", sparkline(s, false), mut v)
                             stat_card(3, "activity", "Request Count", commas(s.user.request_count.to_f64()), "Total requests made", sparkline(s, true), mut v)
                         }
                     }
@@ -206,14 +206,14 @@ priv fn credit_box(s: State, recent: i64, mut v: web.View<Msg>) {
                     leaf(mut v, "span", "text-muted-foreground text-[11px] font-medium", health)
                 }
             }
-            leaf(mut v, "div", "font-mono text-xl font-semibold tracking-tight sm:text-2xl", "$$${dollars(quota, 4)}")
+            leaf(mut v, "div", "font-mono text-xl font-semibold tracking-tight sm:text-2xl", "${s.quota(quota)}")
             box(mut v, "grid grid-cols-2 gap-2") { v =>
                 box(mut v, "bg-background/60 rounded-lg px-2.5 py-2") { v =>
                     box(mut v, "text-muted-foreground flex items-center gap-1 text-[11px] leading-none font-medium") { v =>
                         icon(mut v, "flame", "24", "size-3 shrink-0")
                         leaf(mut v, "span", "truncate", "Last 24h usage")
                     }
-                    leaf(mut v, "div", "text-foreground mt-1.5 truncate text-xs font-semibold tabular-nums", "$$${dollars(recent, 4)}")
+                    leaf(mut v, "div", "text-foreground mt-1.5 truncate text-xs font-semibold tabular-nums", "${s.quota(recent)}")
                 }
                 box(mut v, "bg-background/60 rounded-lg px-2.5 py-2") { v =>
                     box(mut v, "text-muted-foreground flex items-center gap-1 text-[11px] leading-none font-medium") { v =>
@@ -400,7 +400,7 @@ priv fn number_row(s: State, mut v: web.View<Msg>) {
     box(mut v, "overflow-hidden rounded-lg border") { v =>
         box(mut v, "divide-border/60 grid min-w-0 grid-cols-2 divide-x sm:grid-cols-3 lg:grid-cols-7") { v =>
             number_cell(NUM_ICON_INFO, "hash", "Total Count", short_number(count), commas(count), "Statistical count", false, mut v)
-            let quota = "$$${dollars(sum_of(s.usage, { r => r.quota }), 4)}"
+            let quota = "${s.quota(sum_of(s.usage, { r => r.quota }))}"
             number_cell(NUM_ICON_GREEN, "coins", "Total Quota", quota, quota, "Statistical quota", false, mut v)
             number_cell(NUM_ICON_4, "layers", "Total Tokens", short_number(tokens), commas(tokens), "Statistical tokens", false, mut v)
             let read = sum_of(s.usage, { r => r.cache_read_tokens }).to_f64()
@@ -461,7 +461,7 @@ priv fn quota_chart(s: State, mut v: web.View<Msg>) {
                     icon(mut v, "wallet-cards", "24", "")
                 }
                 leaf(mut v, "div", "text-sm font-semibold", "Quota Distribution")
-                leaf(mut v, "span", "text-muted-foreground text-xs", "Total: ${money2(total)}")
+                leaf(mut v, "span", "text-muted-foreground text-xs", "Total: ${s.chart_quota(total)}")
             }
             box(mut v, "bg-muted/60 inline-flex h-7 w-full overflow-x-auto rounded-lg border p-0.5 sm:h-8 sm:w-auto") { v =>
                 v.button { v =>
@@ -545,7 +545,7 @@ pub fn draw_dash_users(s: State, mut v: web.View<Msg>) {
     for one in plot.series {
         total += one.total
     }
-    let sub = if plot.series.is_empty() { "No data available" } else { "Total: ${money2(total)}" }
+    let sub = if plot.series.is_empty() { "No data available" } else { "Total: ${s.chart_quota(total)}" }
     page_title("User Analytics", mut v) { v =>
         let _ = v
     }
@@ -577,7 +577,7 @@ pub fn draw_dash_users(s: State, mut v: web.View<Msg>) {
                     user_chart("User Consumption Ranking", mut v) { v =>
                         chart_title("User Consumption Ranking", sub, mut v)
                         if !plot.series.is_empty() {
-                            user_bars(plot, mut v)
+                            user_bars(s, plot, mut v)
                         }
                     }
                     user_chart("User Consumption Trend", mut v) { v =>

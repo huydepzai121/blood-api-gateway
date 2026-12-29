@@ -3,7 +3,25 @@ namespace server
 
 pub const LOG_SYSTEM: i64 = 4
 
-pub fn dollars(quota: i64) -> str { "＄${six_places(quota * 2)}" }
+/// Quota in the unit the site shows, for logs and messages.
+pub fn shown_quota(quota: i64) -> str needs { sql.Db } {
+    let (coin, rate) = display_rate()
+    if coin == "TOKENS" { return "$quota quota points" }
+    let sign = match coin {
+        "CNY" => "¥",
+        "CUSTOM" => setting("general_setting.custom_currency_symbol").trim().clone(),
+        _ => "＄",
+    }
+    "${if sign.is_empty() { "¤" } else { sign }}${six_places(std.f64.round(quota.to_f64() * 2.0 * rate).to_i64())}"
+}
+
+/// The display type of the site, and how much of that currency a dollar is.
+priv fn display_rate() -> (str, f64) needs { sql.Db } {
+    let coin = setting("general_setting.quota_display_type").clone()
+    let key = match coin { "CNY" => "USDExchangeRate", "CUSTOM" => "general_setting.custom_currency_exchange_rate", _ => "" }
+    let rate = if key.is_empty() { 1.0 } else { std.num.parse_f64(setting(key).trim()) ?? 1.0 }
+    (coin, if rate > 0.0 { rate } else { 1.0 })
+}
 
 /// Finds who owns an invitation code, or 0.
 pub fn inviter_of(code: str) -> i64 needs { sql.Db } {
@@ -15,17 +33,17 @@ pub fn inviter_of(code: str) -> i64 needs { sql.Db } {
 /// Credits the new account and its inviter, and notes it in both logs.
 pub fn welcome(id: i64, inviter: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let .Some(u) = User.find(id) else { return }
-    if u.quota > 0 { note(u, LOG_SYSTEM, "New user sign-up bonus ${dollars(u.quota)}", "")? }
+    if u.quota > 0 { note(u, LOG_SYSTEM, "New user sign-up bonus ${shown_quota(u.quota)}", "")? }
     if inviter == 0 || !agreed() { return }
     let theirs = std.num.max(setting_int("QuotaForInvitee"), 0)
     let ours = std.num.max(setting_int("QuotaForInviter"), 0)
     if theirs > 0 {
         let _ = sql"UPDATE users SET quota = quota + $theirs WHERE id = $id".exec()?
-        note(u, LOG_SYSTEM, "Invitation code bonus ${dollars(theirs)}", "")?
+        note(u, LOG_SYSTEM, "Invitation code bonus ${shown_quota(theirs)}", "")?
     }
     if ours > 0 {
         let _ = sql"UPDATE users SET aff_count = aff_count + 1, aff_quota = aff_quota + $ours, aff_history = aff_history + $ours WHERE id = $inviter".exec()?
-        if User.find(inviter) is .Some(host) { note(host, LOG_SYSTEM, "Bonus for inviting a user ${dollars(ours)}", "")? }
+        if User.find(inviter) is .Some(host) { note(host, LOG_SYSTEM, "Bonus for inviting a user ${shown_quota(ours)}", "")? }
     }
 }
 
@@ -37,7 +55,7 @@ pub fn take_rewards(me: User, req: http.Request) -> http.Response needs { sql.Db
     if !agreed() { return refuse(NOT_AGREED) }
     let f = std.json.decode_bytes<TransferForm>(req.body_bytes()) ?? return refuse("Invalid parameters")
     let least = QUOTA_PER_UNIT.to_i64()
-    if f.quota < least { return refuse("Minimum transfer quota is ${dollars(least)}!") }
+    if f.quota < least { return refuse("Minimum transfer quota is ${shown_quota(least)}!") }
     if f.quota > MAX_WALLET { return refuse("Invalid parameters") }
     let n = sql"UPDATE users SET aff_quota = aff_quota - ${f.quota}, quota = quota + ${f.quota} WHERE id = ${me.id} AND aff_quota >= ${f.quota}".exec()?
     if n == 0 { refuse("Invitation quota is insufficient!") } else { json_reply(200, "{\"message\":\"Transfer successful\",\"message_key\":\"Transfer successful\",\"success\":true}") }
@@ -51,10 +69,13 @@ pub fn billing(req: http.Request, usage: bool, request_id: str) -> http.Response
     }
     let by_key = setting_on("DisplayTokenStatEnabled")
     let used = if by_key { token.used_quota } else { user.used_quota }
-    let per = QUOTA_PER_UNIT.to_f64()
-    if usage { return json_reply(200, "{\"object\":\"list\",\"total_usage\":${jnum(used.to_f64() / per * 100.0)}}") }
+    let (coin, rate) = display_rate()
+    // These fields follow yuan and tokens, but not a currency of the site's own, as in the original.
+    let per = if coin == "TOKENS" { 1.0 } else { QUOTA_PER_UNIT.to_f64() }
+    let times = if coin == "CNY" { rate } else { 1.0 }
+    if usage { return json_reply(200, "{\"object\":\"list\",\"total_usage\":${jnum(used.to_f64() / per * times * 100.0)}}") }
     let left = if by_key { token.remain_quota } else { user.quota }
-    let limit: f64 = if by_key && token.unlimited_quota { 100_000_000.0 } else { (left + used).to_f64() / per }
+    let limit: f64 = if by_key && token.unlimited_quota { 100_000_000.0 } else { (left + used).to_f64() / per * times }
     let until = if by_key { std.num.max(token.expired_time, 0) } else { 0 }
     let text = jnum(limit)
     json_reply(200, "{\"object\":\"billing_subscription\",\"has_payment_method\":true,\"soft_limit_usd\":$text,\"hard_limit_usd\":$text,\"system_hard_limit_usd\":$text,\"access_until\":$until}")

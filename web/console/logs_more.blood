@@ -21,9 +21,7 @@ pub fn State.log_words(s: State, l: LogRow) -> str {
     if s.log_story(l) is .Some(a) { "${a.summary} · ${a.description}" } else { l.content.clone() }
 }
 
-priv fn per_million(x: f64) -> str { "$$${usd_text(x)}/M" }
-
-priv fn usd_text(x: f64) -> str { trim_decimal(x, if x >= 1.0 { 4 } else { 6 }) }
+priv fn per_million(s: State, x: f64) -> str { "${s.billed(x, 4, 6)}/M" }
 
 priv fn four_decimals(x: f64) -> str {
     let n = (x * 10_000.0 + 0.5).to_i64()
@@ -89,7 +87,7 @@ pub fn State.logs_csv(s: State, lines: str, admin: bool) -> (str, i64) {
         cells.push(only_if(used, "${l.completion_tokens}"))
         cells.push(only_if(used, "${x.cache_tokens}"))
         cells.push(only_if(used, "${x.written()}"))
-        cells.push(only_if(used, "$$${log_dollars(l.quota)}"))
+        cells.push(only_if(used, "${s.log_quota(l.quota)}"))
         cells.push(if l.kind == 2 || l.kind == 5 { "${l.use_time}s" } else { "" })
         cells.push(l.ip.clone())
         cells.push(l.request_id.clone())
@@ -239,7 +237,7 @@ pub fn draw_log_details(s: State, i: u64, mut v: web.View<Msg>) {
                         }
                         if x.billing_source == "subscription" {
                             details_block("Subscription Billing", mut v) { v =>
-                                log_plan(x, mut v)
+                                log_plan(s, x, mut v)
                             }
                         }
                         if admin && l.kind != 2 && l.kind != 6 && l.other.contains("\"admin_info\"") {
@@ -318,11 +316,11 @@ priv fn log_billing(s: State, l: LogRow, x: LogExtra, admin: bool, mut v: web.Vi
     let input = x.model_ratio * 2.0
     if x.model_price > 0.0 {
         details_plain("Billing Mode", "Per-call", true, mut v)
-        details_plain("Model Price", "$$${usd_text(x.model_price)}", true, mut v)
+        details_plain("Model Price", s.billed(x.model_price, 4, 6), true, mut v)
     } else {
         details_plain("Billing Mode", "Per-token", true, mut v)
-        details_plain("Input", per_million(input), true, mut v)
-        details_plain("Output", per_million(input * x.completion_ratio), true, mut v)
+        details_plain("Input", per_million(s, input), true, mut v)
+        details_plain("Output", per_million(s, input * x.completion_ratio), true, mut v)
     }
     if x.user_group_ratio != -1.0 {
         details_plain("User Exclusive Ratio", "${four_decimals(x.user_group_ratio)}x", true, mut v)
@@ -332,28 +330,28 @@ priv fn log_billing(s: State, l: LogRow, x: LogExtra, admin: bool, mut v: web.Vi
     let long = x.cache_creation_tokens_12h > 0
     if (x.claude || long) && x.cached() {
         if x.cache_ratio != 1.0 {
-            details_plain("Cache Read", per_million(input * x.cache_ratio), true, mut v)
+            details_plain("Cache Read", per_million(s, input * x.cache_ratio), true, mut v)
         }
         if x.cache_creation_ratio != 1.0 {
-            details_plain(if long { "Cache Write (30m)" } else { "Cache Write" }, per_million(input * x.cache_creation_ratio), true, mut v)
+            details_plain(if long { "Cache Write (30m)" } else { "Cache Write" }, per_million(s, input * x.cache_creation_ratio), true, mut v)
         }
         if x.cache_creation_ratio_5m != 0.0 {
-            details_plain("Cache Write (5m)", per_million(input * x.cache_creation_ratio_5m), true, mut v)
+            details_plain("Cache Write (5m)", per_million(s, input * x.cache_creation_ratio_5m), true, mut v)
         }
         if x.cache_creation_ratio_1h != 0.0 {
-            details_plain("Cache Write (1h)", per_million(input * x.cache_creation_ratio_1h), true, mut v)
+            details_plain("Cache Write (1h)", per_million(s, input * x.cache_creation_ratio_1h), true, mut v)
         }
         if x.cache_creation_ratio_12h != 0.0 {
-            details_plain("Cache Write (12h)", per_million(input * x.cache_creation_ratio_12h), true, mut v)
+            details_plain("Cache Write (12h)", per_million(s, input * x.cache_creation_ratio_12h), true, mut v)
         }
     }
     if admin {
         details_plain("Billing Path", billing_path(x), true, mut v)
     }
-    details_plain("Total Cost", "$$${log_dollars(l.quota)}", true, mut v)
+    details_plain("Total Cost", "${s.log_quota(l.quota)}", true, mut v)
 }
 
-priv fn log_plan(x: LogExtra, mut v: web.View<Msg>) {
+priv fn log_plan(s: State, x: LogExtra, mut v: web.View<Msg>) {
     if x.subscription_plan_id > 0 {
         details_plain("Plan", "#${x.subscription_plan_id} ${x.subscription_plan_title}", false, mut v)
     }
@@ -361,16 +359,16 @@ priv fn log_plan(x: LogExtra, mut v: web.View<Msg>) {
         details_plain("Instance", "#${x.subscription_id}", true, mut v)
     }
     if x.subscription_pre_consumed >= 0 {
-        details_plain("Pre-consumed", "$$${log_dollars(x.subscription_pre_consumed)}", true, mut v)
+        details_plain("Pre-consumed", "${s.log_quota(x.subscription_pre_consumed)}", true, mut v)
     }
     if x.subscription_post_delta != 0 {
-        details_plain("Post Delta", "$$${log_dollars(x.subscription_post_delta)}", true, mut v)
+        details_plain("Post Delta", "${s.log_quota(x.subscription_post_delta)}", true, mut v)
     }
     if x.subscription_consumed >= 0 {
-        details_plain("Final Consumed", "$$${log_dollars(x.subscription_consumed)}", true, mut v)
+        details_plain("Final Consumed", "${s.log_quota(x.subscription_consumed)}", true, mut v)
     }
     if x.subscription_remain >= 0 {
-        details_plain("Remaining", "$$${log_dollars(x.subscription_remain)}${if x.subscription_total >= 0 { " / $$${log_dollars(x.subscription_total)}" } else { "" }}", true, mut v)
+        details_plain("Remaining", "${s.log_quota(x.subscription_remain)}${if x.subscription_total >= 0 { " / ${s.log_quota(x.subscription_total)}" } else { "" }}", true, mut v)
     }
 }
 

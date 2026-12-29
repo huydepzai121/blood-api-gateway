@@ -299,7 +299,7 @@ priv fn model_line(s: State, i: u64, m: ModelRow, mut v: web.View<Msg>) {
         v.td { v =>
             v.class(TD)
             v.attr("data-slot", "table-cell")
-            price_cell(i, m, mut v)
+            price_cell(s, i, m, mut v)
         }
         v.td { v =>
             v.class(TD)
@@ -377,7 +377,7 @@ priv fn entry_name(s: State, i: u64, m: ModelRow, mut v: web.View<Msg>) {
     }
 }
 
-priv fn price_cell(i: u64, m: ModelRow, mut v: web.View<Msg>) {
+priv fn price_cell(s: State, i: u64, m: ModelRow, mut v: web.View<Msg>) {
     if m.name_rule == 0 {
         v.button { v =>
             v.class(PRICE_BUTTON)
@@ -388,7 +388,7 @@ priv fn price_cell(i: u64, m: ModelRow, mut v: web.View<Msg>) {
             if m.price is .Some(p) {
                 span(mut v, "grid w-full min-w-0 gap-2") { v =>
                     span(mut v, "min-w-0") { v =>
-                        price_lines(p, mut v)
+                        price_lines(s, p, mut v)
                     }
                 }
             } else {
@@ -400,21 +400,21 @@ priv fn price_cell(i: u64, m: ModelRow, mut v: web.View<Msg>) {
     }
 }
 
-priv fn price_lines(p: ModelPrice, mut v: web.View<Msg>) {
+priv fn price_lines(s: State, p: ModelPrice, mut v: web.View<Msg>) {
     span(mut v, "block w-full max-w-full min-w-0 space-y-1.5") { v =>
         if p.per_call is .Some(x) {
-            leaf(mut v, "span", "min-w-0 font-mono text-sm break-words whitespace-normal tabular-nums", "$$${price_text(x)}")
-            leaf(mut v, "span", "text-muted-foreground block text-xs font-normal break-words whitespace-normal sm:truncate", "USD / request")
+            leaf(mut v, "span", "min-w-0 font-mono text-sm break-words whitespace-normal tabular-nums", price_text(x * s.site.purse().rate))
+            leaf(mut v, "span", "text-muted-foreground block text-xs font-normal break-words whitespace-normal sm:truncate", "${s.price_coin()} / ${s.tr("request")}")
         } else {
             span(mut v, "grid grid-cols-2 gap-x-4") { v =>
                 for (label, x) in [("Input", p.input), ("Output", p.output)] {
                     span(mut v, "flex min-w-0 flex-col items-start gap-y-0.5 sm:flex-row sm:flex-wrap sm:items-baseline sm:gap-x-1.5") { v =>
                         leaf(mut v, "span", "text-muted-foreground min-w-0 truncate text-xs font-normal", label)
-                        leaf(mut v, "span", "min-w-0 font-mono text-sm break-words whitespace-normal tabular-nums", price_text(x))
+                        leaf(mut v, "span", "min-w-0 font-mono text-sm break-words whitespace-normal tabular-nums", price_text(x * s.site.purse().rate))
                     }
                 }
             }
-            leaf(mut v, "span", "text-muted-foreground block text-xs font-normal break-words whitespace-normal sm:truncate", "USD / 1M tokens")
+            leaf(mut v, "span", "text-muted-foreground block text-xs font-normal break-words whitespace-normal sm:truncate", "${s.price_coin()} / 1M ${s.tr("tokens")}")
         }
     }
 }
@@ -525,7 +525,7 @@ priv fn model_card(s: State, i: u64, m: ModelRow, mut v: web.View<Msg>) {
                     box(mut v, "min-w-0 flex-1 overflow-hidden") { v =>
                         leaf(mut v, "div", "text-muted-foreground mb-0.5 text-[10px] leading-none select-none", "Pricing")
                         box(mut v, ROW_CARD_VALUE) { v =>
-                            price_cell(i, m, mut v)
+                            price_cell(s, i, m, mut v)
                         }
                     }
                     box(mut v, "min-w-0 flex-1 overflow-hidden") { v =>
@@ -1263,7 +1263,7 @@ priv fn model_prices(s: State, mut v: web.View<Msg>) {
                                 leaf(mut v, "h3", "text-muted-foreground text-xs", "Current Billing")
                                 if m.price is .Some(p) {
                                     box(mut v, "max-w-xs") { v =>
-                                        price_lines(p, mut v)
+                                        price_lines(s, p, mut v)
                                     }
                                     if p.per_call.is_none() {
                                         v.el("dl") { v =>

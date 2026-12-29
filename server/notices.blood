@@ -136,7 +136,7 @@ priv fn NoticeWishes.threshold(w: NoticeWishes) -> Option<f64> needs { sql.Db } 
 }
 
 priv fn low_notice(way: str, lang: str, title: str, left: i64) -> Notice needs { sql.Db } {
-    let sum = dollars(std.num.max(left, 0))
+    let sum = shown_quota(std.num.max(left, 0))
     let base = setting("ServerAddress").trim().clone()
     while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
     let link = "$base/wallet"

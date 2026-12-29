@@ -812,7 +812,7 @@ priv fn auto_part(s: State, mut v: web.View<Msg>) {
                 v.attr("role", "separator")
             }
             let most = s.option_place("MaxTokenAutoGroups")
-            option_input(s.option_items[most], most, s.option_text(most), "number", "", mut v)
+            option_input(s, s.option_items[most], most, s.option_text(most), "number", "", mut v)
         }
     }
 }

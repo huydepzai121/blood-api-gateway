@@ -222,13 +222,13 @@ priv fn base_price(o: Offer, kind: u32) -> f64 {
     }
 }
 
-/// A price in dollars at `ratio`, in the chosen unit, without the dollar sign.
+/// A price at `ratio` in the chosen unit.
 pub fn State.price_at(s: State, o: Offer, kind: u32, ratio: f64) -> str {
     let x = base_price(o, kind) * ratio
     if s.square.recharge { x = x * s.site.price / std.f64.max(s.site.usd_exchange_rate, 0.001) }
-    if kind == 3 { return trim_decimal(x, 4) }
+    if kind == 3 { return s.billed(x, 4, 4) }
     if s.square.per_k { x = x / 1000.0 }
-    trim_decimal(x, if x >= 1.0 { 4 } else { 6 })
+    s.billed(x, 4, 6)
 }
 
 pub fn State.price_shown(s: State, o: Offer, kind: u32) -> str { s.price_at(o, kind, s.square.shown_ratio(o)) }
@@ -361,11 +361,11 @@ test "the square filters, sorts and prices models" {
     q.word = "openai"
     assert q.listed() == [0]
     let s = State { square: q }
-    assert s.price_shown(s.square.all.data[0], 1) == "5"
+    assert s.price_shown(s.square.all.data[0], 1) == "$$5"
     s.square.pick[BY_GROUP] = "default"
-    assert s.price_shown(s.square.all.data[0], 0) == "2.5"
+    assert s.price_shown(s.square.all.data[0], 0) == "$$2.5"
     s.square.per_k = true
-    assert s.price_shown(s.square.all.data[0], 0) == "0.0025"
+    assert s.price_shown(s.square.all.data[0], 0) == "$$0.0025"
 }
 
 test "examples carry the model and leave no blanks" {
