@@ -963,8 +963,6 @@ pub fn draw_verify(s: State, mut v: web.View<Msg>) {
                         }
                     }
                 } else {
-                    v.el("// Always there, so that the box below keeps its focus when the text goes.") { v =>
-                    }
                     box(mut v, "") { v =>
                         if !s.proof_problem.is_empty() {
                             v.p { v =>
