@@ -295,6 +295,7 @@ pub struct ChannelRow {
     pub tag: Option<str> = .None
     pub remark: Option<str> = .None
     pub settings: str = ""
+    pub setting: Option<str> = .None
 }
 
 @derive(std.Json)

@@ -324,3 +324,14 @@ pub fn sieve_page(req: http.Request, route: str, user: User) -> http.Response ne
 
 /// The entries that a channel asks for by name.
 pub fn bound_sieves(setting: str) -> Vec<str> { if setting.is_empty() { [] } else { field_texts(setting, "request_plugins") } }
+
+/// The models that enabled channels offer.
+pub fn models_in_use() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    for c in all_channels()? {
+        if c.status != CHANNEL_ENABLED { continue }
+        for m in c.models.split(",") { let name = m.trim(); if !name.is_empty() && !out.contains(name) { out.push(name.clone()) } }
+    }
+    out.sort()
+    out
+}

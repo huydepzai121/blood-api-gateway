@@ -149,7 +149,7 @@ pub fn draw_log_details(s: State, i: u64, mut v: web.View<Msg>) {
                     v.class("font-medium flex items-center gap-2 text-base")
                     v.attr("data-slot", "dialog-title")
                     v.text("Log Details")
-                    badge(if s.mobile { CARD_BADGE_OK_DIALOG.replace("text-success", kind_text(l.kind)) } else { CARD_BADGE_OK.replace("text-success", kind_text(l.kind)) }, if l.kind == 0 { "Unknown" } else { log_kind(l.kind) }, mut v)
+                    badge(CARD_BADGE_OK.replace("text-success", kind_text(l.kind)), if l.kind == 0 { "Unknown" } else { log_kind(l.kind) }, mut v)
                 }
                 v.p { v =>
                     v.class("sr-only")
@@ -201,6 +201,12 @@ pub fn draw_log_details(s: State, i: u64, mut v: web.View<Msg>) {
                                 }
                             }
                         }
+                        let steps = json_items(bag(bag(l.other).raw("admin_info")).raw("request_plugins"))
+                        if admin && !steps.is_empty() {
+                            details_block("Request processing steps", mut v) { v =>
+                                sieve_steps(s, steps, mut v)
+                            }
+                        }
                         if s.log_story(l) is .Some(a) {
                             details_block("Quota adjustment details", mut v) { v =>
                                 details_facts(s, a.steps, 10, mut v)
@@ -238,6 +244,24 @@ pub fn draw_log_details(s: State, i: u64, mut v: web.View<Msg>) {
                         if x.billing_source == "subscription" {
                             details_block("Subscription Billing", mut v) { v =>
                                 log_plan(s, x, mut v)
+                            }
+                        }
+                        let work = json_items(bag(l.other).raw("request_plugins"))
+                        if !work.is_empty() {
+                            box(mut v, "min-w-0 space-y-1.5") { v =>
+                                v.label { v =>
+                                    v.class(DETAILS_LABEL)
+                                    v.attr("data-slot", "label")
+                                    v.span { v =>
+                                        v.class(HEALTH_ICON_NOTES)
+                                        v.attr("aria-hidden", "true")
+                                        icon(mut v, "workflow", "24", "size-3.5")
+                                    }
+                                    v.text("Request processing")
+                                }
+                                box(mut v, "min-w-0 space-y-1 overflow-hidden rounded-md border p-2.5 max-sm:p-2 bg-muted/30") { v =>
+                                    sieve_record(s, work, s.user.role >= 100, mut v)
+                                }
                             }
                         }
                         if admin && l.kind != 2 && l.kind != 6 && l.other.contains("\"admin_info\"") {

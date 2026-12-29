@@ -10,6 +10,11 @@ pub fn sort_key(sort: u32) -> str { SORTS[sort.to_u64()].0.clone() }
 
 pub fn draw_channels(s: State, mut v: web.View<Msg>) {
     v.span { v =>
+        v.attr("id", GEAR_PICTURES)
+        v.attr("hidden", "")
+        v.attr("data-bw-hook", "pictures")
+    }
+    v.span { v =>
         v.attr("id", FILE_SAVER)
         v.attr("hidden", "")
         v.attr("data-bw-hook", "save")

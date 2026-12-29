@@ -240,6 +240,10 @@ priv fn respond(req: http.Request, path: str, web_dir: str, started: i64, rid: s
         if user.role < ROLE_ADMIN || (user.role != ROLE_ROOT && route != "GET /api/request_plugin/instances") { return forbidden() }
         return sieve_page(req, route, user)?
     }
+    if route == "GET /api/task_plugin_options" {
+        if user.role < ROLE_ADMIN { return forbidden() }
+        return plugin_choices()?
+    }
     let admin_only = parts.len() >= 3 && match parts[2] {
         "channel" | "log" | "group" | "user" | "redemption" | "data" | "option" | "models" | "vendors" => true,
         _ => false,
@@ -268,6 +272,7 @@ priv fn respond(req: http.Request, path: str, web_dir: str, started: i64, rid: s
         "POST /api/channel/tag/disabled" => return switch_tag(req, false)?,
         "PUT /api/channel/tag" => return edit_tag(req)?,
         "GET /api/channel/tag/models" => return tag_models(query)?,
+        "GET /api/channel/models_enabled" => return ok_data(names(models_in_use()?)),
         "GET /api/channel/models" => return known_models()?,
         "POST /api/channel/upstream_updates/apply" => return apply_models(req)?,
         "POST /api/channel/upstream_updates/apply_all" => return apply_all_models()?,

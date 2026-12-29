@@ -26,6 +26,7 @@ It is a modified version, started in December 2026, and not an official New API 
 - Subscription plans: bought with balance, through Epay, Stripe, Creem or Waffo Pancake, or given by an administrator; quotas that fill up again, group changes while a plan lasts, a limit per person, and the choice of what pays first.
 - Playground: streamed replies, editing, asking again, parameters, reasoning, export.
 - The state of a vLLM or SGLang server behind a channel (version, models, load, rates since the last reading), saved as a file if wanted, and new redemption codes as text or as a Markdown table.
+- Request processing: instances of plugins that check or change chat requests and replies, for all requests, chosen groups, models or channels; an editor that tries them, a dry run, and what they did in the usage log.
 - Usage Logs with details, time ranges, columns and CSV export, Audit Logs, and System Info with servers, background tasks and log cleanup.
 - The console in seven languages: English, Vietnamese, Chinese (simplified and traditional), French, Japanese and Russian.
 - A search over all pages (Ctrl K), and theme settings: colours, letters, corners, density, sidebar, width and direction.
@@ -37,13 +38,14 @@ It is a modified version, started in December 2026, and not an official New API 
 
 ## What does not work yet
 
-- Pages: Request processing. System Info has no management of log files, and logs leave out request policy decisions.
+- System Info has no management of log files, and logs leave out request policy decisions.
 - Payment methods named by a react-icons name show no picture; a picture address works.
 - Passkey attestation is not checked, and domains are not compared with the public suffix list. Tested with Chromium's virtual authenticator, not with a real device.
 - E-mail needs a server with TLS 1.3 and a valid certificate; there is no way to skip the check, and no NTLM sign-in.
 - Price sync takes no prices for images and audio, and shows prices by formula without being able to take them. The sources are asked one after another. The order of the Model Square and the prefill groups are missing.
-- Channel options of the tabs "Request & Response" and "Channel Extra Settings" (overrides, proxy, HTTP version), and the floating panel that sets up redirects from a list of fetched models. On a phone the bar for marked channels is shown here, while New API hides it.
-- Plugins: those that relay chats or change requests on their way (they are listed, but do not run), the `openai_image` and `openai_responses` protocols, streamed submissions, Vertex AI's signed sign-in, `utils.fetch`, and prices by formula. Channel types that only exist through a plugin of your own can't be picked in the channel form.
+- Channel options of the tabs "Request & Response" (except the instances of request processing) and "Channel Extra Settings" (overrides, proxy, HTTP version), and the floating panel that sets up redirects from a list of fetched models. On a phone the bar for marked channels is shown here, while New API hides it.
+- Plugins: those that relay chats (they are listed, but do not run), the `openai_image` and `openai_responses` protocols, streamed submissions, Vertex AI's signed sign-in, `utils.fetch`, and prices by formula. Channel types that only exist through a plugin of your own can't be picked in the channel form.
+- Request processing works for chat requests, with the plugins for filtering, redaction, parameter override and automatic thinking. Content moderation calls other services and image compression needs an image encoder, so both can be set up but not turned on. Files inside a request are not read, tasks and Midjourney requests are not covered, and the visual editor for overrides, the permission to read inline media and the sample picture are missing. Lists are ordered with arrows. Refused requests are always written to the log.
 - The marketplace fills in the upload window instead of having its own install window; it shows no readme or change log, has no button to update everything, and does not check a list of withdrawn plugins.
 - Sora through `/v1/responses`, the notification address of a Midjourney order, and prices of tasks in steps.
 - Saved but without effect: worker proxy, Grok, disk cache and performance monitor, dashboard defaults (as in the original), model price table (prices are set under Models), log files.
@@ -86,13 +88,14 @@ python3 tools/ping.py ./gateway                     # pings in quiet streams; ow
 python3 tools/tasks.py ./gateway                    # Midjourney and videos with a stand-in provider; own database
 node tools/gates.mjs http://localhost:3000          # Creem, Waffo, Waffo Pancake and Epay with RSA; see its first lines
 node tools/rigs.mjs http://localhost:3000           # deployments, against tools/mock-ionet.cjs
+python3 tools/sieves.py ./gateway                   # request processing in five formats, against recorded answers of New API; own database
 python3 tools/plugins.py ./gateway                  # orders through plugins with a stand-in provider; own database
 blood build jsrun.main -o jsrun && node tools/plugins-diff.mjs ./jsrun   # every plugin hook, compared with Node
 python3 tools/billing.py                           # see its first lines
 RUN=folder node tools/settings-flow.cjs             # own database
 RUN=folder node tools/formats.mjs                   # official OpenAI, Claude and Gemini clients
 node tools/flow.cjs http://localhost:3000 shots     # empty database
-node tools/{account,auth,chat,playground,square,pay,stripe,twofa,passkey,checkin,audit,logs,system,plans,channels,flocks,sync,notices,groups,cache,currency,look,signin,takeout,tasks,gates,rigs,plugins}-flow.cjs # a test server; the first lines of each say what it needs
+node tools/{account,auth,chat,playground,square,pay,stripe,twofa,passkey,checkin,audit,logs,system,plans,channels,flocks,sync,notices,groups,cache,currency,look,signin,takeout,tasks,gates,rigs,plugins,sieves}-flow.cjs # a test server; the first lines of each say what it needs
 ```
 
 The browser tests need Playwright. Browsers allow passkeys on localhost only, so `tools/passkey-flow.cjs` wants `http://localhost:PORT`. They change settings and balances, so never run them against a real server.

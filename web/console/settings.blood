@@ -479,6 +479,11 @@ pub fn json_code(value: str, id: str, name: str, hint: str, low: bool, copied: b
             box(mut v, "text-muted-foreground flex min-w-0 items-center gap-1.5 text-xs font-medium") { v =>
                 icon(mut v, "braces", "24", "h-3.5 w-3.5")
                 leaf(mut v, "span", "", "JSON")
+                v.span { v =>
+                    v.class("text-muted-foreground/70 font-mono")
+                    v.attr("data-bw-hook", "caret")
+                    v.attr("id", "$id-caret")
+                }
             }
             box(mut v, "flex items-center gap-2") { v =>
                 if good {
@@ -512,10 +517,11 @@ pub fn json_code(value: str, id: str, name: str, hint: str, low: bool, copied: b
                 }
             }
         }
-        box(mut v, if low { CODE_AREA_LOW } else { CODE_AREA }) { v =>
+        let wide = "${std.text.count(value, "\n") + 1}".len()
+        box(mut v, if id == "sieve-pasted" { SV_PASTE_AREA } else if low { CODE_AREA_LOW } else { CODE_AREA }) { v =>
             v.div { v =>
                 v.class("json-code-editor-yace text-foreground h-full font-mono text-xs leading-5")
-                v.attr("style", "position: relative; box-sizing: border-box; overflow: auto; font-size: 0.75rem; font-family: Menlo, Consolas, 'Liberation Mono', Monaco, monospace; line-height: 1.25rem; min-height: 100%; padding: 0.5rem 0.75rem 0.5rem 2ch;")
+                v.attr("style", "position: relative; box-sizing: border-box; overflow: auto; font-size: 0.75rem; font-family: Menlo, Consolas, 'Liberation Mono', Monaco, monospace; line-height: 1.25rem; min-height: 100%; padding: 0.5rem 0.75rem 0.5rem ${wide + 1}ch;")
                 v.textarea { v =>
                     v.class("json-code-editor-textarea")
                     v.attr("id", id)
@@ -543,7 +549,7 @@ pub fn json_code(value: str, id: str, name: str, hint: str, low: bool, copied: b
                 v.pre { v =>
                     v.class("json-code-editor-lines")
                     v.attr("aria-hidden", "true")
-                    v.attr("style", "line-height: inherit; position: absolute; width: 1ch; height: 100%; padding: inherit; padding-left: 0; padding-right: 0; margin: 0; top: 0; left: 0; pointer-events: none; box-sizing: border-box; font-family: inherit; opacity: .3; text-align: right;")
+                    v.attr("style", "line-height: inherit; position: absolute; width: ${wide}ch; height: 100%; padding: inherit; padding-left: 0; padding-right: 0; margin: 0; top: 0; left: 0; pointer-events: none; box-sizing: border-box; font-family: inherit; opacity: .3; text-align: right;")
                     v.text(line_numbers(value))
                 }
             }

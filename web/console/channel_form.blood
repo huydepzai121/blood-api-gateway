@@ -386,7 +386,7 @@ priv fn quick_option(label: str, on: bool, msg: Msg, mut v: web.View<Msg>) {
 priv fn form_tab(f: ChannelForm, at: u32, label: str, ready: bool, mut v: web.View<Msg>) {
     let on = f.tab == at
     let maps = if at == 1 { mapping_of(f.mapping).len() } else { 0 }
-    let set = (at == 1 && maps == 0 && (f.routed() || !f.mapping.trim().is_empty())) || (at == 3 && (f.watches() || f.noted()))
+    let set = (at == 1 && maps == 0 && (f.routed() || !f.mapping.trim().is_empty())) || (at == 2 && !f.sieves.is_empty()) || (at == 3 && (f.watches() || f.noted()))
     v.button { v =>
         v.class(FORM_TAB)
         v.attr("type", "button")
@@ -420,6 +420,9 @@ priv fn form_tab(f: ChannelForm, at: u32, label: str, ready: bool, mut v: web.Vi
 priv fn later_tab(s: State, mut v: web.View<Msg>) {
     if s.mobile && s.channel_form.tab == 2 {
         quick_options(s.channel_form, mut v)
+    }
+    box(mut v, "border-border/60 space-y-3 rounded-lg border p-4") { v =>
+        channel_sieves(s, mut v)
     }
     box(mut v, "flex min-h-60 flex-col items-center justify-center gap-2 text-center") { v =>
         icon(mut v, "construction", "24", "text-muted-foreground size-6")

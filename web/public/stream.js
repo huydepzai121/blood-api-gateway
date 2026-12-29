@@ -166,6 +166,19 @@
     },
   };
 
+  // Where the cursor stands in a JSON box, as line:column.
+  const caret = (el) => {
+    const box = document.getElementById(el.id.slice(0, -6));
+    if (!box) return;
+    const before = box.value.slice(0, el.__moved ? box.selectionStart : 0).split("\n");
+    const text = `${before.length}:${before.at(-1).length + 1}`;
+    if (el.textContent !== text) el.textContent = text;
+    if (el.__box === box) return;
+    el.__box = box;
+    for (const name of ["click", "input", "keyup"]) box.addEventListener(name, () => { el.__moved = true; caret(el); });
+  };
+  hooks.caret = { mounted: caret, updated: caret };
+
   // The owner's footer. It is copied piece by piece, and only what is listed here comes along.
   const TAGS = new Set("A,ABBR,B,BR,CODE,DIV,EM,H1,H2,H3,H4,HR,I,IMG,LI,OL,P,S,SMALL,SPAN,STRONG,SUB,SUP,U,UL".split(","));
   const copy = (from, to) => {

@@ -536,3 +536,42 @@ test "a plugin says what it is" {
     match read_plugin(good.replace("export function parseTaskResult() {}", ""), 0) { .Err(why) => { assert why == "plugin must export parseTaskResult" }, .Ok(_) => { assert false } }
     match read_plugin(good.replace("'demo'", "'api'"), 0) { .Err(why) => { assert why == "plugin meta key \"api\" is a reserved path segment" }, .Ok(_) => { assert false } }
 }
+
+// ── What pages offer to choose from ──────────────────────────────────────────
+
+priv fn offered(c: str, key: str, icon: bool, parts: str) -> str {
+    let out = "{\"key\":${jstr(key)}"
+    for (name, empty) in [("name", "\"\""), ("name_i18n", ""), ("description", "null"), ("icon", "\"\""), ("baseUrl", "\"\""), ("sortPriority", "0"), ("website", "\"\""), ("models", "null"), ("channelTypes", "null"), ("upstreams", "[]"), ("usageSchema", "null"), ("usageProfiles", "null"), ("configSchema", "null"), ("samples", "[]"), ("optional", "false"), ("scope", "null"), ("channelConfig", "null"), ("keyHint", "null")] {
+        let v = field_raw(c, name)
+        let none = v.is_empty() || v == "null"
+        if none && empty.is_empty() { continue }
+        out.push(",\"$name\":${if none { empty.clone() } else { v }}")
+    }
+    "$out,\"hasIcon\":$icon,$parts,\"checkKey\":false,\"balance\":false,\"relayPaths\":[],\"relayRoutes\":[],\"responsesWebsocket\":false}"
+}
+
+/// `GET /api/task_plugin_options`: plugins in use. With plugins for tasks switched off, those that work on requests stay.
+pub fn plugin_choices() -> http.Response needs { sql.Db } fails { sql.Error } {
+    let list: Vec<(str, str)> = []
+    let off = off_keys()
+    let whole = plugins_on()
+    let own: Vec<str> = []
+    for r in sql"SELECT ${sql.unsafe_raw(PLUGIN_COLUMNS)} FROM task_plugins WHERE active AND enabled".query_as<PluginRow>()? {
+        own.push(r.key.clone())
+        if !whole && r.hooks == "[]" { continue }
+        list.push((r.key.clone(), offered(r.meta, r.key, !r.icon.is_empty(), parts_json(if whole { r.meta.clone() } else { "{}" }, r.hooks))))
+    }
+    for key in sql"SELECT key FROM builtin_plugins".query_as<KeyRow>()? {
+        if own.contains(key.key) || off.contains(key.key) { continue }
+        let .Some(b) = builtin(key.key)? else { continue }
+        if !whole && b.hooks == "[]" { continue }
+        list.push((b.key.clone(), offered(b.meta, b.key, !b.icon.is_empty(), parts_json(if whole { b.meta.clone() } else { "{}" }, b.hooks))))
+    }
+    list.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<str> = []
+    for (_, text) in list { out.push(text.clone()) }
+    ok_data(jlist(out))
+}
+
+@derive(sql.Row)
+priv struct KeyRow { key: str }

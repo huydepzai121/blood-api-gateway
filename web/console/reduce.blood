@@ -196,6 +196,7 @@ pub enum Ask {
     Watch(WatchAsk)
     Sync(SyncAsk)
     Realm(RealmAsk)
+    Sieve(SieveAsk)
     /// WeChat: signing in, and linking the account.
     WechatIn
     WechatBind
@@ -263,6 +264,7 @@ priv fn is_list(ask: Ask) -> bool {
     match ask {
         .CleanTask | .Nodes | .ActiveTasks | .TaskHistory | .LinkModels | .Catalog | .HealthAll | .Ranks | .HealthOne | .Keys | .Channels | .Logs | .Audit | .Drawings | .Works | .Found | .Person | .Stat | .Users | .Groups | .Codes | .Plans | .Subs | .Offers | .OwnSubs | .Me | .Sessions | .Orders | .Quote(_) | .Usage | .Models | .Vendors | .Options | .Uptime | .PageText => true,
         .Sync(a) => a == SyncAsk.Prices || a == SyncAsk.Facts || a == SyncAsk.Sources,
+        .Sieve(a) => a == SieveAsk.List || a == SieveAsk.Plugins || a == SieveAsk.Offers || a == SieveAsk.Try || a == SieveAsk.Dry,
         .Realm(a) => a == RealmAsk.List || a == RealmAsk.Own || a == RealmAsk.Ties || a == RealmAsk.Person || a == RealmAsk.Find,
         .Flock(a) => a == FlockAsk.Models || a == FlockAsk.Known,
         .Rig(a) => a != RigAsk.Save && a != RigAsk.Drop,
@@ -795,6 +797,7 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
         }
         .Deployments => load_rigs(mut s, mut cmds),
         .Plugins => load_gears(mut s, mut cmds),
+        .Sieves => load_sieves(mut s, mut cmds),
         .DashUsers => load_usage(mut s, "/api/data/users", s.now - s.dash.rank_days * DAY, s.now, "", mut cmds),
         .Profile => {
             send(mut s, .Me, "GET", "/api/user/self", "", mut cmds)
@@ -1335,6 +1338,7 @@ pub fn State.field_text(s: State, field: Field) -> str {
         .Flock(f) => s.flock.typed(f),
         .Sync(f) => s.sync_text(f),
         .Realm(f) => s.realm_text(f),
+        .Sieve(f) => s.sieve_text(f),
         .WechatCode => s.wechat.clone(),
         .RigPart(n) => s.rigs.part(n.to_u64()),
         .GatePart(n) => s.gates.part(n.to_u64()),
@@ -1490,6 +1494,7 @@ priv fn typed(mut s: State, field: Field, move text: str, mut cmds: web.Cmds<Msg
         .Flock(f) => flock_typed(mut s, f, text, mut cmds),
         .Sync(f) => sync_typed(mut s, f, text),
         .Realm(f) => realm_typed(mut s, f, text),
+        .Sieve(f) => sieve_typed(mut s, f, text, mut cmds),
         .WechatCode => {
             s.wechat = text
             if !s.wechat_problem.is_empty() { s.wechat_problem = wechat_wrong(s.wechat) }
@@ -1873,6 +1878,8 @@ priv fn channel_form_of(c: ChannelRow) -> ChannelForm {
         tag: (c.tag ?? "").clone(),
         remark: (c.remark ?? "").clone(),
         auto_ban: (c.auto_ban ?? 1) != 0,
+        setting: (c.setting ?? "").clone(),
+        sieves: bag(c.setting ?? "").texts("request_plugins"),
         status: c.status,
         watched: w.on, synced: w.sync, ignored: joined(w.ignored, ","), checked: w.checked, found: w.found.clone(),
     }
@@ -2226,6 +2233,7 @@ priv fn save_channel(mut s: State, mut cmds: web.Cmds<Msg>) {
         ("remark", json_text(f.remark.trim())), ("openai_organization", json_text(f.org.trim())),
         ("auto_ban", if f.auto_ban { "1" } else { "0" }), ("settings", json_text(watch_settings(f))),
     ]
+    if bag(f.setting).texts("request_plugins") != f.sieves { fields.push(("setting", json_text(bound_setting(f)))) }
     if !f.key.trim().is_empty() { fields.push(("key", json_text(f.key.trim()))) }
     if id == 0 {
         let body = "{\"mode\":\"single\",\"channel\":${json_object(fields)}}"
@@ -3120,6 +3128,7 @@ priv fn menu_selector(m: Menu, s_mobile: bool) -> str {
         .PageSize => "#menu-page-size",
         .Sync(m) => sync_selector(m),
         .Realm(m) => realm_selector(m),
+        .Sieve(m) => sieve_selector(m),
         .KeyRow(id) => "#menu-key-$id",
         .SideChat => "#menu-side-chat",
         .CcModel(i) => "#menu-cc-$i",
@@ -3742,6 +3751,14 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
         .Watch(act) => watch_act(mut s, act, mut cmds),
         .Sync(act) => sync_act(mut s, act, mut cmds),
         .Realm(act) => realm_act(mut s, act, mut cmds),
+        .Sieve(act) => {
+            if act == SieveAct.NameKey {
+                let k = web.KeyEvent.parse(ev.value)
+                if k.key != "Enter" && k.key != "Escape" { return false }
+                cmds.prevent_default()
+            }
+            sieve_act(mut s, act, mut cmds)
+        }
         .PancakeMake(sure) => {
             if s.gates.making || s.gates.looking || !s.pancake_ready() { return false }
             let back = s.gate("WaffoPancakeReturnURL").trim().clone()
@@ -3924,6 +3941,7 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             s.drop_price = false
             s.menu = .None
             s.dialog = d
+            if d is .LogDetails(i) && i < s.logs.len() { show_worked_pictures(s, bag(s.logs[i].other).raw("request_plugins"), mut cmds) }
             if d is .DrawingImage(_) {
                 s.works.good = []
                 s.works.bad = []
@@ -3945,6 +3963,7 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             if sync_step_back(mut s) { return true }
             if s.dialog is .Ties(_) && s.ties.asking >= 0 { s.ties.asking = -1; return true }
             if s.dialog == Dialog.Realm && s.busy { return true }
+            if s.dialog == Dialog.Sieve && s.sieves.keeping { return true }
             if s.dialog == Dialog.Watch {
                 if s.busy { return true }
                 if s.watch.asking { s.watch.asking = false; return true }
@@ -4065,7 +4084,8 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                     let how = "remove_from_channels=${s.drop_from_channels}&remove_pricing=${s.drop_price}"
                     send(mut s, .DropModel, "DELETE", "/api/models/$id?$how", "", mut cmds)
                 }
-                .Rig(_) | .GearUsed | .GearUpload | .GearSources | .FlockTag | .FlockEdit | .FlockMany | .MapAdd | .MapMissing | .Watch | .SyncPrices | .SyncFacts | .Missing | .Realm | .WechatIn | .WechatBind => s.busy = false,
+                .Rig(_) | .GearUsed | .GearUpload | .GearSources | .FlockTag | .FlockEdit | .FlockMany | .MapAdd | .MapMissing | .Watch | .SyncPrices | .SyncFacts | .Missing | .Realm | .Sieve | .SieveDry | .WechatIn | .WechatBind => s.busy = false,
+                .DropSieve(i) => drop_sieve(mut s, i, mut cmds),
                 .DropRealm(id) => send(mut s, .Realm(.Drop), "POST", "/api/custom-oauth-provider/$id/delete", "", mut cmds),
                 .Unlink(id) => {
                     for t in s.ties.own { if t.provider_id == id { s.ties.label = t.provider_name.clone() } }
@@ -4716,6 +4736,7 @@ priv fn open_sheet(mut s: State, sheet: Sheet, mut cmds: web.Cmds<Msg>) {
             s.flock.map = map_edit(s.channel_form.mapping)
             s.flock.asked = false
             ask_known(mut s, mut cmds)
+            ask_sieves(mut s, mut cmds)
             cmds.focus_sel("[role=dialog]")
         }
         .PickProvider => {
@@ -4727,6 +4748,7 @@ priv fn open_sheet(mut s: State, sheet: Sheet, mut cmds: web.Cmds<Msg>) {
                 s.flock.map = MapEdit {}
                 s.flock.asked = false
                 ask_known(mut s, mut cmds)
+                ask_sieves(mut s, mut cmds)
             }
             cmds.focus_sel("[role=dialog]")
         }
@@ -6034,6 +6056,7 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
         .Watch(what) => watch_answer(mut s, what, r, body, mut cmds),
         .Sync(what) => sync_answer(mut s, what, r, body, mut cmds),
         .Realm(what) => realm_answer(mut s, what, r, body, mut cmds),
+        .Sieve(what) => sieve_answer(mut s, what, r, body, mut cmds),
         .Shops => {
             s.gates.looking = false
             if (std.json.decode<PayState>(body) ?? PayState {}).message != "success" {
