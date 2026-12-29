@@ -83,7 +83,7 @@ python3 tools/tasks.py ./gateway                    # Midjourney and videos with
 node tools/gates.mjs http://localhost:3000          # Creem, Waffo, Waffo Pancake and Epay with RSA; see its first lines
 node tools/rigs.mjs http://localhost:3000           # deployments, against tools/mock-ionet.cjs
 python3 tools/plugins.py ./gateway                  # orders through plugins with a stand-in provider; own database
-node tools/plugins-diff.mjs                         # every plugin hook, compared with Node; see its first lines
+blood build jsrun.main -o jsrun && node tools/plugins-diff.mjs ./jsrun   # every plugin hook, compared with Node
 python3 tools/billing.py                           # see its first lines
 RUN=folder node tools/settings-flow.cjs             # own database
 RUN=folder node tools/formats.mjs                   # official OpenAI, Claude and Gemini clients
