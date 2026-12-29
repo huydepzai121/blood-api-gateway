@@ -24,7 +24,7 @@ pub fn columns(item: Item) -> Vec<(str, str)> {
 pub fn Item.option(item: Item) -> str {
     match item.part {
         .Open | .End | .Rule | .Words => "",
-        .Special => if item.key == "compliance" { "payment_setting.compliance_confirmed" } else if item.key == "groups" { "list.groups" } else { "" },
+        .Special => if item.key == "compliance" { "payment_setting.compliance_confirmed" } else if item.key == "groups" { "list.groups" } else if item.options == "gate" && !item.key.contains("-") { item.key.clone() } else { "" },
         // A name with `=` is a view of other settings and is never saved itself.
         _ => if item.key.starts_with("=") { "" } else { item.key.clone() },
     }
@@ -169,7 +169,7 @@ priv fn draw_item(s: State, item: Item, i: u64, mut v: web.View<Msg>) {
             toggle_line(item, i, value == "true", "flex min-w-0 flex-row items-center justify-between gap-4 py-2.5", mut v)
         }
         .Thin => {
-            toggle_line(item, i, value == "true", "flex min-w-0 flex-row items-center justify-between gap-4 py-2", mut v)
+            toggle_line(item, i, value == "true", "flex min-w-0 flex-row items-center justify-between gap-4 ${if item.key.starts_with("Waffo") { "py-0" } else { "py-2" }}", mut v)
         }
         .Field => {
             option_input(s, item, i, value, "text", "", mut v)
@@ -185,7 +185,7 @@ priv fn draw_item(s: State, item: Item, i: u64, mut v: web.View<Msg>) {
         }
         .Area => {
             v.div { v =>
-                v.class("grid gap-2")
+                v.class(if item.key.starts_with("Waffo") { "grid gap-1.5" } else { "grid gap-2" })
                 v.attr("data-slot", "form-item")
                 v.label { v =>
                     v.class(LABEL)
@@ -194,7 +194,7 @@ priv fn draw_item(s: State, item: Item, i: u64, mut v: web.View<Msg>) {
                     v.text(item.label)
                 }
                 v.textarea { v =>
-                    v.class(KEY_AREA)
+                    v.class(if item.options == "code" { "$KEY_AREA font-mono text-xs${if item.key.starts_with("Waffo") { "" } else { " break-all" }}" } else { KEY_AREA })
                     v.attr("id", id)
                     v.attr("name", item.key)
                     v.attr("rows", "${if item.rows > 0 { item.rows } else { 4 }}")
@@ -257,6 +257,8 @@ priv fn draw_item(s: State, item: Item, i: u64, mut v: web.View<Msg>) {
         .Special => {
             if item.key == "groups" {
                 draw_groups(s, mut v)
+            } else if item.options == "gate" {
+                draw_gate_part(s, item, i, mut v)
             } else if item.key.starts_with("guide-") {
                 setup_guide(s, item.key.replace("guide-", ""), mut v)
             } else {
@@ -275,7 +277,7 @@ priv fn option_label(item: Item, value: str) -> str {
 priv fn option_help(s: State, item: Item, value: str, mut v: web.View<Msg>) {
     if !item.help.is_empty() {
         v.p { v =>
-            v.class("text-muted-foreground text-sm")
+            v.class(if item.key.starts_with("Waffo") { "text-muted-foreground text-xs" } else { "text-muted-foreground text-sm" })
             v.attr("data-slot", "form-description")
             v.text(help_of(s, item, value))
         }
@@ -307,7 +309,7 @@ priv fn toggle_line(item: Item, i: u64, on: bool, class: str, mut v: web.View<Ms
 
 priv fn option_input(s: State, item: Item, i: u64, value: str, kind: str, unit: str, mut v: web.View<Msg>) {
     v.div { v =>
-        v.class("grid gap-2")
+        v.class(if item.key.starts_with("Waffo") { "grid gap-1.5" } else { "grid gap-2" })
         v.attr("data-slot", "form-item")
         v.label { v =>
             v.class(LABEL)
@@ -341,13 +343,14 @@ priv fn option_input(s: State, item: Item, i: u64, value: str, kind: str, unit: 
 }
 
 priv fn plain_input(item: Item, i: u64, value: str, kind: str, mut v: web.View<Msg>) {
+    let fixed = item.key == "=QuotaPerUnit" || item.key == "WaffoCurrency"
     v.input { v =>
         v.class(INPUT)
         v.attr("id", "opt-$i")
         v.attr("name", item.key)
         v.attr("type", kind)
         v.attr("step", "any")
-        v.disabled(item.key == "=QuotaPerUnit")
+        v.disabled(fixed)
         v.attr("autocomplete", if kind == "password" { "new-password" } else { "off" })
         v.attr("data-slot", "form-control")
         v.attr("placeholder", if item.part is .Counted { "" } else { item.hint.clone() })
@@ -448,16 +451,18 @@ pub fn draw_option_menu(s: State, i: u64, mut v: web.View<Msg>) {
 
 // ── JSON ─────────────────────────────────────────────────────────────────────
 
-priv fn json_editor(s: State, item: Item, i: u64, value: str, mut v: web.View<Msg>) {
+pub fn json_editor(s: State, item: Item, i: u64, value: str, mut v: web.View<Msg>) {
     let good = value.trim().is_empty() || is_json(value)
     v.div { v =>
         v.class("grid gap-2")
         v.attr("data-slot", "form-item")
-        v.label { v =>
-            v.class(LABEL)
-            v.attr("data-slot", "form-label")
-            v.attr("for", "opt-$i")
-            v.text(item.label)
+        if !item.label.is_empty() {
+            v.label { v =>
+                v.class(LABEL)
+                v.attr("data-slot", "form-label")
+                v.attr("for", "opt-$i")
+                v.text(item.label)
+            }
         }
         v.div { v =>
             v.class(CODE_BOX)
@@ -1309,7 +1314,7 @@ priv fn compliance_part(s: State, mut v: web.View<Msg>) {
             v.div { v =>
                 v.class(ALERT_TEXT)
                 v.attr("data-slot", "alert-description")
-                v.text("Redemption codes are unlocked.")
+                v.text(s.tr("Confirmed at {{time}} by user #{{userId}}").replace("{{time}}", if s.agreed_at == 0 { "-" } else { clock_text(s, s.agreed_at, "%-m/%-d/%Y, %-I:%M:%S %p") }).replace("{{userId}}", s.agreed_by))
             }
         }
     } else {

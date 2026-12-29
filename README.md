@@ -17,8 +17,8 @@ It is a modified version, started in December 2026, and not an official New API 
 - Notices of a low balance and of channels that were turned off or on, by e-mail, webhook, Bark or Gotify, with a filter (SSRF protection) on the addresses people may enter.
 - Models, their prices, and vendors. Model Square with filters, price table and a page for each model.
 - Users: list, create, edit, enable, disable, promote, delete, adjust quota.
-- Redemption codes, the wallet, invitation rewards, and online top-up through Stripe Checkout or an Epay gateway with MD5 signatures.
-- Subscription plans: bought with balance, through Epay or Stripe, or given by an administrator; quotas that fill up again, group changes while a plan lasts, a limit per person, and the choice of what pays first.
+- Redemption codes, the wallet, invitation rewards, and online top-up through Stripe Checkout, Creem, Waffo, Waffo Pancake or an Epay gateway with MD5 or RSA signatures.
+- Subscription plans: bought with balance, through Epay, Stripe, Creem or Waffo Pancake, or given by an administrator; quotas that fill up again, group changes while a plan lasts, a limit per person, and the choice of what pays first.
 - Playground: streamed replies, editing, asking again, parameters, reasoning, export.
 - Usage Logs with details, time ranges, columns and CSV export, Audit Logs, and System Info with servers, background tasks and log cleanup.
 - The console in seven languages: English, Vietnamese, Chinese (simplified and traditional), French, Japanese and Russian.
@@ -33,7 +33,7 @@ It is a modified version, started in December 2026, and not an official New API 
 
 - Pages: Deployments, Plugins, Request processing. System Info has no management of log files, and logs leave out request policy decisions.
 - Sign-in through Telegram, WeChat and custom OAuth providers.
-- Payment through Creem or Waffo, and Epay with RSA signatures.
+- Payment methods named by a react-icons name show no picture; a picture address works.
 - Passkey attestation is not checked, and domains are not compared with the public suffix list. Tested with Chromium's virtual authenticator, not with a real device.
 - E-mail needs a server with TLS 1.3 and a valid certificate; there is no way to skip the check, and no NTLM sign-in.
 - Exports of tables other than the usage logs, batch and tag modes of the channel list, upstream model updates, model and price sync.
@@ -63,9 +63,10 @@ Then open http://localhost:3000. The server listens on this computer only, unles
 
 `NODE_NAME` is the name of this server on System Info.
 
-Only for tests, `STRIPE_URL`, `TURNSTILE_URL`, `RESEND_URL` and `OAUTH_STAND_IN` name stand-ins for Stripe, Turnstile, Resend and the sign-in services.
+Only for tests, `STRIPE_URL`, `TURNSTILE_URL`, `RESEND_URL`, `OAUTH_STAND_IN` and `PAY_STAND_IN` name stand-ins for Stripe, Turnstile, Resend, the sign-in services, and Creem with both Waffos.
 For Stripe, let it call `https://your-address/api/stripe/webhook` with the events `checkout.session.completed`, `checkout.session.expired`,
 `checkout.session.async_payment_succeeded` and `checkout.session.async_payment_failed`.
+Creem calls `/api/creem/webhook`, Waffo `/api/waffo/webhook`, and Waffo Pancake `/api/waffo-pancake/webhook/test` and `/api/waffo-pancake/webhook/prod`.
 
 ## Check
 
@@ -75,11 +76,12 @@ blood test
 python3 tools/effects.py ./gateway                  # settings that change what the server does; own database
 python3 tools/ping.py ./gateway                     # pings in quiet streams; own database
 python3 tools/tasks.py ./gateway                    # Midjourney and videos with a stand-in provider; own database
+node tools/gates.mjs http://localhost:3000          # Creem, Waffo, Waffo Pancake and Epay with RSA; see its first lines
 python3 tools/billing.py                           # see its first lines
 RUN=folder node tools/settings-flow.cjs             # own database
 RUN=folder node tools/formats.mjs                   # official OpenAI, Claude and Gemini clients
 node tools/flow.cjs http://localhost:3000 shots     # empty database
-node tools/{account,auth,chat,playground,square,pay,stripe,twofa,passkey,checkin,audit,logs,system,plans,channels,notices,groups,cache,currency,look,tasks}-flow.cjs # a test server; the first lines of each say what it needs
+node tools/{account,auth,chat,playground,square,pay,stripe,twofa,passkey,checkin,audit,logs,system,plans,channels,notices,groups,cache,currency,look,tasks,gates}-flow.cjs # a test server; the first lines of each say what it needs
 ```
 
 The browser tests need Playwright. Browsers allow passkeys on localhost only, so `tools/passkey-flow.cjs` wants `http://localhost:PORT`. They change settings and balances, so never run them against a real server.

@@ -87,6 +87,11 @@ pub enum KeyUse {
 pub enum Menu {
     None
     PassDomain
+    /// The payment settings: a line of a list, the money of a product, and shop and product in Waffo Pancake.
+    GateRow(u64)
+    CreemMoney
+    Shop
+    ShopItem
     Addresses
     ChatAttach
     ChatKnobs
@@ -146,6 +151,7 @@ pub enum Menu {
     PlanDown
     PlanUnit
     PlanCycle
+    PlanItem
     /// The plan to give, and the menu of one subscription, in a person's drawer.
     SubPlan
     SubRow(i64)
@@ -203,6 +209,10 @@ pub enum Sheet {
 pub enum Dialog {
     PassHelp
     DomainChange
+    /// The payment settings: a product of Creem, a way to pay of Waffo, and making a product without a return address.
+    CreemForm
+    WaffoForm
+    PancakeBare
     None
     /// The search over all pages.
     Hunt
@@ -265,6 +275,8 @@ pub enum Dialog {
     News(u64)
     ExportLogs
     PayConfirm
+    /// Buying this one of Creem's products.
+    CreemConfirm(u64)
     BindEmail
     /// The identity check passed; the next click opens the service in a new window.
     BindGo
@@ -281,6 +293,9 @@ pub enum Dialog {
     Orders
 }
 
+/// Numbers of Waffo's ways to pay start here.
+pub const WAFFO_WAYS: u64 = 1000
+
 /// The form for paying online, and the list of orders.
 pub struct Wallet {
     pub ready: bool = false
@@ -290,8 +305,11 @@ pub struct Wallet {
     /// Price of `amount` as the server quoted it.
     pub cost: f64 = 0.0
     pub asking: bool = false
-    /// Place in `info.pay_methods`.
+    /// Place in `info.pay_methods`; `WAFFO_WAYS` and up are Waffo's own list.
     pub way: u64 = 0
+    pub products: Vec<CreemProduct> = []
+    /// Opens the list of orders once: the buyer comes back from a payment page.
+    pub history: bool = false
     pub way_busy: bool = false
     pub orders: Vec<Order> = []
     pub total: i64 = 0
@@ -307,18 +325,53 @@ pub fn Wallet.count(w: Wallet) -> i64 { std.num.parse_i64(w.amount.trim()) ?? 0 
 
 /// Smallest amount that way to pay number `i` takes.
 pub fn Wallet.least(w: Wallet, i: u64) -> i64 {
-    if i >= w.info.pay_methods.len() { return w.info.min_topup }
-    let own = w.info.pay_methods[i].get_cloned_str("min_topup") ?? ""
-    std.num.max(if w.by_card(i) { w.info.stripe_min_topup } else { w.info.min_topup }, std.num.parse_i64(own.trim()) ?? 0)
+    let kind = w.way_part(i, "type")
+    let least = match kind { "stripe" => w.info.stripe_min_topup, "waffo" => w.info.waffo_min_topup, "waffo_pancake" => w.info.waffo_pancake_min_topup, _ => w.info.min_topup }
+    std.num.max(least, std.num.parse_i64(w.way_part(i, "min_topup").trim()) ?? 0)
 }
 
-/// Whether way `i` is Stripe, which has its own price and its own calls.
-pub fn Wallet.by_card(w: Wallet, i: u64) -> bool { i < w.info.pay_methods.len() && w.way_part(i, "type") == "stripe" }
+/// Every way to pay by its number: the common list, then Waffo's.
+pub fn Wallet.ways(w: Wallet) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..w.info.pay_methods.len() { out.push(i) }
+    if w.info.enable_waffo_topup { for i in 0..w.waffo_ways().len() { out.push(WAFFO_WAYS + i) } }
+    out
+}
 
-/// Whether balance can be bought here at all.
-pub fn Wallet.sells(w: Wallet) -> bool { w.info.enable_online_topup || w.info.enable_stripe_topup }
+pub fn Wallet.waffo_ways(w: Wallet) -> Vec<WaffoWay> { w.info.waffo_pay_methods.clone() ?? [] }
+
+/// The smallest amount that some way takes.
+pub fn Wallet.lowest(w: Wallet) -> i64 {
+    let out: Option<i64> = .None
+    for i in w.ways() {
+        let least = w.least(i)
+        if out is .Some(x) && x <= least { continue }
+        out = .Some(least)
+    }
+    out ?? w.info.min_topup
+}
+
+/// The calls about way `i`: `/api/user/pay`, `/api/user/stripe/amount` and so on.
+pub fn Wallet.door(w: Wallet, i: u64, act: str) -> str {
+    match w.way_part(i, "type") {
+        "stripe" => "/api/user/stripe/$act",
+        "waffo" => "/api/user/waffo/$act",
+        "waffo_pancake" => "/api/user/waffo-pancake/$act",
+        _ => "/api/user/$act",
+    }
+}
+
+/// Whether any amount of balance can be bought here. Creem has fixed products instead.
+pub fn Wallet.sells(w: Wallet) -> bool { w.info.enable_online_topup || w.info.enable_stripe_topup || w.info.enable_waffo_topup || w.info.enable_waffo_pancake_topup }
 
 pub fn Wallet.way_part(w: Wallet, i: u64, name: str) -> str {
+    if i >= WAFFO_WAYS {
+        let all = w.waffo_ways()
+        if name == "type" { return "waffo" }
+        if i - WAFFO_WAYS >= all.len() { return "" }
+        let one = all[i - WAFFO_WAYS]
+        return match name { "name" => one.name.clone(), "icon" => one.icon.clone(), _ => "" }
+    }
     if i >= w.info.pay_methods.len() { return "" }
     w.info.pay_methods[i].get_cloned_str(name) ?? ""
 }
@@ -498,6 +551,8 @@ pub enum Field {
     VendorIcon
     Option(u64)
     OptionCell(u64, u64)
+    GateFind
+    GatePart(u32)
     Group(GroupField)
 }
 
@@ -736,6 +791,18 @@ pub enum Msg {
     SubsReload
     /// Buys the open plan: 0 with balance, 1 by card, 2 on the shop page.
     BuyPlan(u32)
+    /// The payment settings: opens line `n` of the list (-1 for a new one), keeps the form, drops a line,
+    /// picks from a menu, takes the icon away, and switches to JSON.
+    GateEdit(i64)
+    GateKeep
+    GateDrop(u64)
+    GatePick(u64)
+    GateBare
+    GateJson
+    /// Makes a shop and a product in Waffo Pancake; `true` also without a return address.
+    PancakeMake(bool)
+    /// Makes a product in Waffo Pancake for the plan being edited.
+    MakePlanItem
     Redeem
     TopupPreset(i64)
     /// Opens the confirmation for this way to pay.
@@ -1147,6 +1214,7 @@ pub struct State {
     /// The open tab of the settings for sign-in services.
     pub option_tab: u32 = 0
     pub gp: GroupDesk = GroupDesk {}
+    pub gates: GateDesk = GateDesk {}
     /// Interface language, and its texts by their English wording (empty for English).
     pub lang: str = "en"
     pub texts: Map<str, str> = Map.new()
@@ -1297,6 +1365,9 @@ pub struct State {
     /// Lines of the open settings page, with the text of each as edited and as stored.
     pub option_items: Vec<Item> = []
     pub option_values: Vec<str> = []
+    /// When the compliance terms were accepted (seconds) and by which user id.
+    pub agreed_at: i64 = 0
+    pub agreed_by: str = "-"
     pub option_saved: Vec<str> = []
     /// Cells of the page's list, line by line.
     pub option_rows: Vec<Vec<str>> = []
@@ -1376,7 +1447,7 @@ pub fn State.open(init_state: str) -> State {
     let door = Door { email: if route == Route.Reset { (form.get("email") ?? "").clone() } else { "" }, token: (form.get("token") ?? "").clone(), answer, linking: form.get("linking") is .Some(_) }
     let rank_period: u32 = 1
     for i in 0..RANK_PERIODS.len() { if RANK_PERIODS[i].0 == (form.get("period") ?? "") { rank_period = i.to_u32() } }
-    State { route, door, square, paging: first_page(route, narrow), narrow, origin: (form.get("origin") ?? "").clone(), came_by: (form.get("aff") ?? "").clone(), lang: known_lang(form.get("lang") ?? "en"), rank_period, demo_still: form.get("still") is .Some(_) }
+    State { route, wallet: Wallet { history: (form.get("show_history") ?? "") == "true" }, door, square, paging: first_page(route, narrow), narrow, origin: (form.get("origin") ?? "").clone(), came_by: (form.get("aff") ?? "").clone(), lang: known_lang(form.get("lang") ?? "en"), rank_period, demo_still: form.get("still") is .Some(_) }
 }
 
 /// Logs show 100 lines a page, 20 on a phone, the admin lists 10 on a phone, and other lists 20.

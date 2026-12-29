@@ -12,7 +12,7 @@ const sign = (text, key) => createSign('sha256').update(text).sign(key, 'base64'
 const checks = (text, mark, key) => createVerify('sha256').update(text).verify(key, mark || '', 'base64');
 const seen = [], orders = {};
 const shops = [{ id: STORE, name: 'My shop', status: 'active', prodEnabled: true, onetimeProducts: [{ id: ITEM, name: 'Balance', status: 'active' }, { id: 'PROD_0000000000000000000009', name: 'Old', status: 'inactive' }] }];
-let twist = '', count = 0;
+let twist = '', count = 100;
 const post = async (path, body, headers) => {
   const r = await fetch(gateway + path, { method: 'POST', body, headers: { 'content-type': 'application/json', ...headers } });
   const text = await r.text(), mark = r.headers.get('x-signature');

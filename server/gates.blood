@@ -125,7 +125,7 @@ pub fn gate_quote(me: User, req: http.Request, pancake: bool) -> http.Response n
 pub fn is_gate(method: http.Method, path: str) -> bool {
     match "${method.name()} $path" {
         "POST /api/user/creem/pay" | "POST /api/user/waffo/pay" | "POST /api/user/waffo-pancake/pay" | "POST /api/subscription/creem/pay" | "POST /api/subscription/waffo-pancake/pay"
-        | "GET /api/option/waffo-pancake/catalog" | "POST /api/option/waffo-pancake/pair" | "POST /api/option/waffo-pancake/subscription-product"
+        | "GET /api/option/waffo-pancake/catalog" | "POST /api/option/waffo-pancake/catalog" | "POST /api/option/waffo-pancake/pair" | "POST /api/option/waffo-pancake/subscription-product"
         | "GET /api/option/waffo-pancake/subscription-product-options" => true,
         _ => false,
     }

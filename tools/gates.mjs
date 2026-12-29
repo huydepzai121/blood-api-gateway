@@ -23,7 +23,7 @@ const pay = (path, body) => call(alice, 'POST', `/api/user/${path}/pay`, body);
 await at('/twist');
 const unit = 500000;
 
-await set({ CreemApiKey: '', CreemProducts: '[]', WaffoEnabled: 'false', WaffoPancakeProductID: '' });
+await set({ CreemApiKey: '', CreemProducts: '[]', WaffoEnabled: 'false', WaffoSandbox: 'false', WaffoSandboxApiKey: '', WaffoSandboxPrivateKey: '', WaffoSandboxPublicCert: '', WaffoPancakeProductID: '' });
 await step('nothing is offered or heard before it is set up', async () => {
   const t = (await call(alice, 'GET', '/api/user/topup/info')).data;
   same([t.enable_creem_topup, t.enable_waffo_topup, t.enable_waffo_pancake_topup], [false, false, false]);
@@ -100,7 +100,7 @@ await step('Pancake: finding, making and saving a shop', async () => {
   const no = await call(root, 'GET', '/api/option/waffo-pancake/catalog?merchant_id=MER_no&private_key=' + encodeURIComponent(PRIVATE));
   same([no.message, no.data], ['error', 'Failed to fetch the catalog']);
   const list = await call(root, 'GET', '/api/option/waffo-pancake/catalog?merchant_id=MER_test_only&private_key=' + encodeURIComponent(PRIVATE));
-  same(list.data.stores[0].onetimeProducts.map((p) => p.name), ['Balance'], 'active products only');
+  same(['Balance', 'Old'].map((n) => list.data.stores[0].onetimeProducts.some((p) => p.name === n)), [true, false], 'active products only');
   const made = await call(root, 'POST', '/api/option/waffo-pancake/pair', { ...shop, return_url: 'https://gate.example/done' });
   same([made.message, made.data.store_name, made.data.product_name], ['success', 'new-api-store', 'new-api-charge-product'], JSON.stringify(made));
   await at('/twist?to=create-product');

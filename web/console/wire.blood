@@ -669,6 +669,31 @@ pub struct Monitor { pub name: str = "", pub group: str = "", pub uptime: f64 = 
 @derive(std.Json)
 pub struct UptimeReply { pub data: Vec<UptimeGroup> = [] }
 
+/// A fixed amount of balance sold through Creem.
+@derive(std.Json)
+pub struct CreemProduct {
+    pub name: str = ""
+    @std.Json(rename: "productId")
+    pub id: str = ""
+    pub price: f64 = 0.0
+    pub quota: i64 = 0
+    pub currency: str = "USD"
+}
+
+/// `$9.50`, or with a euro sign.
+pub fn CreemProduct.cost(p: CreemProduct) -> str { "${if p.currency == "EUR" { "€" } else { "$$" }}${std.text.fmt_f64_fixed(p.price, 2)}" }
+
+/// One of the ways to pay that Waffo offers.
+@derive(std.Json)
+pub struct WaffoWay {
+    pub name: str = ""
+    pub icon: str = ""
+    @std.Json(rename: "payMethodType")
+    pub kind: str = ""
+    @std.Json(rename: "payMethodName")
+    pub method: str = ""
+}
+
 @derive(std.Json)
 pub struct TopupInfo {
     pub enable_redemption: bool = false
@@ -678,6 +703,15 @@ pub struct TopupInfo {
     pub min_topup: i64 = 1
     pub enable_stripe_topup: bool = false
     pub stripe_min_topup: i64 = 1
+    pub enable_creem_topup: bool = false
+    /// JSON: a list of `CreemProduct`.
+    pub creem_products: str = ""
+    pub enable_waffo_topup: bool = false
+    pub waffo_min_topup: i64 = 1
+    pub waffo_pay_methods: Option<Vec<WaffoWay>> = .None
+    pub enable_waffo_pancake_topup: bool = false
+    pub waffo_pancake_min_topup: i64 = 1
+    pub topup_link: str = ""
     /// Each has a `name`, a `type`, maybe an `icon` and a smallest amount `min_topup`.
     pub pay_methods: Vec<std.Map<str, str>> = []
 }
@@ -703,6 +737,26 @@ pub struct OrdersReply { pub success: bool = false, pub message: str = "", pub d
 /// Payment calls say `success` or `error` in `message`; the price or the error text is in `data`.
 @derive(std.Json)
 pub struct PayReply { pub message: str = "", pub data: str = "" }
+
+/// Where Creem and both Waffos send the buyer, or what a new product in Waffo Pancake is called.
+@derive(std.Json)
+pub struct GatePage { pub checkout_url: str = "", pub payment_url: str = "", pub product_id: str = "", pub store_id: str = "" }
+
+@derive(std.Json)
+pub struct GatePageReply { pub data: GatePage = GatePage {} }
+
+/// A product in Waffo Pancake, and the shops with theirs.
+@derive(std.Json)
+pub struct ShopItem { pub id: str = "", pub name: str = "" }
+
+@derive(std.Json)
+pub struct Shop { pub id: str = "", pub name: str = "", @std.Json(rename: "onetimeProducts") pub items: Vec<ShopItem> = [] }
+
+@derive(std.Json)
+pub struct ShopData { pub stores: Vec<Shop> = [], pub products: Vec<ShopItem> = [] }
+
+@derive(std.Json)
+pub struct ShopReply { pub data: ShopData = ShopData {} }
 
 @derive(std.Json)
 pub struct PayLink { pub pay_link: str = "" }

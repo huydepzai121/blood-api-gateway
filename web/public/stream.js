@@ -287,6 +287,25 @@
     },
   };
 
+  // A picture stored in a setting as `data:image/…`, which the framework does not pass on. An image cannot run scripts.
+  const stored = (el) => { const pic = el.dataset.icon || ""; if (/^data:image\//i.test(pic) && el.src !== pic) el.src = pic; };
+  hooks.icon = { mounted: stored, updated: stored };
+
+  // A small picture from the computer, handed over as text.
+  hooks.picture = {
+    mounted(el, ctx) {
+      el.addEventListener("change", () => {
+        const file = el.files?.[0];
+        el.value = "";
+        if (!file) return;
+        if (file.size > 100 * 1024) return ctx.push("picture", "");
+        const reader = new FileReader();
+        reader.addEventListener("load", () => ctx.push("picture", String(reader.result)));
+        reader.readAsDataURL(file);
+      });
+    },
+  };
+
   hooks.pay = {
     onPort(_el, message) {
       const { url, data } = JSON.parse(message);
