@@ -80,6 +80,7 @@ pub enum Ask {
     Channels
     Logs
     Stat
+    Audit
     SaveKey(i64)
     MoreKeys(i64)
     KeyStatus(i64, i64)
@@ -168,7 +169,7 @@ pub struct Call {
 
 priv fn is_list(ask: Ask) -> bool {
     match ask {
-        .LinkModels | .Catalog | .HealthAll | .Ranks | .HealthOne | .Keys | .Channels | .Logs | .Stat | .Users | .Groups | .Codes | .Me | .Sessions | .Orders | .Quote(_) | .Usage | .Models | .Vendors | .Options | .Uptime | .PageText => true,
+        .LinkModels | .Catalog | .HealthAll | .Ranks | .HealthOne | .Keys | .Channels | .Logs | .Audit | .Stat | .Users | .Groups | .Codes | .Me | .Sessions | .Orders | .Quote(_) | .Usage | .Models | .Vendors | .Options | .Uptime | .PageText => true,
         _ => false,
     }
 }
@@ -558,6 +559,11 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
             let base = if s.is_admin() && !s.log.mine { "/api/log" } else { "/api/log/self" }
             send(mut s, .Logs, "GET", "$base/?$page&$query", "", mut cmds)
             send(mut s, .Stat, "GET", "$base/stat?$query", "", mut cmds)
+        }
+        .Audit => {
+            s.loading = true
+            let base = if s.is_admin() && !s.audit.mine { "/api/audit/" } else { "/api/audit/self" }
+            send(mut s, .Audit, "GET", "$base?$page${s.audit.query()}", "", mut cmds)
         }
         .Users => {
             s.loading = true
@@ -1003,6 +1009,11 @@ pub fn State.field_text(s: State, field: Field) -> str {
         .LogUser => s.log.user.clone(),
         .LogChannel => s.log.channel.clone(),
         .LogRequest => s.log.request.clone(),
+        .AuditToken => s.audit.token.clone(),
+        .AuditRequest => s.audit.request.clone(),
+        .AuditUser => s.audit.user.clone(),
+        .DatesFrom => s.dates_from.clone(),
+        .DatesUntil => s.dates_until.clone(),
         .FilterUser => s.user_word.clone(),
         .UserName => s.user_form.name.clone(),
         .UserShown => s.user_form.shown.clone(),
@@ -1214,6 +1225,20 @@ priv fn typed(mut s: State, field: Field, move text: str, mut cmds: web.Cmds<Msg
         .LogUser => s.log.user = text,
         .LogChannel => s.log.channel = text,
         .LogRequest => s.log.request = text,
+        .AuditToken => {
+            s.audit.token = text
+            cmds.timeout(TIMER_SEARCH, 350)
+        }
+        .AuditRequest => {
+            s.audit.request = text
+            cmds.timeout(TIMER_SEARCH, 350)
+        }
+        .AuditUser => {
+            s.audit.user = text
+            cmds.timeout(TIMER_SEARCH, 350)
+        }
+        .DatesFrom => s.dates_from = text,
+        .DatesUntil => s.dates_until = text,
         .FilterUser => {
             s.user_word = text
             cmds.timeout(TIMER_SEARCH, 350)
@@ -1889,6 +1914,10 @@ priv fn menu_selector(m: Menu, s_mobile: bool) -> str {
         .ChannelStatus => "#menu-channel-status",
         .ChannelSort => "#menu-sort",
         .LogType => "#menu-log-type",
+        .AuditResult => "#menu-audit-result",
+        .AuditCategory => "#menu-audit-category",
+        .Dates => "#menu-dates",
+        .Columns => "#menu-columns",
         .UserRow(id) => "#menu-user-$id",
         .UserStatus => "#menu-user-status",
         .UserRole => "#menu-user-role",
@@ -1940,6 +1969,27 @@ priv fn load_orders(mut s: State, mut cmds: web.Cmds<Msg>) {
     let base = if s.is_admin() { "/api/user/topup" } else { "/api/user/topup/self" }
     let word = web.percent_encode(s.wallet.word.trim())
     send(mut s, .Orders, "GET", "$base?p=${s.wallet.page}&page_size=${s.wallet.size}&keyword=$word", "", mut cmds)
+}
+
+/// A moment as a date field writes it, "" for 0.
+priv fn date_field(s: State, at: i64) -> str { if at == 0 { "" } else { clock_text(s, at, "%Y-%m-%dT%H:%M:%S") } }
+
+/// Takes a chosen time range. The audit log follows at once, the usage log when "Search" is clicked.
+priv fn use_range(mut s: State, range: (i64, i64), mut cmds: web.Cmds<Msg>) {
+    s.menu = .None
+    if s.route == Route.Audit {
+        s.audit.from = range.0
+        s.audit.until = range.1
+        if s.audit.from > 0 && s.audit.until > 0 && s.audit.from > s.audit.until {
+            toast(mut s, false, "End time must be after start time", mut cmds)
+            return
+        }
+        reload_first(mut s, mut cmds)
+    } else if range.0 > 0 && range.1 > 0 {
+        s.log.from = range.0
+        s.log.until = range.1
+        s.log.chosen = true
+    }
 }
 
 /// Back to the first page of the list, with whatever filter changed.
@@ -2061,6 +2111,11 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                 s.menu = m
                 s.anchor = Anchor {}
                 cmds.measure(MEASURE_ID, menu_selector(m, s.mobile))
+                if m == Menu.Dates {
+                    let (from, until) = if s.route == Route.Audit { (s.audit.from, s.audit.until) } else { (s.log.from, s.log.until) }
+                    s.dates_from = date_field(s, from)
+                    s.dates_until = date_field(s, until)
+                }
                 if m == Menu.Bell {
                     s.seen = s.news()
                     cmds.storage_set(SEEN_KEY, s.seen)
@@ -2463,7 +2518,7 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             if s.busy { return false }
             s.busy = true
             match s.dialog {
-                .CcSwitch | .HumanCheck => {},
+                .CcSwitch | .HumanCheck | .AuditEntry(_) | .AuditFilters => {},
                 .ClearChat => {
                     s.play.log.clear()
                     s.play.editing = 0
@@ -2511,6 +2566,66 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             s.log.mine = on
             reload_first(mut s, mut cmds)
         }
+        .AuditMine(on) => {
+            s.audit = AuditBook { mine: on }
+            reload_first(mut s, mut cmds)
+        }
+        .AuditExpand => s.audit.expanded = !s.audit.expanded,
+        .AuditSearch => {
+            cmds.prevent_default()
+            if s.dialog == Dialog.AuditFilters { s.dialog = .None }
+            reload_first(mut s, mut cmds)
+        }
+        .AuditReset => {
+            if s.dialog == Dialog.AuditFilters { s.dialog = .None }
+            s.audit = AuditBook { mine: s.audit.mine, expanded: s.audit.expanded }
+            reload_first(mut s, mut cmds)
+        }
+        .PickAuditResult(n) => {
+            s.audit.result = n
+            reload_first(mut s, mut cmds)
+        }
+        .PickAuditCategory(n) => {
+            s.audit.category = n
+            reload_first(mut s, mut cmds)
+        }
+        .AuditCopy(n) => if s.dialog is .AuditEntry(i) && i < s.audit.rows.len() {
+            let e = s.audit.rows[i]
+            let text = match n {
+                0 => e.user_agent.clone(),
+                1 => e.route.clone(),
+                2 => e.request_id.clone(),
+                3 => e.token_ref.clone(),
+                _ => {
+                    let a = s.audit_story(e)
+                    let list = if n >= 100 { a.facts.clone() } else { a.steps.clone() }
+                    let at = if n >= 100 { n - 100 } else { n - 10 }
+                    if at < list.len() { list[at].value.clone() } else { "" }
+                },
+            }
+            cmds.clipboard_write(text)
+            s.copied = 7000 + n.to_i64()
+            cmds.timeout(TIMER_COPIED, 2000)
+            toast(mut s, true, "Copied to clipboard", mut cmds)
+        },
+        .DatesGo => {
+            cmds.prevent_default()
+            let range = (s.moment(s.dates_from), s.moment(s.dates_until))
+            use_range(mut s, range, mut cmds)
+        }
+        .DatesPreset(n) => {
+            let range = s.preset_range(n)
+            use_range(mut s, range, mut cmds)
+        }
+        .FlipColumn(i) => {
+            let names = s.column_names()
+            if i >= names.len() { return false }
+            let name = "${s.column_page()}.${names[i]}"
+            let left: Vec<str> = []
+            for one in s.columns_off { if one != name { left.push(one.clone()) } }
+            if left.len() == s.columns_off.len() { left.push(name) }
+            s.columns_off = left
+        }
         .PickLogType(n) => {
             s.log.kind = n
             reload_first(mut s, mut cmds)
@@ -2521,7 +2636,7 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
         }
         .LogSearch => {
             cmds.prevent_default()
-            s.log.until = s.now + 3600
+            if !s.log.chosen { s.log.until = s.now + 3600 }
             reload_first(mut s, mut cmds)
         }
         .LogReset => {
@@ -3296,6 +3411,17 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
                 s.paging.total = page.total
                 s.logs = page.items.clone()
             } else {
+                toast(mut s, false, got.message, mut cmds)
+            }
+        }
+        .Audit => {
+            s.loading = false
+            let got = std.json.decode<AuditPageReply>(body) ?? AuditPageReply { message: r.message.clone() }
+            if got.data is .Some(page) {
+                s.paging.total = page.total
+                s.audit.rows = page.items.clone()
+            } else {
+                s.audit.rows = []
                 toast(mut s, false, got.message, mut cmds)
             }
         }

@@ -14,7 +14,18 @@ priv fn missing(route: str) -> http.Response {
 /// `text` as a positive id, or 0.
 priv fn id_of(text: str) -> i64 { std.num.max(std.num.parse_i64(text) ?? 0, 0) }
 
+/// Answers a request and notes it in the audit log where it belongs there.
 pub fn answer(req: http.Request, path: str, web_dir: str, started: i64, rid: str) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs }
+    fails { sql.Error }
+{
+    let watch = Audit.of(req, path)
+    let reply = respond(req, path, web_dir, started, rid)?
+    if move watch is .Some(a) { a.end(reply, rid)? }
+    reply
+}
+
+priv fn respond(req: http.Request, path: str, web_dir: str, started: i64, rid: str) -> http.Response
     needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs }
     fails { sql.Error }
 {
@@ -65,6 +76,8 @@ pub fn answer(req: http.Request, path: str, web_dir: str, started: i64, rid: str
     }
     let .Some(user) = current_user(req) else { return unauthorized("Unauthorized, invalid access token") }
     match route {
+        "GET /api/audit/self" => return list_audit(query, user, true)?,
+        "GET /api/audit" => return if user.role >= ROLE_ADMIN { list_audit(query, user, false)? } else { forbidden() },
         "GET /api/user/checkin" => return checkin_status(user, query)?,
         "POST /api/user/checkin" => return check_in(user)?,
         "GET /api/user/self" => return ok_data(user.json()),

@@ -127,6 +127,9 @@ pub struct Errand {
     sale: StripeSale = StripeSale {},
     /// A request that waits for Turnstile.
     held: Option<http.Request> = .None,
+    /// For the audit log.
+    ip: str = "",
+    rid: str = "",
 }
 
 pub enum ErrandStep { Token, Account, Price, Checkout, Expire, Person }
@@ -165,7 +168,7 @@ pub fn plan_oauth(req: http.Request, slug: str, rid: str) -> Planned needs { sql
     let .Some(call) = token_call(p, code, req.header("Host") ?? "") else { return .Refuse(refuse("Failed to get token from ${p.name}, please check settings")) }
     let errand = Errand {
         step: .Token, slug: slug.clone(), user_id: flow.user_id, session: flow.session_hash, aff: flow.aff, lang: mail_lang(req),
-        agent: req.header("User-Agent") ?? "",
+        agent: req.header("User-Agent") ?? "", ip: caller_ip(req), rid: rid.clone(),
     }
     .Send { flight: Flight.for_errand(errand, rid), upstream: call }
 }
@@ -234,7 +237,13 @@ pub fn Errand.go_on(mut e: Errand, status: u16, reply: str) -> Next needs { sql.
     if p.slug == "linuxdo" && who.trust < setting_int("LinuxDOMinimumTrustLevel") {
         return .Done(refuse("Linux DO trust level does not meet the minimum required by administrator"))
     }
-    .Done(if e.user_id > 0 { link(e, p, who)? } else { enter(e, p, who)? })
+    if e.user_id > 0 {
+        let reply = link(e, p, who)?
+        let linked = std.text.from_utf8_lossy(reply.body.as_bytes()).contains("\"success\":true")
+        if User.find(e.user_id) is .Some(u) { note_link(u, p.slug, linked, e.ip, e.agent, e.rid)? }
+        return .Done(reply)
+    }
+    .Done(enter(e, p, who)?)
 }
 
 // ── The account behind the token ─────────────────────────────────────────────
@@ -321,5 +330,7 @@ priv fn enter(e: Errand, p: Provider, who: Person) -> http.Response needs { sql.
     }
     let .Some(user) = User.find(id) else { return refuse("User has been deleted") }
     if user.status != 1 { return refuse("User has been banned") }
-    let_in(user, "oauth", e.agent)?
+    let reply = let_in(user, "oauth", e.agent)?
+    if std.text.from_utf8_lossy(reply.body.as_bytes()).contains("\"access_token\"") { note_entry(user.id, user.username, user.role, "oauth:${p.slug}", "/api/oauth/:provider", "GET", e.ip, e.agent, e.rid)? }
+    reply
 }

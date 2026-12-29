@@ -24,7 +24,7 @@ pub fn plan_guarded(move req: http.Request, path: str, rid: str) -> Planned need
     let base = option_value("kept.turnstile_url", "")
     let home = if base.is_empty() { "https://challenges.cloudflare.com" } else { base }
     let call = form_call("$home/turnstile/v0/siteverify", form_text([("secret", secret), ("response", token)]), []) ?? return .Refuse(refuse(NOT_PROVEN))
-    .Send { flight: Flight.for_errand(Errand { step: .Person, slug: path.clone(), held: .Some(move req) }, rid), upstream: call }
+    .Send { flight: Flight.for_errand(Errand { step: .Person, slug: path.clone(), held: .Some(move req), rid: rid.clone() }, rid), upstream: call }
 }
 
 @derive(std.Json)
@@ -38,7 +38,8 @@ pub fn person_step(mut e: Errand, status: u16, reply: str) -> http.Response need
     if !proven { return refuse(NOT_PROVEN) }
     let query = std.text.from_utf8_lossy(req.query())
     let clean = if e.slug.ends_with("/") { e.slug[0..e.slug.len() - 1].clone() } else { e.slug.clone() }
-    match clean {
+    let watch = Audit.of(req, e.slug)
+    let answered = match clean {
         "/api/verification" => send_sign_up_code(req, query)?,
         "/api/reset_password" => send_reset_link(req, query)?,
         "/api/user/login" => sign_in(req)?,
@@ -49,4 +50,6 @@ pub fn person_step(mut e: Errand, status: u16, reply: str) -> http.Response need
         },
         _ => refuse(NOT_PROVEN),
     }
+    if move watch is .Some(a) { a.end(answered, e.rid)? }
+    answered
 }
