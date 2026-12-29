@@ -714,7 +714,7 @@ pub fn Channel.clone_row(c: Channel) -> Channel {
         models: c.models.clone(), grp: c.grp.clone(), used_quota: c.used_quota, model_mapping: c.model_mapping.clone(),
         priority: c.priority, auto_ban: c.auto_ban, tag: c.tag.clone(), remark: c.remark.clone(),
         test_model: c.test_model.clone(), openai_organization: c.openai_organization.clone(),
-        balance: c.balance, balance_updated_time: c.balance_updated_time, balance_error: c.balance_error.clone(),
+        balance: c.balance, balance_updated_time: c.balance_updated_time, balance_error: c.balance_error.clone(), plugin: c.plugin.clone(),
     }
 }
 

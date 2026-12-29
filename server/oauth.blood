@@ -138,6 +138,8 @@ pub struct Errand {
     /// An order for a picture or a video.
     drawing: Option<DrawOrder> = .None,
     clip: Option<ClipOrder> = .None,
+    /// An order that a plugin runs.
+    gear: Option<GearOrder> = .None,
     /// A checkout page of Creem or Waffo, or a question to Waffo.
     gate: Option<GateCall> = .None,
     /// A call to io.net.
@@ -146,7 +148,7 @@ pub struct Errand {
     mark: str = "",
 }
 
-pub enum ErrandStep { Token, Account, Price, Checkout, Expire, Person, Models, Balance, Drawing, Video, Gate, Rig }
+pub enum ErrandStep { Token, Account, Price, Checkout, Expire, Person, Models, Balance, Drawing, Video, Gear, Gate, Rig }
 
 /// What an errand does with a reply: another call, or the console's answer.
 pub enum Next {
@@ -232,7 +234,7 @@ priv struct TokenReply { access_token: str = "" }
 pub fn Errand.go_on(mut e: Errand, status: u16, reply: str) -> Next needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     if e.step is .Person { return .Done(person_step(mut e, status, reply)?) }
     if e.step is .Models || e.step is .Balance { return upstream_step(mut e, status, reply)? }
-    if e.step is .Drawing || e.step is .Video { return order_step(mut e, status, reply)? }
+    if e.step is .Drawing || e.step is .Video || e.step is .Gear { return order_step(mut e, status, reply)? }
     if e.step is .Rig { return rig_step(mut e, status, reply)? }
     if e.step is .Gate {
         let mark = e.mark.clone()
@@ -275,6 +277,13 @@ priv fn order_step(mut e: Errand, status: u16, reply: str) -> Next needs { sql.D
         let .Some(o) = move kept else { return .Done(refuse(lost)) }
         return .Done(o.end(status, reply)?)
     }
+    if e.step is .Gear {
+        let kept = std.mem.replace(mut e.gear, .None)
+        let .Some(o) = move kept else { return .Done(refuse(lost)) }
+        let next = o.go_on(status, reply)?
+        if next is .Call(_) { e.gear = .Some(move o) }
+        return next
+    }
     let kept = std.mem.replace(mut e.clip, .None)
     let .Some(o) = move kept else { return .Done(refuse(lost)) }
     let next = o.go_on(status, reply)?
@@ -286,6 +295,7 @@ priv fn order_step(mut e: Errand, status: u16, reply: str) -> Next needs { sql.D
 pub fn Errand.give_up(e: Errand) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     if e.drawing is .Some(o) { o.drop_hold()? }
     if e.clip is .Some(o) { o.drop_hold()? }
+    if e.gear is .Some(o) { o.drop_hold()? }
 }
 
 // ── The account behind the token ─────────────────────────────────────────────

@@ -20,6 +20,7 @@ pub fn main() -> u8 {
             let everywhere = (std.os.env("LISTEN_ALL") ?? "") == "1"
             provide { sql.sqlite.Open(db, .{}) } {
                 create_schema()?
+                keep_builtins(std.os.env("PLUGINS_DIR") ?? "plugins")?
                 // A stand-in for GitHub, Discord and Linux DO, and one for Stripe, while testing.
                 set_option("kept.oauth_stand_in", std.os.env("OAUTH_STAND_IN") ?? "")?
                 set_option("kept.stripe_url", std.os.env("STRIPE_URL") ?? "")?

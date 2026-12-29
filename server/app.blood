@@ -136,11 +136,13 @@ priv fn plan_order(req: http.Request, path: str, rid: str) -> Option<Planned> ne
         if get && rest.starts_with("image/") { return .Some(plan_picture(percent_plain(rest[6..rest.len()]), rid)?) }
         return .Some(plan_drawing(req, rest, sent, rid)?)
     }
+    if plan_native(req, path, rid)? is .Some(plan) { return .Some(plan) }
     if !path.starts_with("/v1/") { return .None }
     let parts = path.split("/")
     if get && parts.len() == 5 && parts[2] == "videos" && parts[4] == "content" { return .Some(plan_result(req, percent_plain(parts[3]), "", rid)?) }
     if get && parts.len() == 7 && parts[2] == "tasks" && parts[4] == "artifacts" && parts[6] == "content" { return .Some(plan_result(req, percent_plain(parts[3]), parts[5], rid)?) }
     if !(req.method() is .Post) { return .None }
+    if path == "/v1/videos" || path == "/v1/video/generations" { if plan_gear_video(req, path, rid)? is .Some(plan) { return .Some(plan) } }
     if path == "/v1/videos" || path == "/v1/video/generations" { return .Some(plan_clip(req, path, "", rid)?) }
     if parts.len() == 5 && parts[2] == "videos" && parts[4] == "remix" { return .Some(plan_clip(req, path, percent_plain(parts[3]), rid)?) }
     .None

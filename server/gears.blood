@@ -1,0 +1,1022 @@
+/// Tasks that a plugin runs: it reads the order, says which call to make and what the replies mean. The gateway keeps the
+/// money, picks the channel, makes the calls and answers for the task. The names of the hooks are those of New API.
+namespace server
+
+/// A request as plugins see it, all values in JSON.
+pub struct Sight { path: str, method: str, params: str, query: str, headers: str, body: str }
+
+/// A task on its way to a channel.
+pub struct GearOrder {
+    gear: Gear,
+    /// The plugin's own route that was called, in JSON, or "" for the gateway's addresses.
+    route: str,
+    sight: Sight,
+    /// What the plugin made of the order.
+    request: str, action: str, origins: str,
+    user_id: i64, token_id: i64, grp: str, model: str, path: str, rid: str, task_id: str,
+    price: f64, factor: f64, special: Option<f64>, ratios: Vec<(str, f64)>, quota: i64, hold: Hold,
+    body: Vec<u8>, kind: str,
+    channel: Channel, upstream_model: str,
+    rest: Vec<Channel> = [], tries: i64 = 0, retry_on: str = "",
+}
+
+/// The most of a plugin's own data that is kept.
+priv const MOST_KEPT: u64 = 1_048_576
+priv const UNREADABLE: str = "plugin returned an invalid route result"
+
+// ── JSON by hand ─────────────────────────────────────────────────────────────
+
+/// The value with another in place of `from` in the fields that hold the id of a task.
+priv fn swap_ids(c: std.json.Cursor, from: str, to: str, mut out: str) fails { std.json.Bad } {
+    let walk = c
+    match c.kind()? {
+        .Object => {
+            out.push("{")
+            let first = true
+            while walk.next_field()? is .Some(f) {
+                if !first { out.push(",") }
+                first = false
+                let key = f.key_str()?
+                out.push("${jstr(key)}:")
+                let hit = false
+                if key == "id" || key == "task_id" || key == "taskId" { if f.value.kind()? is .Str { hit = f.value.as_str()? == from } }
+                if hit { out.push(jstr(to)) } else { swap_ids(f.value, from, to, mut out)? }
+            }
+            out.push("}")
+        }
+        .Array => {
+            out.push("[")
+            let first = true
+            while walk.next_elem()? is .Some(v) {
+                if !first { out.push(",") }
+                first = false
+                swap_ids(v, from, to, mut out)?
+            }
+            out.push("]")
+        }
+        _ => out.push(std.text.from_utf8_lossy(c.raw()?)),
+    }
+}
+
+/// The file a plugin means by `request_file:field#1`.
+priv fn part_of(parts: [FormPart], ref: str) -> Option<u64> {
+    let head = "request_file:"
+    if !ref.starts_with(head) { return .None }
+    let name = ref[head.len()..ref.len()].clone()
+    let index: i64 = 0
+    let cut = name.split("#")
+    if cut.len() == 2 { index = std.num.parse_i64(cut[1]) ?? 0; name = cut[0].clone() }
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if !p.is_file || p.name != name { continue }
+        if index == 0 { return .Some(i) }
+        index -= 1
+    }
+    .None
+}
+
+/// Copies a body and puts files in the place of `{"__fileRef": …}`; answers with what is wrong, or "".
+priv fn fill_files(c: std.json.Cursor, parts: [FormPart], body: [u8], mut out: str) -> str fails { std.json.Bad } {
+    let walk = c
+    match c.kind()? {
+        .Object => {
+            if c.opt_field("__fileRef")? is .Some(r) {
+                let ref = r.as_str() ?? ""
+                let .Some(i) = part_of(parts, ref) else { return "unknown file reference ${jstr(ref)}" }
+                let bytes = body[parts[i].from..parts[i].to]
+                let most = c.i64_or("maxBytes", 67_108_864)?
+                if bytes.len().to_i64() > most { return "file ${jstr(ref)} exceeds the $most byte limit" }
+                let load = std.enc.base64_str(bytes, .Standard)
+                match c.str_or("encoding", "")? {
+                    "base64" => out.push(jstr(load)),
+                    "dataUrl" => {
+                        let kind = c.str_or("mimeType", "")?
+                        out.push(jstr("data:${if kind.is_empty() { parts[i].kind.clone() } else { kind }};base64,$load"))
+                    }
+                    _ => return "file placeholder encoding must be \"base64\" or \"dataUrl\"",
+                }
+                return ""
+            }
+            out.push("{")
+            let first = true
+            while walk.next_field()? is .Some(f) {
+                if !first { out.push(",") }
+                first = false
+                out.push("${jstr(f.key_str()?)}:")
+                let why = fill_files(f.value, parts, body, mut out)?
+                if !why.is_empty() { return why }
+            }
+            out.push("}")
+        }
+        .Array => {
+            out.push("[")
+            let first = true
+            while walk.next_elem()? is .Some(v) {
+                if !first { out.push(",") }
+                first = false
+                let why = fill_files(v, parts, body, mut out)?
+                if !why.is_empty() { return why }
+            }
+            out.push("]")
+        }
+        _ => out.push(std.text.from_utf8_lossy(c.raw()?)),
+    }
+    ""
+}
+
+priv fn swapped(raw: str, from: str, to: str) -> str {
+    if raw.is_empty() { return "null" }
+    if from.is_empty() || from == to { return raw.clone() }
+    let out = ""
+    let done = try swap_ids(std.json.Cursor.new(std.bytes.of_str(raw)), from, to, mut out)
+    if done.is_ok() { out } else { "null" }
+}
+
+/// `body` when it is JSON, else as a JSON string.
+priv fn as_json(body: str) -> str {
+    let c = std.json.Cursor.new(std.bytes.of_str(body))
+    let whole = c
+    if (try whole.skip_value()).is_ok() { if body[whole.offset()..body.len()].trim().is_empty() { return body.clone() } }
+    jstr(body)
+}
+
+/// Where a text stands in a list, or the length of the list.
+priv fn place_in(list: [str], name: str) -> u64 {
+    for i in 0..list.len() { if list[i] == name { return i } }
+    list.len()
+}
+
+/// Pairs of a query or a form, each name with the list of its values.
+priv fn lists_json(text: str) -> str {
+    let names: Vec<str> = []
+    let values: Vec<Vec<str>> = []
+    for one in text.split("&") {
+        if one.is_empty() { continue }
+        let one = one.replace("+", " ")
+        let cut = (try one.find("=")).ok() ?? one.len()
+        let name = percent_plain(one[0..cut].clone())
+        let value = if cut < one.len() { percent_plain(one[cut + 1..one.len()].clone()) } else { "" }
+        let at = place_in(names, name)
+        if at == names.len() { names.push(name); values.push([]) }
+        values[at].push(jstr(value))
+    }
+    let out: Vec<str> = []
+    for i in 0..names.len() { let n = names[i]; out.push("${jstr(n)}:${jlist(values[i])}") }
+    "{${std.text.join(out, ",")}}"
+}
+
+// ── The order ────────────────────────────────────────────────────────────────
+
+/// Headers of a caller that plugins may read.
+priv const SEEN_HEADERS: [str; 7] = ["Content-Type", "Accept", "X-DashScope-Async", "X-DashScope-Sse", "X-DashScope-WorkSpace", "X-DashScope-DataInspection", "X-DashScope-OssResourceResolve"]
+
+/// What a plugin sees of a request; the error is a status and what is wrong.
+priv fn Sight.of(req: http.Request, path: str, params: str) -> Result<Sight, (u16, str)> {
+    let kind = (req.header("Content-Type") ?? "").trim().clone()
+    let small = (kind.split(";")[0]).trim().lower()
+    let bytes = req.body_bytes()
+    let body = "{\"kind\":\"none\"}"
+    if bytes.len() > 0 || small.starts_with("multipart/") {
+        if small == "multipart/form-data" {
+            let .Some(parts) = form_parts(bytes, kind) else { return .Err((400, "invalid multipart request body")) }
+            let names: Vec<str> = []
+            let values: Vec<Vec<str>> = []
+            let files: Vec<str> = []
+            for p in parts {
+                if p.is_file {
+                    let index: u64 = 0
+                    for f in files { if f.contains("\"field\":${jstr(p.name)},") { index += 1 } }
+                    let ref = "request_file:${p.name}${if index == 0 { "" } else { "#$index" }}"
+                    files.push("{\"ref\":${jstr(ref)},\"field\":${jstr(p.name)},\"filename\":${jstr(p.filename)},\"mimeType\":${jstr(p.kind)},\"size\":${p.to - p.from}}")
+                    continue
+                }
+                let at = place_in(names, p.name)
+                if at == names.len() { names.push(p.name.clone()); values.push([]) }
+                values[at].push(jstr(std.text.from_utf8_lossy(bytes[p.from..p.to])))
+            }
+            let fields: Vec<str> = []
+            for i in 0..names.len() { let n = names[i]; fields.push("${jstr(n)}:${jlist(values[i])}") }
+            body = "{\"kind\":\"multipart\",\"fields\":{${std.text.join(fields, ",")}},\"files\":${jlist(files)}}"
+        } else if small == "application/x-www-form-urlencoded" {
+            body = "{\"kind\":\"form\",\"fields\":${lists_json(std.text.from_utf8_lossy(bytes))}}"
+        } else if small.is_empty() || small == "application/json" || small.ends_with("+json") {
+            let text = std.text.from_utf8_lossy(bytes)
+            if as_json(text) != text { return .Err((400, "invalid JSON request body")) }
+            body = "{\"kind\":\"json\",\"value\":$text}"
+        } else { return .Err((415, "unsupported request content type ${jstr(small)}")) }
+    }
+    let headers: Vec<str> = []
+    for name in SEEN_HEADERS {
+        let v = req.header(name) ?? ""
+        if !v.is_empty() || name == "Content-Type" || name == "Accept" { headers.push("${jstr(name)}:${jstr(v)}") }
+    }
+    .Ok(Sight { path: path.clone(), method: req.method().name().clone(), params: params.clone(), query: lists_json(std.text.from_utf8_lossy(req.query())), headers: "{${std.text.join(headers, ",")}}", body })
+}
+
+/// The request as the first argument of a hook, with `more` fields.
+priv fn Sight.json(s: Sight, more: str) -> str {
+    "{\"path\":${jstr(s.path)},\"method\":\"${s.method}\",\"params\":${s.params},\"query\":${s.query},\"requestHeaders\":${s.headers},\"body\":${s.body}$more}"
+}
+
+/// What hooks need to call the provider of a channel.
+priv fn Channel.keys_json(c: Channel) -> str {
+    let key = c.key.trim()
+    let shown = if c.kind == 60 { "Bearer $key" } else { key.clone() }
+    "\"config\":{},\"channelOther\":\"\",\"upstream\":{\"kind\":\"${if c.kind == 60 { "new_api" } else { "vendor" }}\"},\"auth\":{\"authHeader\":${jstr(shown)}},\"authHeader\":${jstr(shown)},\"apiKey\":${jstr(key)}"
+}
+
+priv fn GearOrder.ctx(o: GearOrder, more: str) -> str {
+    let files = field_raw(o.sight.body, "files")
+    let origins = if o.origins.is_empty() { "" } else { ",\"originTasks\":${o.origins}" }
+    o.sight.json(",\"requestBody\":${o.request},\"files\":${if files == "null" { "[]" } else { files }},\"action\":${jstr(o.action)},\"originTaskId\":\"\"$origins,\"publicTaskId\":${jstr(o.task_id)},\"model\":${jstr(o.model)},\"upstreamModel\":${jstr(o.upstream_model)},\"baseUrl\":${jstr(o.channel.origin())},\"userSetting\":{},${o.channel.keys_json()}$more")
+}
+
+/// The host of an address with its port, for comparing.
+priv fn host_of(url: str) -> str {
+    let at = http.parse_url(url) ?? return ""
+    "${at.host.lower()}:${at.port}"
+}
+
+/// Why a plugin may not call `url` for the channel, or "".
+priv fn Gear.host_problem(g: Gear, url: str, base: str) -> str {
+    let want = host_of(url)
+    if want.is_empty() { return "plugin request URL must be absolute" }
+    if host_of(base).is_empty() { return "channel base URL is invalid" }
+    if want == host_of(base) { return "" }
+    let scheme = url.split("://")[0].clone()
+    for h in field_texts(g.meta, "allowedHosts") { if host_of("$scheme://${h.trim()}") == want { return "" } }
+    let rest = url[scheme.len() + 3..url.len()].clone()
+    let door = rest.split("/")[0].clone()
+    let shown = door.split("?")[0].clone()
+    "plugin request host ${jstr(shown)} is not allowed"
+}
+
+priv fn method_of(name: str, fallback: http.Method) -> Option<http.Method> {
+    match name.trim().upper() {
+        "" => .Some(fallback),
+        "GET" => .Some(.Get),
+        "POST" => .Some(.Post),
+        "PUT" => .Some(.Put),
+        "PATCH" => .Some(.Patch),
+        "DELETE" => .Some(.Delete),
+        "HEAD" => .Some(.Head),
+        _ => .None,
+    }
+}
+
+/// The call that a hook described as `{url, method, headers, body, bodyType, parts}`.
+priv fn Gear.call_of(g: Gear, plan: str, base: str, fallback: http.Method, body: [u8], kind: str) -> Result<http.ClientRequest, str> {
+    if !plan.starts_with("{") { return .Err("plugin must return a request descriptor") }
+    let url = field_text(plan, "url")
+    if url.trim().is_empty() { return .Err("plugin returned an empty submit URL") }
+    let why = g.host_problem(url, base)
+    if !why.is_empty() { return .Err(why) }
+    let .Some(way) = method_of(field_text(plan, "method"), fallback) else { return .Err("plugin returned an unsupported request method") }
+    let call = http.ClientRequest.new(way, url)
+    let headers = field_raw(plan, "headers")
+    if headers.starts_with("{") {
+        let walk = std.json.Cursor.new(std.bytes.of_str(headers))
+        while true {
+            let next = walk.next_field() ?? return .Err("plugin request headers are invalid")
+            let .Some(f) = next else { break }
+            let name = f.key_str() ?? ""
+            let v = f.value.as_str() ?? std.text.from_utf8_lossy(f.value.raw() ?? b"")
+            if (try call.headers.set(name, v)).is_err() { return .Err("plugin request headers are invalid") }
+        }
+    }
+    let parts: Vec<FormPart> = if kind.starts_with("multipart/form-data") { form_parts(body, kind) ?? [] } else { [] }
+    if field_text(plan, "bodyType") == "multipart" {
+        let mark = "----newapi${digest(plan)[0..24]}"
+        let out: Vec<u8> = []
+        for one in field_items(plan, "parts") {
+            let name = field_text(one, "name").replace("\"", "%22").replace("\r", "").replace("\n", "")
+            let ref = field_text(one, "fileRef")
+            out.append_cloned(std.bytes.of_str("--$mark\r\nContent-Disposition: form-data; name=\"$name\""))
+            if ref.is_empty() {
+                let raw = field_raw(one, "value")
+                let v = if raw.starts_with("\"") { field_text(one, "value") } else { raw }
+                out.append_cloned(std.bytes.of_str("\r\n\r\n$v\r\n"))
+                continue
+            }
+            let .Some(i) = part_of(parts, ref) else { return .Err("unknown file reference ${jstr(ref)}") }
+            let given = field_text(one, "filename")
+            let shown = (if given.is_empty() { parts[i].filename.clone() } else { given }).replace("\"", "%22").replace("\r", "").replace("\n", "")
+            out.append_cloned(std.bytes.of_str("; filename=\"$shown\"\r\nContent-Type: ${parts[i].kind}\r\n\r\n"))
+            for b in body[parts[i].from..parts[i].to] { out.push(b) }
+            out.append_cloned(b"\r\n")
+        }
+        out.append_cloned(std.bytes.of_str("--$mark--\r\n"))
+        let sent = call.with_bytes_body(out)
+        return match try sent.with_header("Content-Type", "multipart/form-data; boundary=$mark") { .Ok(c) => .Ok(c), .Err(_) => .Err("plugin request headers are invalid") }
+    }
+    let raw = field_raw(plan, "body")
+    if raw == "null" { return .Ok(call) }
+    let text = ""
+    if raw.starts_with("\"") { text = field_text(plan, "body") } else if raw.contains("\"__fileRef\":") {
+        let wrong = fill_files(std.json.Cursor.new(std.bytes.of_str(raw)), parts, body, mut text) ?? "plugin request body is invalid"
+        if !wrong.is_empty() { return .Err(wrong) }
+    } else { text = raw }
+    .Ok(call.with_bytes_body(std.bytes.of_str(text).clone()))
+}
+
+priv const CALL_TIMES: http.ClientTimeout = http.ClientTimeout { connect_ms: 10_000, headers_ms: 120_000, total_ms: 300_000, idle_ms: 120_000 }
+
+/// Has the plugin write the call that hands the task to the channel.
+priv fn GearOrder.build(mut o: GearOrder, mut p: js.Plugin) -> Result<http.ClientRequest, str> needs { sql.Db } {
+    let plan = match try p.call("buildSubmitRequest", [o.ctx("")]) { .Ok(t) => t, .Err(e) => return .Err(e.message.clone()) }
+    let how = field_text(plan, "responseType")
+    if how == "sse" { return .Err("this gateway does not read submissions that answer with a stream") }
+    if !field_text(plan, "action").is_empty() { o.action = field_text(plan, "action") }
+    if !field_text(plan, "rewriteModel").is_empty() { o.upstream_model = field_text(plan, "rewriteModel") }
+    match o.gear.call_of(plan, o.channel.origin(), .Post, o.body, o.kind) { .Ok(c) => .Ok(c.with_timeout(CALL_TIMES)), .Err(why) => .Err(why) }
+}
+
+/// The largest value a fact about a task may have.
+priv fn most_of(name: str) -> f64 {
+    match name.lower().replace("_", "").replace("-", "") {
+        "n" | "count" | "imagecount" | "samplecount" | "batchcount" | "numimages" => 128.0,
+        _ => 3600.0,
+    }
+}
+
+/// The facts a plugin gives about the size of a task: each positive number multiplies the price.
+priv fn Gear.facts(g: Gear, model: str, raw: str) -> Result<Vec<(str, f64)>, str> {
+    let out: Vec<(str, f64)> = []
+    if !raw.starts_with("{") { return .Ok(out) }
+    let schema = field_raw(g.meta, "usageSchema")
+    let mark = model.lower()
+    for one in field_items(g.meta, "usageProfiles") {
+        for m in field_texts(one, "models") { if m.lower() == mark && field_raw(one, "usageSchema") != "null" { schema = field_raw(one, "usageSchema") } }
+    }
+    let walk = std.json.Cursor.new(std.bytes.of_str(raw))
+    while true {
+        let next = walk.next_field() ?? return .Err("plugin usage hook must return an object")
+        let .Some(f) = next else { break }
+        let name = f.key_str() ?? ""
+        let rule = if schema.starts_with("{") { field_raw(schema, name) } else { "null" }
+        let number = (f.value.kind() ?? .Null) is .Number
+        if !number {
+            if rule != "null" && field_text(rule, "type") == "number" { return .Err("plugin usage value must be a number") }
+            continue
+        }
+        let n = f.value.as_f64() ?? return .Err("plugin usage value must be a finite non-negative number")
+        if n < 0.0 { return .Err("plugin usage value must be a finite non-negative number") }
+        let unit = field_text(rule, "unit")
+        let most = most_of(name)
+        if rule != "null" { most = std.num.parse_f64(field_raw(rule, "max")) ?? most }
+        if unit != "token" && unit != "credit" && n > most { return .Err("plugin usage value exceeds the host limit") }
+        if n > 0.0 { out.push((name, n)) }
+    }
+    .Ok(out)
+}
+
+priv fn GearOrder.cost(o: GearOrder) -> i64 {
+    let all = o.price * o.factor * QUOTA_PER_UNIT.to_f64()
+    for (_, n) in o.ratios { all = all * n }
+    if all > 2_000_000_000.0 { 2_000_000_000 } else { (all + 0.5).to_i64() }
+}
+
+priv fn ratios_json(list: [(str, f64)]) -> str {
+    let out: Vec<str> = []
+    for (name, n) in list { out.push("${jstr(name)}:${jnum(n)}") }
+    "{${std.text.join(out, ",")}}"
+}
+
+/// An error in the form the caller expects: that of the plugin for its own addresses, else the gateway's.
+priv fn GearOrder.sorry(o: GearOrder, status: u16, code: str, why: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    if o.route.is_empty() { return task_error(status, code, why) }
+    native_error(o.gear, o.sight, status, why, o.rid)
+}
+
+priv fn native_error(g: Gear, s: Sight, status: u16, why: str, rid: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let at: u16 = if status < 400 || status > 599 { 500 } else { status }
+    let (code, plain) = match at {
+        401 => ("authentication_error", "Authentication failed"),
+        403 => ("permission_denied", "Access denied"),
+        404 => ("task_not_found", "Task not found"),
+        409 => ("request_conflict", "Request conflict"),
+        429 => ("rate_limit_exceeded", "Too many requests"),
+        _ => if at < 500 { ("invalid_request", "Invalid request") } else { ("server_error", "Task request failed") },
+    }
+    let message = if !why.is_empty() && at < 500 { why.clone() } else { plain.clone() }
+    if g.start() is .Ok(p) {
+        if p.has("native.error") {
+            let told = "{\"code\":\"$code\",\"message\":${jstr(message)},\"httpStatus\":$at,\"retryable\":${at == 429 || at >= 500},\"requestId\":${jstr(rid)}}"
+            if (try p.call("native.error", [s.json(""), told])).ok() is .Some(out) { if native_reply(at, out) is .Some(r) { return r } }
+        }
+    }
+    json_reply(at, "{\"code\":\"$code\",\"message\":${jstr("$message (request id: $rid)")},\"data\":null}")
+}
+
+/// What a plugin's own address answers: JSON, or `{__status, __headers, __body}`.
+priv fn native_reply(status: u16, out: str) -> Option<http.Response> {
+    if out.is_empty() { return .Some(json_reply(status, "null")) }
+    let wrapped = if out.starts_with("{") { field_raw(out, "__status") } else { "null" }
+    if wrapped == "null" { return .Some(json_reply(status, out)) }
+    let own = std.num.parse_i64(wrapped) ?? 0
+    if own < 200 || own > 599 { return .None }
+    let body = field_raw(out, "__body")
+    let reply = if body == "null" { http.Response.status(own.to_u16()) } else { json_reply(own.to_u16(), body) }
+    for name in ["Location", "Retry-After"] {
+        let headers = field_raw(out, "__headers")
+        if !headers.starts_with("{") { break }
+        let v = field_text(headers, name)
+        if !v.is_empty() { reply = reply.with_header(name, v) }
+    }
+    .Some(reply)
+}
+
+/// What a decoding hook made of an order.
+priv struct Decoded { gear: Gear, out: str, problem: str }
+
+/// The model of an order as the plugin knows it: its own name, or the one a channel turns it into.
+priv fn Gear.knows(g: Gear, model: str, list: [str]) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let small = model.lower()
+    for m in list { if m.lower() == small { return .Some(m.clone()) } }
+    for c in all_channels()? {
+        if c.status != CHANNEL_ENABLED || !g.serves(c) || !in_csv(c.models, model) { continue }
+        let mapped = mapped_model(c, model)
+        for m in list { if m == mapped { return .Some(m.clone()) } }
+    }
+    .None
+}
+
+/// The models with which a plugin answers under a protocol of the gateway.
+priv fn Gear.models_for(g: Gear, protocol: str) -> Vec<str> {
+    for p in field_items(g.meta, "protocols") {
+        if p.starts_with("{") { if field_text(p, "name") == protocol { let own = field_texts(p, "models"); if !own.is_empty() { return own } } }
+    }
+    field_texts(g.meta, "models")
+}
+
+/// Whether `POST /v1/videos` with this model belongs to a plugin that runs as JavaScript, and to which.
+priv fn video_gear(model: str, protocol: bool) -> Option<Gear> needs { sql.Db } fails { sql.Error } {
+    for g in gears()? {
+        if g.key == SORA && !g.custom { continue }
+        if protocol && !g.speaks("openai_video") { continue }
+        let list = if protocol { g.models_for("openai_video") } else { field_texts(g.meta, "models") }
+        let .Some(_) = g.knows(model, list)? else { continue }
+        for c in all_channels()? { if c.status == CHANNEL_ENABLED && in_csv(c.models, model) && g.serves(c) { return .Some(g.same()) } }
+    }
+    .None
+}
+
+/// Whether the native way of the gateway may still make videos with channels of OpenAI and Sora.
+pub fn sora_is_on() -> bool needs { sql.Db } fails { sql.Error } { if gear(SORA)? is .Some(g) { !g.custom } else { false } }
+
+/// The name of the model in a body, of any form.
+priv fn asked_model(req: http.Request) -> str {
+    let kind = req.header("Content-Type") ?? ""
+    let body = req.body_bytes()
+    if kind.starts_with("multipart/form-data") {
+        for p in form_parts(body, kind) ?? [] { if p.name == "model" && !p.is_file { return std.text.from_utf8_lossy(body[p.from..p.to]).trim().clone() } }
+        return ""
+    }
+    (std.json.Cursor.new(body).str_or("model", "") ?? "").trim().clone()
+}
+
+/// Starts a video at the gateway's own addresses when a plugin makes it; `None` leaves it to the native way.
+pub fn plan_gear_video(req: http.Request, path: str, rid: str) -> Option<Planned> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let model = asked_model(req)
+    if model.is_empty() { return .None }
+    let protocol = path == "/v1/videos"
+    let .Some(g) = video_gear(model, protocol)? else { return .None }
+    let (token, user) = match relay_token(req, rid)? { .Ok(pair) => pair, .Err(r) => return .Some(.Refuse(r)) }
+    let sight = match Sight.of(req, path, "{}") { .Ok(s) => s, .Err((status, why)) => return .Some(.Refuse(relay_error(status, "invalid_request", why))) }
+    let request = if field_text(sight.body, "kind") == "json" { field_raw(sight.body, "value") } else { "{}" }
+    let action = ""
+    let ids = "null"
+    if protocol {
+        let p = match g.start() { .Ok(p) => p, .Err(why) => return .Some(.Refuse(relay_error(500, "plugin_error", why))) }
+        let known = g.knows(model, g.models_for("openai_video"))? ?? model
+        let more = ",\"protocol\":\"openai_video\",\"operation\":\"create\",\"model\":${jstr(model)}${if known == model { "" } else { ",\"upstreamModel\":${jstr(known)}" }},\"stream\":false"
+        let out = match try p.call("protocols.openai_video.decodeRequest", [sight.json(more)]) { .Ok(t) => t, .Err(e) => return .Some(.Refuse(relay_error(400, "invalid_request", e.message))) }
+        if !out.starts_with("{") || field_text(out, "kind") != "submit" { return .Some(.Refuse(relay_error(400, "invalid_request", UNREADABLE))) }
+        if field_text(out, "model") != model { return .Some(.Refuse(relay_error(400, "invalid_request", "model ${jstr(field_text(out, "model"))} is not served by this plugin"))) }
+        action = field_text(out, "action")
+        if has_field(out, "requestBody") { request = field_raw(out, "requestBody") }
+        ids = field_raw(out, "originTaskIds")
+    } else { action = if read_clip(req.body_bytes(), req.header("Content-Type") ?? "").action == "image_to_video" { "image_to_video" } else { "text_to_video" } }
+    .Some(begin(g, "", sight, request, action, ids, token, user, model, req, path, rid)?)
+}
+
+/// Why an order was not taken, in the form the caller expects.
+priv fn unfit(g: Gear, route: str, s: Sight, rid: str, status: u16, code: str, why: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    if route.is_empty() { relay_error(status, code, why) } else { native_error(g, s, status, why, rid) }
+}
+
+/// Finds a channel, sets the price aside and hands the order over.
+priv fn begin(g: Gear, route: str, sight: Sight, request: str, action: str, ids: str, token: Token, user: User, model: str, req: http.Request, path: str, rid: str) -> Planned needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if !allows_model(token, model) { return .Refuse(unfit(g, route, sight, rid, 403, "", "This token has no access to model $model")) }
+    let groups = groups_of(token, user)
+    if groups.is_empty() { return .Refuse(unfit(g, route, sight, rid, 503, "", "None of the auto groups is open to this user")) }
+    // Tasks that this one continues, which the provider knows only where they were made.
+    let origins: Vec<str> = []
+    let place: i64 = 0
+    if ids != "null" {
+        for raw in field_items("{\"l\":$ids}", "l") {
+            let id = (std.json.decode<str>(raw) ?? "").trim().clone()
+            if id.is_empty() || id.len() > 200 { return .Refuse(unfit(g, route, sight, rid, 400, "invalid_origin_task_ids", "origin task ids are invalid")) }
+            let .Some(t) = Task.owned(id, user.id)? else { return .Refuse(unfit(g, route, sight, rid, 400, "origin_task_not_found", "origin task not found or not owned by you")) }
+            if t.plugin != g.key { return .Refuse(unfit(g, route, sight, rid, 400, "origin_task_platform_mismatch", "origin task does not belong to this plugin")) }
+            if place != 0 && place != t.channel_id { return .Refuse(unfit(g, route, sight, rid, 400, "origin_task_channel_conflict", "origin tasks must belong to the same channel")) }
+            place = t.channel_id
+            origins.push("{\"taskId\":${jstr(t.task_id)},\"upstreamTaskId\":${jstr(t.upstream_id)},\"action\":${jstr(t.action)},\"status\":${jstr(t.status)},\"data\":${if t.data.is_empty() { "null" } else { t.data.clone() }}}")
+        }
+    }
+    let group = groups[0].clone()
+    let found: Vec<Channel> = []
+    if place != 0 {
+        let usable = if Channel.find(place) is .Some(c) { if c.status == CHANNEL_ENABLED { found.push(c) }; !found.is_empty() } else { false }
+        if !usable { return .Refuse(unfit(g, route, sight, rid, 400, "origin_task_channel_disabled", "origin task channel is disabled")) }
+    } else {
+        for one in groups {
+            for c in channels_for(model, one)? { if g.serves(c) { found.push(c.clone_row()) } }
+            if !found.is_empty() { group = one.clone(); break }
+        }
+    }
+    if over_limit(user.id, group)? is .Some(why) { return .Refuse(unfit(g, route, sight, rid, 429, "rate_limit_exceeded", why)) }
+    if found.is_empty() { return .Refuse(unfit(g, route, sight, rid, 503, "model_not_found", "Model $model is not configured for any group available to this request")) }
+    let .Some(price) = task_price(model) else { return .Refuse(unfit(g, route, sight, rid, 400, "model_price_error", "Model $model has no price")) }
+    let special = special_factor(user.grp, group)
+    let at = choose(found, std.rand.below(1_000_000_007) ?? 0)
+    let channel = found[at].clone_row()
+    let _ = try found.remove(at)
+    let upstream_model = mapped_model(channel, model)
+    let o = GearOrder {
+        gear: g.same(), route: route.clone(), sight: Sight { path: sight.path.clone(), method: sight.method.clone(), params: sight.params.clone(), query: sight.query.clone(), headers: sight.headers.clone(), body: sight.body.clone() },
+        request: request.clone(), action: action.clone(), origins: if origins.is_empty() { "" } else { jlist(origins) },
+        user_id: user.id, token_id: token.id, grp: group, model: model.clone(), path: path.clone(), rid: rid.clone(), task_id: "task_${random_text(32)}",
+        price, factor: special ?? group_factor(group), special, ratios: [], quota: 0, hold: Hold {}, body: req.body_bytes().to_vec(), kind: req.header("Content-Type") ?? "",
+        channel, upstream_model, rest: found, tries: setting_int("RetryTimes"), retry_on: setting("AutomaticRetryStatusCodes"),
+    }
+    let p = match g.start() { .Ok(p) => p, .Err(why) => return .Refuse(o.sorry(500, "plugin_error", why)) }
+    let call = match o.build(mut p) { .Ok(c) => c, .Err(why) => return .Refuse(o.sorry(if why.starts_with("plugin ") { 500 } else { 400 }, "build_request_failed", why)) }
+    if p.has("extractUsage") {
+        let raw = match try p.call("extractUsage", [o.ctx(",\"usagePurpose\":\"billing_ratios\"")]) { .Ok(t) => t, .Err(e) => return .Refuse(o.sorry(400, "invalid_request", if e.thrown { e.message } else { "plugin usage hook failed" })) }
+        match g.facts(o.upstream_model, raw) { .Ok(list) => o.ratios = list, .Err(why) => return .Refuse(o.sorry(400, "invalid_request", why)) }
+    }
+    o.quota = o.cost()
+    o.hold = match set_aside(user, token, o.quota, o.quota == 0, rid)? { .Ready(h) => h, .Short(why) => return .Refuse(o.sorry(403, "insufficient_user_quota", why)) }
+    .Send { flight: Flight.for_errand(Errand { step: .Gear, gear: .Some(move o), rid: rid.clone() }, rid), upstream: call }
+}
+
+/// Gives back what was set aside for an order that brought no task.
+pub fn GearOrder.drop_hold(o: GearOrder) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if o.hold.taken == 0 { return }
+    let at = now_s()
+    let _ = sql.tx_write<i64>({ mut tx: sql.Tx => o.hold.settle(mut tx, o.user_id, o.token_id, 0, o.rid, at)? })?
+}
+
+/// Reads the provider's answer: keeps the task and tells the caller, or goes on to the next channel.
+pub fn GearOrder.go_on(mut o: GearOrder, status: u16, reply: str) -> Next needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let p = match o.gear.start() { .Ok(p) => p, .Err(why) => { o.drop_hold()?; return .Done(o.sorry(500, "plugin_error", why)) } }
+    if status / 100 != 2 {
+        ban_channel(o.channel.id, status, reply)?
+        if o.tries > 0 && !o.rest.is_empty() && code_in(o.retry_on, status) {
+            o.tries -= 1
+            let at = choose(o.rest, std.rand.below(1_000_000_007) ?? 0)
+            o.channel = o.rest[at].clone_row()
+            let _ = try o.rest.remove(at)
+            o.upstream_model = mapped_model(o.channel, o.model)
+            if o.build(mut p) is .Ok(call) { return .Call(call) }
+        }
+        o.drop_hold()?
+        if status == 429 { return .Done(o.sorry(429, "fail_to_fetch_task", "The upstream load of the current group is saturated, please try again later")) }
+        return .Done(o.sorry(status, if status == 502 || status == 504 { "do_request_failed" } else { "fail_to_fetch_task" }, told_error(reply)))
+    }
+    let answer = match try p.call("parseSubmitResponse", [o.ctx(""), "{\"statusCode\":$status,\"status\":$status,\"headers\":{},\"body\":${as_json(reply)}}"]) {
+        .Ok(t) => t,
+        .Err(e) => { o.drop_hold()?; return .Done(o.sorry(502, "plugin_submit_response_failed", e.message)) }
+    }
+    let upstream = if answer.starts_with("{") { field_text(answer, "taskId") } else { "" }
+    if upstream.is_empty() {
+        o.drop_hold()?
+        return .Done(o.sorry(502, "plugin_submit_response_invalid", if answer.starts_with("{") { "plugin returned an empty taskId" } else { "plugin submit result must be an object" }))
+    }
+    let data = field_raw(answer, "taskData")
+    let state = field_raw(answer, "state")
+    let now = field_raw(answer, "immediate")
+    let done = if now.starts_with("{") { field_text(now, "status").trim().upper() } else { "" }
+    let ended = done == "SUCCESS" || done == "FAILURE"
+    if p.has("extractUsageOnSubmit") && data != "null" {
+        let raw = (try p.call("extractUsageOnSubmit", [o.ctx(""), data.clone()])).ok() ?? ""
+        if o.gear.facts(o.upstream_model, raw) is .Ok(list) { if !list.is_empty() { o.ratios = list; o.quota = o.cost() } }
+    }
+    let at = now_s()
+    let keeps = if o.route.is_empty() { true } else { field_raw(o.route, "retainResult") != "false" }
+    let home = trimmed_base(setting("ServerAddress"))
+    let t = Task {
+        id: 0, task_id: o.task_id.clone(), upstream_id: upstream, platform: o.gear.key.clone(), user_id: o.user_id, username: "", grp: o.grp.clone(), channel_id: o.channel.id,
+        quota: if done == "FAILURE" { 0 } else { o.quota }, action: o.action.clone(), status: if done.is_empty() { "NOT_START" } else { done.clone() },
+        fail_reason: if done == "FAILURE" { field_text(now, "reason") } else { "" }, result_url: "", submit_time: at, start_time: 0, finish_time: if ended { at } else { 0 },
+        progress: if ended { "100%" } else { let told = if done.is_empty() { "" } else { field_text(now, "progress") }; if told.is_empty() { "0%" } else { told } },
+        input: "", origin_model: o.model.clone(), upstream_model: o.upstream_model.clone(), data: if data == "null" { "" } else { data }, created_at: at, updated_at: at, token_id: o.token_id,
+        sub_id: o.hold.sub_id, request_id: o.rid.clone(), request_path: o.path.clone(), plugin: o.gear.key.clone(), node: option_value("kept.node", "node"), failures: 0,
+        price: o.price, factor: o.factor, seconds: 0.0, state: if state == "null" || state.len() > MOST_KEPT { "" } else { state }, ratios: ratios_json(o.ratios),
+        producer: "{\"key\":${jstr(o.gear.key)},\"name\":${jstr(o.gear.name)},\"version\":${jstr(o.gear.version)},\"author\":${o.gear.author}}", native: o.route.clone(),
+    }
+    if done == "SUCCESS" {
+        let url = field_text(now, "url")
+        t.result_url = if url.is_empty() || url.starts_with("data:") { "$home/v1/videos/${t.task_id}/content" } else { url }
+        if t.by_tokens(mut p, now, t.data) is .Some((quota, _)) { t.quota = quota }
+    }
+    let shown: Vec<str> = []
+    for (name, n) in o.ratios { if n != 1.0 { shown.push("$name: ${fixed_two(n)}") } }
+    let content = "Action ${o.action}${if shown.is_empty() { "" } else { ", Billing parameters: ${std.text.join(shown, ", ")}" }}"
+    let logged = setting_on("LogConsumeEnabled")
+    let stored = if ended && !keeps { "" } else { t.data.clone() }
+    let moved = sql.tx_write<i64>({ mut tx: sql.Tx =>
+        let moved = o.hold.settle(mut tx, o.user_id, o.token_id, t.quota, o.rid, at)?
+        let _ = tx.exec(sql"INSERT INTO tasks(task_id, upstream_id, platform, user_id, \"group\", channel_id, quota, action, status, fail_reason, result_url, submit_time, finish_time, progress, origin_model, upstream_model, data, created_at, updated_at, token_id, sub_id, request_id, request_path, plugin, node, price, factor, state, ratios, producer, native) VALUES(${t.task_id}, ${t.upstream_id}, ${t.platform}, ${t.user_id}, ${t.grp}, ${t.channel_id}, ${t.quota}, ${t.action}, ${t.status}, ${t.fail_reason}, ${t.result_url}, ${t.submit_time}, ${t.finish_time}, ${t.progress}, ${t.origin_model}, ${t.upstream_model}, $stored, $at, $at, ${t.token_id}, ${t.sub_id}, ${t.request_id}, ${t.request_path}, ${t.plugin}, ${t.node}, ${t.price}, ${t.factor}, ${t.state}, ${t.ratios}, ${t.producer}, ${t.native})")?
+        let other = "${t.bill_json(o.special)},${o.hold.about(moved)}\"group\":${jstr(o.grp)}}"
+        if logged { TaskLine { kind: LOG_CONSUME, user_id: o.user_id, token_id: o.token_id, channel_id: o.channel.id, model: o.model.clone(), quota: t.quota, grp: o.grp.clone(), rid: o.rid.clone(), content, other }.write(mut tx, at)? }
+        count_use(mut tx, o.user_id, o.channel.id, t.quota, 1)?
+        let _ = tx.exec(sql"UPDATE relay_hits SET ok = 1 WHERE id = (SELECT max(id) FROM relay_hits WHERE user_id = ${o.user_id} AND NOT ok)")?
+        moved
+    })?
+    if t.quota > 0 { remind_low(o.user_id, o.hold, moved)? }
+    let told = if o.route.is_empty() {
+        json_reply(200, if o.path == "/v1/videos" { t.video_json([]) } else { "{\"created_at\":$at,\"id\":${jstr(t.task_id)},\"model\":${jstr(t.origin_model)},\"status\":\"queued\",\"task_id\":${jstr(t.task_id)}}" })
+    } else {
+        let render = field_text(o.route, "render")
+        match try p.call("native.$render", [o.sight.json(""), t.view_json()]) {
+            .Ok(out) => native_reply(200, out) ?? json_reply(200, "{\"task_id\":${jstr(t.task_id)}}"),
+            .Err(_) => json_reply(200, "{\"task_id\":${jstr(t.task_id)}}"),
+        }
+    }
+    .Done(told.with_header("X-New-Api-Other-Ratios", t.ratios))
+}
+
+// ── How a task is doing ──────────────────────────────────────────────────────
+
+/// The task as hooks that show it see it, without the provider's id.
+pub fn Task.view_json(t: Task) -> str {
+    "{\"task_id\":${jstr(t.task_id)},\"platform\":${jstr(t.platform)},\"status\":${jstr(t.status)},\"progress\":${jstr(t.progress)},\"fail_reason\":${jstr(t.fail_reason)},\"created_at\":${t.created_at},\"updated_at\":${t.updated_at},\"finished_at\":${t.finish_time},\"data\":${swapped(t.data, t.upstream_id, t.task_id)}}"
+}
+
+/// What hooks that ask the provider see of a task.
+priv fn Task.query_json(t: Task, c: Channel) -> str {
+    let model = if t.upstream_model.is_empty() { t.origin_model.clone() } else { t.upstream_model.clone() }
+    "{\"taskId\":${jstr(t.upstream_id)},\"publicTaskId\":${jstr(t.task_id)},\"action\":${jstr(plain_action(t.action))},\"model\":${jstr(t.origin_model)},\"upstreamModel\":${jstr(model)},\"baseUrl\":${jstr(c.origin())},\"data\":${if t.data.is_empty() { "null" } else { t.data.clone() }},\"state\":${if t.state.is_empty() { "null" } else { t.state.clone() }},${c.keys_json()}}"
+}
+
+/// The plugins of one round of questions, each read once.
+pub struct Kit { ready: Vec<js.Plugin> = [], keys: Vec<str> = [], used: i64 = 0 }
+
+/// The place of a plugin in the kit, which starts it when it is new, or `None` when it can't be used now.
+priv fn Kit.place(mut k: Kit, key: str) -> Option<u64> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    k.used += 1
+    // A plugin keeps all the memory it used, so it starts afresh now and then.
+    if k.used > 200 { k.ready = []; k.keys = []; k.used = 0 }
+    let known = place_in(k.keys, key)
+    if known < k.keys.len() { return .Some(known) }
+    let .Some(g) = gear(key)? else { return .None }
+    match g.start() { .Ok(p) => { k.ready.push(p); k.keys.push(key.clone()); .Some(k.keys.len() - 1) }, .Err(_) => .None }
+}
+
+/// The question to the provider about a task, or `None` while its plugin is off.
+pub fn Task.gear_question(t: Task, c: Channel, mut k: Kit) -> Option<http.ClientRequest> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error } {
+    let .Some(i) = k.place(t.plugin)? else { return .None }
+    let .Some(g) = gear(t.plugin)? else { return .None }
+    let about = t.query_json(c)
+    let plan = if field_text(g.meta, "fetchMode") == "batch" {
+        try k.ready[i].call("buildBatchQueryRequest", ["{\"baseUrl\":${jstr(c.origin())},\"tasks\":[$about],${c.keys_json()}}", "[$about]"])
+    } else { try k.ready[i].call("buildQueryRequest", [about]) }
+    let why = match plan {
+        .Ok(text) => match g.call_of(text, c.origin(), .Get, b"", "") { .Ok(call) => return .Some(call), .Err(why) => why },
+        .Err(e) => e.message.clone(),
+    }
+    std.sys.Stdio.eprintln("task ${t.task_id}: the question could not be written: $why")
+    t.count_failure()?
+    .None
+}
+
+priv fn Task.count_failure(t: Task) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if t.failures + 1 >= MOST_FAILURES { return t.fail_with("Failed to query the upstream task status", "")? }
+    let _ = sql"UPDATE tasks SET failures = failures + 1 WHERE id = ${t.id}".exec()?
+}
+
+/// Results that came inside the reply are dropped before it is kept.
+priv fn lean(raw: str) -> str {
+    if raw.len() < MOST_KEPT { return raw.clone() }
+    "null"
+}
+
+/// Files a provider's answer about a task that a plugin runs.
+pub fn Task.gear_news(t: Task, status: u16, reply: str, mut k: Kit) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error } {
+    if status == 404 || status == 410 { return t.fail_with("Upstream task not found", "")? }
+    if status == 401 || status == 403 || status == 429 || status >= 500 { return t.count_failure()? }
+    let .Some(c) = Channel.find(t.channel_id) else { return }
+    let .Some(g) = gear(t.plugin)? else { return }
+    let .Some(i) = k.place(t.plugin)? else { return }
+    let about = t.query_json(c)
+    let heard = as_json(reply)
+    let head = "{\"status\":$status,\"statusCode\":$status,\"headers\":{}}"
+    let batch = field_text(g.meta, "fetchMode") == "batch"
+    let got = if batch { try k.ready[i].call("parseBatchResult", ["{\"baseUrl\":${jstr(c.origin())},\"tasks\":[$about],${c.keys_json()}}", heard.clone(), head]) } else { try k.ready[i].call("parseTaskResult", [about, heard.clone(), head]) }
+    let told = match move got {
+        .Ok(text) => text,
+        .Err(e) => { std.sys.Stdio.eprintln("task ${t.task_id}: the answer could not be read: ${e.message}"); return t.count_failure()? }
+    }
+    if batch {
+        let mine = ""
+        for one in field_items("{\"l\":$told}", "l") { if field_text(one, "taskId") == t.upstream_id { mine = one.clone() } }
+        // The provider left the task out of its list; it is asked again.
+        if mine.is_empty() { return }
+        told = mine
+    }
+    let state = if told.starts_with("{") { field_text(told, "status").trim().upper() } else { "" }
+    let kept = if batch && field_raw(told, "data") != "null" { field_raw(told, "data") } else { heard }
+    let data = lean(kept)
+    let own = field_raw(told, "state")
+    let memory = if own == "null" || own.len() > MOST_KEPT { t.state.clone() } else { own }
+    let reason = field_text(told, "reason")
+    let at = now_s()
+    if state == "FAILURE" { return t.fail_with(if reason.is_empty() { "task failed" } else { reason }, data)? }
+    if state != "NOT_START" && state != "SUBMITTED" && state != "QUEUED" && state != "IN_PROGRESS" && state != "SUCCESS" {
+        std.sys.Stdio.eprintln("task ${t.task_id}: the provider answered with status $status and no state that is known")
+        return t.count_failure()?
+    }
+    let started = if (state == "IN_PROGRESS" || state == "SUCCESS") && t.start_time == 0 { at } else { t.start_time }
+    if state != "SUCCESS" {
+        let share = field_text(told, "progress")
+        let progress = if !share.is_empty() { share } else { match state { "SUBMITTED" => "10%", "QUEUED" => "20%", "IN_PROGRESS" => "30%", _ => t.progress.clone() } }
+        let _ = sql"UPDATE tasks SET status = $state, progress = $progress, data = $data, state = $memory, start_time = $started, failures = 0, updated_at = $at WHERE id = ${t.id} AND status NOT IN ('SUCCESS', 'FAILURE')".exec()?
+        return
+    }
+    let url = field_text(told, "url")
+    if url.is_empty() || url.starts_with("data:") { url = "${trimmed_base(setting("ServerAddress"))}/v1/videos/${t.task_id}/content" }
+    let real = t.by_tokens(mut k.ready[i], told, heard)
+    let quota = if real is .Some((n, _)) { n } else { t.quota }
+    let _ = sql.tx_write<i64>({ mut tx: sql.Tx =>
+        let n = tx.exec(sql"UPDATE tasks SET status = 'SUCCESS', progress = '100%', data = $data, state = $memory, result_url = $url, quota = $quota, start_time = $started, finish_time = CASE WHEN finish_time = 0 THEN $at ELSE finish_time END, updated_at = $at WHERE id = ${t.id} AND status NOT IN ('SUCCESS', 'FAILURE')")?
+        if n == 1 && quota != t.quota {
+            let _ = Hold { taken: t.quota, sub_id: t.sub_id }.settle(mut tx, t.user_id, t.token_id, quota, "", at)?
+            count_use(mut tx, t.user_id, t.channel_id, quota - t.quota, 0)?
+            let why = if real is .Some((_, words)) { words.clone() } else { "" }
+            let more = quota > t.quota
+            let other = "${t.bill_json(.None)},\"pre_consumed_quota\":${t.quota},\"actual_quota\":$quota}"
+            TaskLine { kind: if more { LOG_CONSUME } else { LOG_REFUND }, user_id: t.user_id, token_id: t.token_id, channel_id: t.channel_id, model: t.origin_model.clone(), quota: if more { quota - t.quota } else { t.quota - quota }, grp: t.grp.clone(), rid: "", content: why, other }.write(mut tx, at)?
+        }
+        0
+    })?
+}
+
+/// The price by what the provider counted, with a line for the log; `None` when the model has a price per call or nothing was counted.
+priv fn Task.by_tokens(t: Task, mut p: js.Plugin, told: str, body: str) -> Option<(i64, str)> needs { sql.Db } {
+    let .Some(price) = price_in_force(t.origin_model) else { return .None }
+    if price.per_call >= 0.0 || price.model <= 0.0 { return .None }
+    let tokens = std.num.parse_f64(field_raw(told, "totalTokens")) ?? 0.0
+    if tokens <= 0.0 { tokens = std.num.parse_f64(field_raw(told, "completionTokens")) ?? 0.0 }
+    if p.has("extractUsageOnComplete") {
+        if Channel.find(t.channel_id) is .Some(c) {
+            let facts = (try p.call("extractUsageOnComplete", [t.query_json(c), told.clone(), if body.is_empty() { "null" } else { body.clone() }])).ok() ?? ""
+            if facts.starts_with("{") {
+                for name in ["completionTokens", "totalTokens", "upstreamUnits"] { let n = std.num.parse_f64(field_raw(facts, name)) ?? 0.0; if n > 0.0 { tokens = n } }
+            }
+        }
+    }
+    if tokens <= 0.0 { return .None }
+    let rest = 1.0
+    let walk = std.json.Cursor.new(std.bytes.of_str(t.ratios))
+    while true {
+        let next = walk.next_field() ?? break
+        let .Some(f) = next else { break }
+        rest = rest * (f.value.as_f64() ?? 1.0)
+    }
+    let quota = (tokens * price.model * t.factor * rest).to_i64()
+    .Some((quota, "Recalculated from tokens: tokens ${tokens.to_i64()}, model ratio ${fixed_two(price.model)}, group ratio ${fixed_two(t.factor)}, other multiplier ${fixed_four(rest)}"))
+}
+
+priv fn fixed_four(n: f64) -> str {
+    let whole = (n * 10000.0 + 0.5).to_i64()
+    let tail = "${whole % 10000}"
+    while tail.len() < 4 { tail = "0$tail" }
+    "${whole / 10000}.$tail"
+}
+
+// ── Results ──────────────────────────────────────────────────────────────────
+
+/// What hooks about results see of a task.
+priv fn Task.artifact_json(t: Task, more: str) -> str {
+    "{\"taskId\":${jstr(t.task_id)},\"status\":${jstr(t.status)},\"action\":${jstr(t.action)},\"data\":${if t.data.is_empty() { "null" } else { t.data.clone() }},\"state\":${if t.state.is_empty() { "null" } else { t.state.clone() }},\"producerVersion\":${jstr(field_text(t.producer, "version"))}$more}"
+}
+
+/// A file that a finished task made.
+pub struct Fruit { key: str, kind: str, mime: str }
+
+/// The results of a task that a plugin runs; none while the plugin is off.
+pub fn Task.pieces(t: Task) -> Vec<Fruit> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let out: Vec<Fruit> = []
+    if t.status != "SUCCESS" { return out }
+    let .Some(g) = gear(t.plugin)? else { return out }
+    let p = match g.start() { .Ok(p) => p, .Err(_) => return out }
+    if !p.has("listArtifacts") { return out }
+    let list = (try p.call("listArtifacts", [t.artifact_json("")])).ok() ?? return out
+    for one in field_items("{\"l\":$list}", "l") {
+        let key = field_text(one, "key")
+        if key.is_empty() || key.contains("/") { continue }
+        out.push(Fruit { key, kind: field_text(one, "type"), mime: field_text(one, "mimeType") })
+    }
+    out
+}
+
+/// The call that brings a result, or `None` when there is none by that name.
+pub fn Task.piece_call(t: Task, key: str, req: http.Request) -> Option<http.ClientRequest> needs { sql.Db, http.HostLookup, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let want = key.clone()
+    let list = t.pieces()?
+    if want.is_empty() { for p in list { if p.kind == "video" || want.is_empty() { want = p.key.clone() } } }
+    let known = false
+    for p in list { if p.key == want { known = true } }
+    if !known { return .None }
+    let .Some(g) = gear(t.plugin)? else { return .None }
+    let .Some(c) = Channel.find(t.channel_id) else { return .None }
+    let p = match g.start() { .Ok(p) => p, .Err(_) => return .None }
+    let more = ",\"upstreamTaskId\":${jstr(t.upstream_id)},\"artifactKey\":${jstr(want)},\"baseUrl\":${jstr(c.origin())},\"clientRequest\":{\"method\":\"GET\",\"headers\":{}},${c.keys_json()}"
+    let plan = (try p.call("buildContentRequest", [t.artifact_json(more)])).ok() ?? return .None
+    if field_raw(plan, "credentialless") == "true" {
+        let headers = field_raw(plan, "headers")
+        if (headers != "null" && headers != "{}") || field_raw(plan, "body") != "null" { return .None }
+        return match outside_call(field_text(plan, "url")) { .Ok(call) => .Some(call), .Err(_) => .None }
+    }
+    match g.call_of(plan, c.origin(), .Get, b"", "") { .Ok(call) => .Some(call), .Err(_) => .None }
+}
+
+/// The task as OpenAI's video object with what the plugin adds to it.
+pub fn Task.gear_video(t: Task) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let more: Vec<str> = []
+    if gear(t.plugin)? is .Some(g) {
+        if g.start() is .Ok(p) {
+            let out = (try p.call("protocols.openai_video.render", ["{\"protocol\":\"openai_video\",\"operation\":\"retrieve\"}", t.view_json()])).ok() ?? ""
+            if out.starts_with("{") {
+                let walk = std.json.Cursor.new(std.bytes.of_str(out))
+                while true {
+                    let next = walk.next_field() ?? break
+                    let .Some(f) = next else { break }
+                    let name = f.key_str() ?? ""
+                    match name {
+                        "id" | "object" | "model" | "status" | "progress" | "created_at" | "completed_at" | "task_id" => {},
+                        _ => more.push("${jstr(name)}:${std.text.from_utf8_lossy(f.value.raw() ?? b"null")}"),
+                    }
+                }
+            }
+        }
+    }
+    t.video_json(more)
+}
+
+// ── Addresses of the plugins themselves ──────────────────────────────────────
+
+/// The values of `:name` parts when `path` fits, as JSON.
+priv fn fits(pattern: str, path: str) -> Option<str> {
+    let want = pattern.split("/")
+    let have = path.split("/")
+    if want.len() != have.len() { return .None }
+    let out: Vec<str> = []
+    for i in 0..want.len() {
+        let w = want[i]
+        if w.starts_with(":") {
+            if have[i].is_empty() { return .None }
+            out.push("${jstr(w[1..w.len()])}:${jstr(percent_plain(have[i]))}")
+        } else if w != have[i] { return .None }
+    }
+    .Some("{${std.text.join(out, ",")}}")
+}
+
+/// Whether a path can be a plugin's at all; saves looking at the plugins for each page and picture of the console.
+priv fn may_be_native(path: str) -> bool {
+    if path.starts_with("/api/") { return path.starts_with("/api/v") || path.starts_with("/api/common/") }
+    if path == "/" || path.contains(".js") || path.contains(".css") || path.contains(".wasm") || path.contains(".svg") || path.contains(".png") || path.contains(".woff") { return false }
+    if path.starts_with("/v1beta/models/") { return path.ends_with(":predictLongRunning") || path.contains("/operations/") }
+    if path == "/v1/videos" || path == "/v1/video/generations" || path.starts_with("/v1/chat/") || path.starts_with("/v1/tasks/") || path.starts_with("/mj") { return false }
+    true
+}
+
+/// A route of a plugin that a request fits.
+priv struct Match { gear: Gear, route: str, params: str }
+
+priv fn native_routes(method: str, path: str) -> Vec<Match> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Match> = []
+    for g in gears()? {
+        for r in field_items(g.meta, "routes") {
+            if field_text(r, "method").upper() != method { continue }
+            let pattern = field_text(r, "path")
+            let params = fits(pattern, path)
+            // Also under the plugin's own name, unless the route begins with it.
+            let head = pattern.split("/")[1].clone()
+            if params is .None && !g.key.starts_with(head) && path.starts_with("/${g.key}/") { params = fits(pattern, path[g.key.len() + 1..path.len()]) }
+            if params is .Some(found) { out.push(Match { gear: g.same(), route: r.clone(), params: found }); break }
+        }
+    }
+    out
+}
+
+/// A request to an address of a plugin, or `None` when no plugin has it.
+pub fn plan_native(req: http.Request, path: str, rid: str) -> Option<Planned> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if !may_be_native(path) { return .None }
+    let method = req.method().name().clone()
+    let found = native_routes(method, path)?
+    if found.is_empty() { return .None }
+    let sent = req.header("Authorization") ?? ""
+    let who = if sent.lower().starts_with("token ") { token_by_text(sent[6..sent.len()], .OpenAi, rid)? } else { relay_token(req, rid)? }
+    let (token, user) = match who { .Ok(pair) => pair, .Err(r) => return .Some(.Refuse(r)) }
+    // Several plugins may share an address: the first that takes the request gets it.
+    let failures: Vec<str> = []
+    let sorry: Option<http.Response> = .None
+    for m in found {
+        let sight = match Sight.of(req, path, m.params) {
+            .Ok(s) => s,
+            .Err((status, why)) => {
+                let bare = Sight { path: path.clone(), method: method.clone(), params: m.params.clone(), query: "{}", headers: "{}", body: "{\"kind\":\"none\"}" }
+                return .Some(.Refuse(native_error(m.gear, bare, status, why, rid)))
+            }
+        }
+        let how = field_text(m.route, "type")
+        let kind = field_text(sight.body, "kind")
+        if how == "query" {
+            if kind != "none" { return .Some(.Refuse(native_error(m.gear, sight, 415, "unsupported request body for this operation", rid))) }
+            let name = field_text(m.route, "taskIdParam")
+            if name.is_empty() { name = "task_id" }
+            let id = field_text(m.params, name)
+            if id.is_empty() { let all = field_texts(sight.query, name); if !all.is_empty() { id = all[0].trim().clone() } }
+            // An address that is also the gateway's own keeps showing the gateway's tasks.
+            if path.starts_with("/v1/videos/") { let own = if Task.owned(id, user.id)? is .Some(t) { !t.native.is_empty() } else { false }; if !own { return .None } }
+            if id.is_empty() { return .Some(.Refuse(native_error(m.gear, sight, 400, "$name is required", rid))) }
+            match show_native(m, sight, [id], user, rid)? { .Some(r) => return .Some(.Refuse(r)), .None => { sorry = .Some(native_error(m.gear, sight, 404, "", rid)); continue } }
+        }
+        let models = field_texts(m.route, "models")
+        if kind != "json" && (kind != "multipart" || !models.is_empty()) {
+            return .Some(.Refuse(native_error(m.gear, sight, 415, if models.is_empty() { "this route requires a JSON or multipart body" } else { "this route requires a JSON body" }, rid)))
+        }
+        let p = match m.gear.start() { .Ok(p) => p, .Err(why) => return .Some(.Refuse(native_error(m.gear, sight, 500, why, rid))) }
+        let problem = ""
+        if !models.is_empty() {
+            let asked = if kind == "json" { let v = field_raw(sight.body, "value"); if v.starts_with("{") { field_text(v, "model") } else { "" } } else { "" }
+            if m.gear.knows(asked, models)? is .None { problem = "model ${jstr(asked)} is not allowed on this route" }
+        }
+        let out = ""
+        if problem.is_empty() { match try p.call("native.${field_text(m.route, "decode")}", [sight.json("")]) { .Ok(t) => out = t, .Err(e) => problem = e.message.clone() } }
+        if problem.is_empty() && !out.starts_with("{") { problem = UNREADABLE }
+        let what = if problem.is_empty() { field_text(out, "kind") } else { "" }
+        if what == "query" && how == "dynamic" {
+            let ids = field_texts(out, "taskIds")
+            if ids.is_empty() { return .Some(.Refuse(native_error(m.gear, sight, 400, UNREADABLE, rid))) }
+            match show_native(m, sight, ids, user, rid)? { .Some(r) => return .Some(.Refuse(r)), .None => { sorry = .Some(native_error(m.gear, sight, 404, "", rid)); continue } }
+        }
+        if problem.is_empty() && what != "submit" { problem = UNREADABLE }
+        let model = if problem.is_empty() { field_text(out, "model").trim().clone() } else { "" }
+        if problem.is_empty() && model.is_empty() { problem = "decoded request is missing a model" }
+        if problem.is_empty() { if m.gear.knows(model, field_texts(m.gear.meta, "models"))? is .None { problem = "model ${jstr(model)} is not served by this plugin" } }
+        if !problem.is_empty() {
+            let shown = if found.len() > 1 { "${m.gear.key}: $problem" } else { problem }
+            if !failures.contains(shown) { failures.push(shown) }
+            sorry = .Some(native_error(m.gear, sight, 400, std.text.join(failures, "; "), rid))
+            continue
+        }
+        let action = field_text(out, "action")
+        if action.trim().is_empty() { action = field_text(m.route, "action") }
+        let request = if has_field(out, "requestBody") { field_raw(out, "requestBody") } else if kind == "json" { field_raw(sight.body, "value") } else { "{}" }
+        return .Some(begin(m.gear, m.route, sight, request, action, field_raw(out, "originTaskIds"), token, user, model, req, path, rid)?)
+    }
+    match move sorry { .Some(r) => .Some(.Refuse(r)), .None => .None }
+}
+
+/// Shows tasks in the provider's own form; `None` when one of them is not the caller's or not the plugin's.
+priv fn show_native(m: Match, sight: Sight, ids: [str], user: User, rid: str) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let many = field_text(m.route, "type") == "dynamic"
+    let collects = field_text(m.route, "missing") == "collect"
+    let views: Vec<str> = []
+    let missed: Vec<str> = []
+    let files = "{}"
+    for id in ids {
+        let own = Task.owned(id, user.id)?
+        let mine = if own is .Some(t) { t.plugin == m.gear.key || t.platform == m.gear.key } else { false }
+        if !mine { if !collects { return .None }; missed.push(jstr(id)); continue }
+        let .Some(t) = own else { continue }
+        views.push(t.view_json())
+        if !many {
+            let list: Vec<str> = []
+            for p in t.pieces()? { list.push("${jstr(p.key)}:{\"key\":${jstr(p.key)},\"type\":${jstr(p.kind)},\"url\":${jstr(result_url(t.task_id, p.key)?)}${if p.mime.is_empty() { "" } else { ",\"mimeType\":${jstr(p.mime)}" }}}") }
+            files = "{${std.text.join(list, ",")}}"
+        }
+    }
+    let p = match m.gear.start() { .Ok(p) => p, .Err(why) => return .Some(native_error(m.gear, sight, 500, why, rid)) }
+    let more = ",\"artifacts\":$files${if collects { ",\"missedTaskIds\":${jlist(missed)}" } else { "" }}"
+    match try p.call("native.${field_text(m.route, "render")}", [sight.json(more), if many { jlist(views) } else { views[0].clone() }]) {
+        .Ok(out) => .Some(native_reply(200, out) ?? native_error(m.gear, sight, 500, "", rid)),
+        .Err(e) => .Some(native_error(m.gear, sight, if e.message == "artifact_not_found" { 404 } else { 500 }, "", rid)),
+    }
+}
+
+test "paths of plugins" {
+    assert (fits("/v1/videos/text2video/:task_id", "/v1/videos/text2video/a%20b") ?? "") == "{\"task_id\":\"a b\"}"
+    assert fits("/suno/fetch", "/suno/fetch/x") is .None
+    assert !may_be_native("/api/user/self") && may_be_native("/api/v3/contents/generations/tasks") && !may_be_native("/v1beta/models/g:generateContent")
+}
+
+test "the id of the provider is hidden" {
+    assert swapped("{\"id\":\"a\",\"list\":[{\"task_id\":\"a\",\"url\":\"http://x/a\"}],\"name\":\"a\"}", "a", "T") == "{\"id\":\"T\",\"list\":[{\"task_id\":\"T\",\"url\":\"http://x/a\"}],\"name\":\"a\"}"
+}
+
+test "a query as lists" { assert lists_json("a=1&b=x+y&a=2") == "{\"a\":[\"1\",\"2\"],\"b\":[\"x y\"]}" }

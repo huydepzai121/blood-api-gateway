@@ -76,10 +76,11 @@ pub fn caller_ip(req: http.Request) -> str needs { sql.Db } {
 priv fn route_name(path: str) -> str {
     let out: Vec<str> = []
     let before = ""
+    let plugged = path.starts_with("/api/plugin/task/") && !path.starts_with("/api/plugin/task/marketplace/")
     for one in path.split("/") {
         let part = one.clone()
         let known = part == "settings" || part == "test-connection" || part == "price-estimation"
-        let shown = if before == "deployments" && !part.is_empty() && !known { ":id" } else if !part.is_empty() && (try std.num.parse_u64(part)).ok().is_some() { ":id" } else if before == "sessions" && part != "revoke-others" && !part.is_empty() { ":session_id" } else { part.clone() }
+        let shown = if plugged && before == "task" { ":key" } else if plugged && before == "versions" { ":version" } else if before == "deployments" && !part.is_empty() && !known { ":id" } else if !part.is_empty() && (try std.num.parse_u64(part)).ok().is_some() { ":id" } else if before == "sessions" && part != "revoke-others" && !part.is_empty() { ":session_id" } else { part.clone() }
         before = part
         out.push(shown)
     }
@@ -164,7 +165,7 @@ pub fn Audit.of(req: http.Request, path: str) -> Option<Audit> needs { sql.Db, s
         "channel" | "log" | "redemption" | "option" | "models" | "vendors" => true,
         "user" => asked == "POST /api/user" || asked == "PUT /api/user" || asked == "POST /api/user/manage" || asked == "POST /api/user/topup/complete" || route.starts_with("/api/user/:id"),
         "subscription" => route.starts_with("/api/subscription/admin"),
-        "system-info" | "system-task" | "deployments" => true,
+        "system-info" | "system-task" | "deployments" | "plugin" => true,
         _ => false,
     }
     if !office { return .None }

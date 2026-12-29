@@ -225,6 +225,10 @@ priv fn respond(req: http.Request, path: str, web_dir: str, started: i64, rid: s
             if route == "DELETE /api/system-info/instances/$name" || route == "POST /api/system-info/instances/$name/delete" { return forget_node(percent_plain(name))? }
         }
     }
+    if parts.len() >= 4 && parts[2] == "plugin" && parts[3] == "task" {
+        if user.role != ROLE_ROOT { return forbidden() }
+        return plugin_page(req, route, parts, query)?
+    }
     let admin_only = parts.len() >= 3 && match parts[2] {
         "channel" | "log" | "group" | "user" | "redemption" | "data" | "option" | "models" | "vendors" => true,
         _ => false,

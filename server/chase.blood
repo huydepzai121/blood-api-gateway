@@ -39,7 +39,7 @@ pub fn run_chase(box: std.sync.Shared<std.sync.Mutex<Chase>>) needs { http.Clien
 }
 
 /// Files what was heard and asks again when it is time. Runs once a second.
-pub fn chase_tasks(box: std.sync.Shared<std.sync.Mutex<Chase>>) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+pub fn chase_tasks(box: std.sync.Shared<std.sync.Mutex<Chase>>) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error } {
     let now = now_s()
     let (news, due) = std.sync.Shared.with_mutex(box, { mut c =>
         let news = std.mem.replace(mut c.news, [])
@@ -48,12 +48,13 @@ pub fn chase_tasks(box: std.sync.Shared<std.sync.Mutex<Chase>>) needs { sql.Db, 
         if due { c.asked = now }
         (news, due)
     })
+    let kit = Kit {}
     for n in news {
         if n.task == 0 {
             if n.status == 200 { file_drawings(n.reply)? } else { std.sys.Stdio.eprintln("a channel answered a question about its pictures with status ${n.status}") }
             continue
         }
-        if Task.open(n.task)? is .Some(t) { t.hear(n.status, n.reply)? }
+        if Task.open(n.task)? is .Some(t) { if t.is_sora() { t.hear(n.status, n.reply)? } else { t.gear_news(n.status, n.reply, mut kit)? } }
     }
     if !due { return }
     let asks: Vec<Question> = []
@@ -72,8 +73,12 @@ pub fn chase_tasks(box: std.sync.Shared<std.sync.Mutex<Chase>>) needs { sql.Db, 
     }
     for t in open_tasks(MOST_TASKS)? {
         if now - t.submit_time > LONGEST { t.fail_with("Task timed out", "")?; continue }
-        // Tasks of formats that this version does not speak stay as they are.
-        if t.plugin != SORA { continue }
+        // Tasks from before the plugins stay as they are.
+        if t.plugin.is_empty() { continue }
+        if !t.is_sora() {
+            if Channel.find(t.channel_id) is .Some(c) { if t.gear_question(c, mut kit)? is .Some(call) { asks.push(Question { task: t.id, call }) } } else { t.fail_with("Failed to get channel info, channel ID: ${t.channel_id}", "")? }
+            continue
+        }
         match Channel.find(t.channel_id) {
             .Some(c) => match (try http.ClientRequest.get("${c.origin()}/v1/videos/${percent(t.upstream_id)}").with_bearer(c.key.trim())).ok() {
                 .Some(call) => asks.push(Question { task: t.id, call }),

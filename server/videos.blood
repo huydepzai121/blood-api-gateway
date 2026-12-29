@@ -15,16 +15,16 @@ pub struct ClipOrder {
 }
 
 /// The part of a form that a file or a value fills, as positions in the body.
-priv struct FormPart { name: str, is_file: bool, from: u64, to: u64 }
+pub struct FormPart { name: str, is_file: bool, from: u64, to: u64, filename: str = "", kind: str = "" }
 
 /// What an order asks for.
-priv struct ClipAsk { model: str = "", prompt: str = "", action: str = "text_to_video", seconds: f64 = 4.0, problem: str = "" }
+pub struct ClipAsk { model: str = "", prompt: str = "", action: str = "text_to_video", seconds: f64 = 4.0, problem: str = "" }
 
 /// The limit of the original for one video.
 priv const MOST_SECONDS: f64 = 3600.0
 
 /// An error in the form of the original's task calls.
-priv fn task_error(status: u16, code: str, why: str) -> http.Response { json_reply(status, "{\"code\":${jstr(code)},\"message\":${jstr(why)},\"data\":null}") }
+pub fn task_error(status: u16, code: str, why: str) -> http.Response { json_reply(status, "{\"code\":${jstr(code)},\"message\":${jstr(why)},\"data\":null}") }
 
 priv fn find_bytes(all: [u8], want: [u8], from: u64) -> Option<u64> {
     let at = from
@@ -46,8 +46,14 @@ priv fn quoted_after(text: str, name: str) -> Option<str> {
     .Some(rest[0..to].clone())
 }
 
+/// The `Content-Type` in the header of a form part.
+priv fn kind_in(head: str) -> str {
+    for line in head.lines() { if line.lower().starts_with("content-type:") { return line[13..line.len()].trim().clone() } }
+    "application/octet-stream"
+}
+
 /// The parts of a `multipart/form-data` body, or `None` when it is broken.
-priv fn form_parts(body: [u8], kind: str) -> Option<Vec<FormPart>> {
+pub fn form_parts(body: [u8], kind: str) -> Option<Vec<FormPart>> {
     let at = (try kind.find("boundary=")).ok() ?? return .None
     let tail = kind[at + 9..kind.len()].clone()
     let mark = (tail.split(";")[0]).trim().replace("\"", "")
@@ -64,7 +70,7 @@ priv fn form_parts(body: [u8], kind: str) -> Option<Vec<FormPart>> {
         if next < head_end + 6 { return .None }
         let head = std.text.from_utf8_lossy(body[start..head_end])
         let name = quoted_after(head, " name") ?? return .None
-        out.push(FormPart { name, is_file: quoted_after(head, "filename") is .Some(_), from: head_end + 4, to: next - 2 })
+        out.push(FormPart { name, is_file: quoted_after(head, "filename") is .Some(_), from: head_end + 4, to: next - 2, filename: quoted_after(head, "filename") ?? "", kind: kind_in(head) })
         pos = next
     }
     .None
@@ -90,7 +96,7 @@ priv fn has_value(c: std.json.Cursor, name: str) -> bool fails { std.json.Bad } 
 const BAD_SECONDS: str = "seconds must be between 1 and 3600"
 
 /// Reads an order; `problem` says what is wrong with it.
-priv fn read_clip(body: [u8], kind: str) -> ClipAsk {
+pub fn read_clip(body: [u8], kind: str) -> ClipAsk {
     let ask = ClipAsk {}
     let seconds = ""
     if kind.starts_with("multipart/form-data") {
@@ -193,6 +199,7 @@ pub fn plan_clip(req: http.Request, path: str, remix: str, rid: str) -> Planned 
         }
     }
     if over_limit(user.id, group)? is .Some(why) { return .Refuse(relay_error(429, "rate_limit_exceeded", why)) }
+    if !sora_is_on()? { found = [] }
     if found.is_empty() { return .Refuse(relay_error(503, "model_not_found", "Model $model is not configured for any group available to this request")) }
     let .Some(price) = task_price(model) else { return .Refuse(task_error(400, "model_price_error", "Model $model has no price")) }
     let special = special_factor(user.grp, group)
@@ -223,7 +230,7 @@ pub fn ClipOrder.drop_hold(o: ClipOrder) needs { sql.Db, std.sys.Clock } fails {
 }
 
 /// What the original says of an error of a provider: its own words, or the whole reply.
-priv fn told_error(reply: str) -> str {
+pub fn told_error(reply: str) -> str {
     let why = failure_text(std.bytes.of_str(reply))
     if why.is_empty() { reply.clone() } else { why }
 }
@@ -259,7 +266,7 @@ pub fn ClipOrder.go_on(mut o: ClipOrder, status: u16, reply: str) -> Next needs 
         id: 0, task_id: o.task_id.clone(), upstream_id: upstream, platform, user_id: o.user_id, username: "", grp: o.grp.clone(), channel_id: o.channel.id,
         quota: o.quota, action: o.action.clone(), status: "NOT_START", fail_reason: "", result_url: "", submit_time: at, start_time: 0, finish_time: 0, progress: "0%",
         input: "", origin_model: o.model.clone(), upstream_model: mapped, data: reply.clone(), created_at: at, updated_at: at, token_id: o.token_id, sub_id: sub,
-        request_id: o.rid.clone(), request_path: o.path.clone(), plugin: SORA, node, failures: 0, price: o.price, factor: o.factor, seconds: o.seconds,
+        request_id: o.rid.clone(), request_path: o.path.clone(), plugin: SORA, node, failures: 0, price: o.price, factor: o.factor, seconds: o.seconds, state: "", ratios: "", producer: "", native: "",
     }
     let content = "Action ${o.action}${if o.seconds == 1.0 { "" } else { ", Billing parameters: seconds: ${fixed_two(o.seconds)}" }}"
     let logged = setting_on("LogConsumeEnabled")
@@ -278,7 +285,7 @@ pub fn ClipOrder.go_on(mut o: ClipOrder, status: u16, reply: str) -> Next needs 
 }
 
 /// The task as OpenAI's video object, with the provider's other fields in `more`.
-priv fn Task.video_json(t: Task, more: [str]) -> str {
+pub fn Task.video_json(t: Task, more: [str]) -> str {
     let state = match t.status { "NOT_START" | "QUEUED" | "SUBMITTED" => "queued", "IN_PROGRESS" => "in_progress", "SUCCESS" => "completed", "FAILURE" => "failed", _ => "unknown" }
     let progress = (std.num.parse_f64(t.progress.replace("%", "")) ?? 0.0).to_i64()
     let parts: Vec<str> = ["\"id\":${jstr(t.task_id)}", "\"object\":\"video\"", "\"model\":${jstr(t.origin_model)}", "\"status\":\"$state\"", "\"progress\":$progress", "\"created_at\":${t.created_at}"]
@@ -288,10 +295,11 @@ priv fn Task.video_json(t: Task, more: [str]) -> str {
 }
 
 /// `GET /v1/videos/:id` in OpenAI's form and `GET /v1/video/generations/:id` in the original's own.
-pub fn show_clip(req: http.Request, task_id: str, openai: bool, rid: str) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+pub fn show_clip(req: http.Request, task_id: str, openai: bool, rid: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let user = match caller_of(req, rid)? { .Ok(u) => u, .Err(r) => return r }
     let .Some(t) = Task.owned(task_id, user.id)? else { return task_error(400, "task_not_exist", "task_not_exist") }
     if !openai { return json_reply(200, "{\"code\":\"success\",\"message\":\"\",\"data\":${t.json(0, true)}}") }
+    if !t.plugin.is_empty() && !t.is_sora() { return json_reply(200, t.gear_video()?) }
     let more: Vec<str> = []
     try {
         let c = std.json.Cursor.new(std.bytes.of_str(t.data))
@@ -308,7 +316,7 @@ pub fn show_clip(req: http.Request, task_id: str, openai: bool, rid: str) -> htt
 }
 
 /// How often in a row a question about a task may fail.
-priv const MOST_FAILURES: i64 = 20
+pub const MOST_FAILURES: i64 = 20
 
 /// Files a provider's answer about a task.
 pub fn Task.hear(t: Task, status: u16, reply: str) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {

@@ -59,6 +59,7 @@ pub fn default_of(key: str) -> str {
         "QuotaRemindThreshold" => "1000",
         "RegisterEnabled" => "true",
         "RetryTimes" => "0",
+        "TaskPluginEnabled" => "true",
         "SMTPForceAuthLogin" => "false",
         "SMTPInsecureSkipVerify" => "false",
         "SMTPPort" => "587",
