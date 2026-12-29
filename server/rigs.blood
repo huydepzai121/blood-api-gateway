@@ -1,0 +1,545 @@
+/// Containers with rented GPUs at io.net, which administrators start and look after from the console.
+/// Every call here becomes one or two calls to io.net with the key from the settings; nothing is kept.
+namespace server
+
+priv const RIG_HOST: str = "https://api.io.solutions"
+priv const RIG_LIMIT: http.ClientTimeout = http.ClientTimeout { connect_ms: 10_000, headers_ms: 30_000, total_ms: 30_000, idle_ms: 30_000 }
+priv const RIG_BAD: str = "Invalid parameters"
+
+/// What was asked of io.net.
+pub enum RigWay { TryKey, AllRigs, FindRigs, Hardware, Places, Replicas, RigPrice, FreeName, StartRig, OneRig, RigLogs, Boxes, OneBox, ChangeRig, NameFirst, NewName, Longer, EndRig }
+
+pub struct RigCall {
+    way: RigWay,
+    id: str = "",
+    /// A name, a word to look for or a container, as the call needs it.
+    text: str = "",
+    page: i64 = 1,
+    size: i64 = 10,
+    gpus: i64 = 1,
+    hours: i64 = 1,
+    currency: str = "",
+    audit: Option<Audit> = .None,
+}
+
+pub fn is_rig(path: str) -> bool { path == "/api/deployments" || path.starts_with("/api/deployments/") }
+
+priv fn rig_key() -> str needs { sql.Db } { setting("model_deployment.ionet.api_key").trim().clone() }
+
+/// A call to io.net. A few of its calls are outside the part for companies.
+priv fn rig_ask(method: http.Method, tail: str, body: str, key: str, open: bool) -> Option<http.ClientRequest> needs { sql.Db } {
+    let other = option_value("kept.rig_stand_in", "")
+    let host = if other.is_empty() { RIG_HOST.clone() } else { other }
+    let call = http.ClientRequest.new(method, "$host${if open { "" } else { "/enterprise" }}/v1/io-cloud/caas$tail")
+    if !body.is_empty() { call = call.with_json_body(body) }
+    let named = (try call.with_header("X-API-KEY", key)).ok() ?? return .None
+    .Some(named.with_timeout(RIG_LIMIT))
+}
+
+priv fn send_rig(me: User, move r: RigCall, move call: Option<http.ClientRequest>, rid: str) -> Planned needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let .Some(upstream) = move call else { return end_rig(move r, refuse("The io.net API key cannot be sent"), rid)? }
+    .Send { flight: Flight.for_errand(Errand { step: .Rig, user_id: me.id, rid: rid.clone(), rig: .Some(move r) }, rid), upstream }
+}
+
+/// Answers without a call.
+priv fn end_rig(move r: RigCall, reply: http.Response, rid: str) -> Planned needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if std.mem.replace(mut r.audit, .None) is .Some(a) { a.end(reply, rid)? }
+    .Refuse(reply.clone())
+}
+
+// ── Reading ──────────────────────────────────────────────────────────────────
+
+// io.net leaves fields out or sends null, so each has a value to fall back on.
+priv fn rig_text(c: std.json.Cursor, name: str) -> str {
+    let .Some(v) = (c.opt_field(name) ?? .None) else { return "" }
+    v.as_str() ?? ""
+}
+
+priv fn rig_real(c: std.json.Cursor, name: str) -> f64 {
+    let .Some(v) = (c.opt_field(name) ?? .None) else { return 0.0 }
+    v.as_f64() ?? 0.0
+}
+
+priv fn rig_int(c: std.json.Cursor, name: str) -> i64 { rig_real(c, name).to_i64() }
+
+priv fn rig_raw(c: std.json.Cursor, name: str, fallback: str) -> str {
+    let .Some(v) = (c.opt_field(name) ?? .None) else { return fallback.clone() }
+    std.text.from_utf8_lossy(v.raw() ?? return fallback.clone())
+}
+
+priv fn rig_object(c: std.json.Cursor) -> bool {
+    let k = c.kind() ?? return false
+    k is .Object
+}
+
+/// The parts of a list, or none when the field is no list.
+priv fn rig_list(c: std.json.Cursor, name: str) -> Vec<str> {
+    let raw = rig_raw(c, name, "[]")
+    raw_items(raw) ?? []
+}
+
+priv fn raw_items(raw: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let walk = std.json.Cursor.new(std.bytes.of_str(raw))
+    while walk.next_elem()? is .Some(v) { out.push(std.text.from_utf8_lossy(v.raw()?)) }
+    out
+}
+
+/// Seconds since 1970, or 0. Times without a zone are in UTC.
+priv fn rig_time(text: str) -> i64 {
+    let t = text.trim().clone()
+    if t.is_empty() { return 0 }
+    let at = (try std.time.parse_rfc3339(t)).ok() ?? ((try std.time.parse_rfc3339("${t}Z")).ok() ?? return 0)
+    // Division would round times before 1970 up.
+    if at.ns < 0 { 0 } else { at.ns / 1_000_000_000 }
+}
+
+/// The fields among `names` that are there, ready to be sent on.
+priv fn rig_pick(c: std.json.Cursor, names: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in names {
+        let v = rig_raw(c, n, "null")
+        if v != "null" && v != "\"\"" { out.push("${jstr(n)}:$v") }
+    }
+    out
+}
+
+test "times and fields of io.net" {
+    assert rig_time("2026-01-01T00:00:05") == 1_767_225_605
+    assert rig_time("2026-01-01T00:00:05.250Z") == 1_767_225_605
+    assert rig_time("2026-01-01T01:00:05+01:00") == 1_767_225_605
+    assert rig_time("0001-01-01T00:00:00Z") == 0
+    assert rig_time("soon") == 0
+    let c = std.json.Cursor.new(std.bytes.of_str("{\"a\":null,\"b\":\"x\",\"n\":2.0,\"l\":[1,{\"k\":2}],\"e\":\"\"}"))
+    assert rig_text(c, "a") == ""
+    assert rig_text(c, "b") == "x"
+    assert rig_int(c, "n") == 2
+    assert rig_int(c, "b") == 0
+    assert rig_list(c, "l").len() == 2
+    assert rig_list(c, "b").is_empty()
+    assert std.text.join(rig_pick(c, ["a", "b", "e", "z"]), ",") == "\"b\":\"x\""
+}
+
+// ── Asking ───────────────────────────────────────────────────────────────────
+
+pub fn plan_rig(req: http.Request, path: str, rid: str) -> Planned needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let .Some(me) = current_user(req) else { return .Refuse(unauthorized("Sign in to continue")) }
+    if me.role < ROLE_ADMIN { return .Refuse(forbidden()) }
+    let clean = if path.ends_with("/") { path[0..path.len() - 1].clone() } else { path.clone() }
+    let tail = clean["/api/deployments".len()..clean.len()].clone()
+    let method = req.method().name()
+    let key = rig_key()
+    let on = setting_on("model_deployment.ionet.enabled")
+    let r = RigCall { way: .TryKey, audit: Audit.of(req, path) }
+    if method == "GET" && tail == "/settings" {
+        return .Refuse(ok_data("{\"can_connect\":${on && !key.is_empty()},\"configured\":${!key.is_empty()},\"enabled\":$on,\"provider\":\"io.net\"}"))
+    }
+    let body = std.text.from_utf8_lossy(req.body_bytes())
+    let c = std.json.Cursor.new(std.bytes.of_str(body))
+    if method == "POST" && (tail == "/settings/test-connection" || tail == "/test-connection") {
+        // A key can be tried before it is saved, and while the page is off.
+        if !body.trim().is_empty() && !rig_object(c) { return end_rig(move r, refuse("invalid request payload"), rid)? }
+        let typed = rig_text(c, "api_key").trim().clone()
+        if !typed.is_empty() { key = typed }
+        if key.is_empty() { return end_rig(move r, refuse("api_key is required"), rid)? }
+        let call = rig_ask(.Get, "/hardware/max-gpus-per-container", "", key, false)
+        return send_rig(me, move r, move call, rid)?
+    }
+    if !on || key.is_empty() { return end_rig(move r, refuse("io.net model deployment is not enabled or api key missing"), rid)? }
+    let made = match rig_plan(mut r, method, tail, std.text.from_utf8_lossy(req.query()), body, key) { .Ok(call) => call, .Err(why) => return end_rig(move r, refuse(why), rid)? }
+    send_rig(me, move r, move made, rid)?
+}
+
+/// The call that a request needs, or what is wrong with the request.
+priv fn rig_plan(mut r: RigCall, method: str, tail: str, query: str, body: str, key: str) -> Result<Option<http.ClientRequest>, str> needs { sql.Db } {
+    let c = std.json.Cursor.new(std.bytes.of_str(body))
+    match "$method $tail" {
+        "GET " | "GET /search" => {
+            let p = Page.of(query)
+            r.way = if tail.is_empty() { .AllRigs } else { .FindRigs }
+            r.page = p.number
+            r.size = p.size
+            r.text = query_value(query, "keyword").trim().lower()
+            let asked: Vec<(str, str)> = [("page", "${p.number}"), ("page_size", "${p.size}"), ("sort_by", "created_at"), ("sort_order", "desc")]
+            let state = query_value(query, "status").trim().lower()
+            if !state.is_empty() { asked.push(("status", state)) }
+            return .Ok(rig_ask(.Get, "/deployments?${form_text(asked)}", "", key, false))
+        },
+        "GET /hardware-types" => {
+            r.way = .Hardware
+            return .Ok(rig_ask(.Get, "/hardware/max-gpus-per-container", "", key, false))
+        },
+        "GET /locations" => {
+            r.way = .Places
+            return .Ok(rig_ask(.Get, "/locations", "", key, true))
+        },
+        "GET /available-replicas" => {
+            let hardware = query_value(query, "hardware_id")
+            if hardware.is_empty() { return .Err("hardware_id parameter is required") }
+            let id = std.num.parse_i64(hardware) ?? 0
+            if id <= 0 { return .Err("invalid hardware_id parameter") }
+            r.way = .Replicas
+            r.id = "$id"
+            r.gpus = std.num.max(query_int(query, "gpu_count", 1), 1)
+            return .Ok(rig_ask(.Get, "/available-replicas?hardware_id=$id&hardware_qty=${r.gpus}", "", key, false))
+        },
+        "GET /check-name" => {
+            r.way = .FreeName
+            r.text = query_value(query, "name").trim().clone()
+            if r.text.is_empty() { return .Err("name parameter is required") }
+            return .Ok(rig_name_ask(r.text, key))
+        },
+        "POST /price-estimation" => return rig_price_plan(mut r, c, key),
+        "POST " => return rig_start_plan(mut r, c, key),
+        _ => {},
+    }
+    let parts: Vec<str> = []
+    for one in tail.split("/") { if !one.is_empty() { parts.push(percent_plain(one).trim().clone()) } }
+    if parts.is_empty() || parts[0].is_empty() || !tail.starts_with("/") { return .Err("Not found") }
+    r.id = parts[0].clone()
+    let place = "/deployment/${percent(r.id)}"
+    if parts.len() == 1 {
+        match method {
+            "GET" => { r.way = .OneRig; return .Ok(rig_ask(.Get, place, "", key, false)) },
+            "DELETE" => { r.way = .EndRig; return .Ok(rig_ask(.Delete, place, "", key, false)) },
+            "PUT" => {
+                if !rig_object(c) { return .Err(RIG_BAD) }
+                r.way = .ChangeRig
+                let fields = rig_pick(c, ["env_variables", "secret_env_variables", "entrypoint", "traffic_port", "image_url", "registry_username", "registry_secret", "args", "command"])
+                return .Ok(rig_ask(.Patch, place, "{${std.text.join(fields, ",")}}", key, false))
+            },
+            _ => return .Err("Not found"),
+        }
+    }
+    let part = "$method ${parts[1]}"
+    if parts.len() == 3 && part == "GET containers" {
+        r.way = .OneBox
+        return .Ok(rig_ask(.Get, "$place/container/${percent(parts[2])}", "", key, false))
+    }
+    if parts.len() != 2 { return .Err("Not found") }
+    match part {
+        "GET containers" => { r.way = .Boxes; .Ok(rig_ask(.Get, "$place/containers", "", key, false)) },
+        "POST delete" => { r.way = .EndRig; .Ok(rig_ask(.Delete, place, "", key, false)) },
+        "POST extend" => {
+            r.way = .Longer
+            let hours = rig_int(c, "duration_hours")
+            if hours < 1 { return .Err("duration_hours must be at least 1") }
+            .Ok(rig_ask(.Post, "$place/extend", "{\"duration_hours\":$hours}", key, false))
+        },
+        "PUT name" => {
+            // io.net refuses a name that is taken without saying so; ask first.
+            r.way = .NameFirst
+            r.text = rig_text(c, "name").trim().clone()
+            if r.text.is_empty() { return .Err("deployment name cannot be empty") }
+            .Ok(rig_name_ask(r.text, key))
+        },
+        "GET logs" => {
+            r.way = .RigLogs
+            let box_id = query_value(query, "container_id")
+            if box_id.is_empty() { return .Err("container_id parameter is required") }
+            let most = query_int(query, "limit", 100)
+            let asked: Vec<(str, str)> = [("limit", "${if most < 1 { 100 } else { std.num.min(most, 1000) }}")]
+            for name in ["level", "stream", "cursor"] {
+                let v = query_value(query, name)
+                if !v.is_empty() { asked.push((name.clone(), v)) }
+            }
+            if query_value(query, "follow") == "true" { asked.push(("follow", "true")) }
+            for name in ["start_time", "end_time"] {
+                let v = query_value(query, name)
+                if (try std.time.parse_rfc3339(v)).is_ok() { asked.push((name.clone(), v)) }
+            }
+            .Ok(rig_ask(.Get, "$place/log/${percent(box_id)}?${form_text(asked)}", "", key, true))
+        },
+        _ => .Err("Not found"),
+    }
+}
+
+priv fn rig_name_ask(name: str, key: str) -> Option<http.ClientRequest> needs { sql.Db } {
+    rig_ask(.Get, "/clusters/check_cluster_name_availability?${form_text([("cluster_name", name.clone())])}", "", key, false)
+}
+
+/// The ids in a list, or `None` when it is empty or holds something else.
+priv fn rig_ids(c: std.json.Cursor, name: str) -> Option<str> {
+    let ids = rig_list(c, name)
+    if ids.is_empty() { return .None }
+    for one in ids {
+        let n: Option<i64> = try std.num.parse_i64(one.trim())
+        if n is .None { return .None }
+    }
+    .Some("[${std.text.join(ids, ",")}]")
+}
+
+/// Hours, and io.net's word for the unit.
+priv fn rig_span(kind: str, amount: i64) -> (i64, str) {
+    match kind.trim().lower() {
+        "day" | "days" | "daily" => (amount * 24, "daily"),
+        "week" | "weeks" | "weekly" => (amount * 168, "weekly"),
+        "month" | "months" | "monthly" => (amount * 720, "monthly"),
+        _ => (amount, "hourly"),
+    }
+}
+
+test "how long a price is for" {
+    let (a, b) = rig_span("", 3)
+    assert a == 3 && b == "hourly"
+    let (c, d) = rig_span("Weeks", 2)
+    assert c == 336 && d == "weekly"
+}
+
+priv fn rig_price_plan(mut r: RigCall, c: std.json.Cursor, key: str) -> Result<Option<http.ClientRequest>, str> needs { sql.Db } {
+    if !rig_object(c) { return .Err(RIG_BAD) }
+    let .Some(places) = rig_ids(c, "location_ids") else { return .Err("location_ids is required") }
+    let hardware = rig_int(c, "hardware_id")
+    if hardware <= 0 { return .Err("hardware_id is required") }
+    let replicas = rig_int(c, "replica_count")
+    if replicas < 1 { return .Err("replica_count must be at least 1") }
+    let hours = rig_int(c, "duration_hours")
+    let amount = rig_int(c, "duration_qty")
+    if amount < 1 { amount = hours }
+    if amount < 1 { return .Err("duration_qty must be at least 1") }
+    if amount > 1_000_000 { return .Err(RIG_BAD) }
+    let gpus = rig_int(c, "gpus_per_container")
+    let count = rig_int(c, "hardware_qty")
+    if count < 1 { count = gpus }
+    if count < 1 { return .Err("hardware_qty must be at least 1") }
+    let (span, unit) = rig_span(rig_text(c, "duration_type"), amount)
+    r.way = .RigPrice
+    r.hours = span
+    r.currency = rig_text(c, "currency").trim().clone()
+    if r.currency.is_empty() { r.currency = "usdc" }
+    let asked: Vec<(str, str)> = [("currency", r.currency.clone()), ("duration_qty", "$amount"), ("duration_type", unit), ("hardware_id", "$hardware"), ("hardware_qty", "$count"), ("location_ids", places), ("replica_count", "$replicas")]
+    if hours > 0 { asked.push(("duration_hours", "$hours")) }
+    if gpus > 0 { asked.push(("gpus_per_container", "$gpus")) }
+    .Ok(rig_ask(.Get, "/price?${form_text(asked)}", "", key, false))
+}
+
+priv fn rig_start_plan(mut r: RigCall, c: std.json.Cursor, key: str) -> Result<Option<http.ClientRequest>, str> needs { sql.Db } {
+    if !rig_object(c) { return .Err(RIG_BAD) }
+    let boxes = std.bytes.of_str(rig_raw(c, "container_config", "{}")).clone()
+    let image = std.bytes.of_str(rig_raw(c, "registry_config", "{}")).clone()
+    let config = std.json.Cursor.new(boxes)
+    let registry = std.json.Cursor.new(image)
+    let name = rig_text(c, "resource_private_name")
+    if name.is_empty() { return .Err("resource_private_name is required") }
+    let .Some(places) = rig_ids(c, "location_ids") else { return .Err("location_ids is required") }
+    let hardware = rig_int(c, "hardware_id")
+    if hardware <= 0 { return .Err("hardware_id is required") }
+    if rig_text(registry, "image_url").is_empty() { return .Err("registry_config.image_url is required") }
+    let gpus = rig_int(c, "gpus_per_container")
+    if gpus < 1 { return .Err("gpus_per_container must be at least 1") }
+    let hours = rig_int(c, "duration_hours")
+    if hours < 1 { return .Err("duration_hours must be at least 1") }
+    if rig_int(config, "replica_count") < 1 { return .Err("container_config.replica_count must be at least 1") }
+    r.way = .StartRig
+    let inner = std.text.join(rig_pick(config, ["replica_count", "env_variables", "secret_env_variables", "entrypoint", "traffic_port", "args"]), ",")
+    let from = std.text.join(rig_pick(registry, ["image_url", "registry_username", "registry_secret"]), ",")
+    .Ok(rig_ask(.Post, "/deploy", "{\"resource_private_name\":${jstr(name)},\"duration_hours\":$hours,\"gpus_per_container\":$gpus,\"hardware_id\":$hardware,\"location_ids\":$places,\"container_config\":{$inner},\"registry_config\":{$from}}", key, false))
+}
+
+// ── Answering ────────────────────────────────────────────────────────────────
+
+/// The words before io.net's own when a call fails.
+priv fn RigCall.failure(r: RigCall) -> str {
+    match r.way {
+        .TryKey => "",
+        .AllRigs | .FindRigs => "failed to list deployments: ",
+        .Hardware => "failed to list hardware types: failed to get max GPUs per container: ",
+        .Places => "failed to list locations: ",
+        .Replicas => "failed to get available replicas: ",
+        .RigPrice => "failed to get price estimation: ",
+        .FreeName => "failed to check cluster name availability: ",
+        .StartRig => "failed to deploy container: ",
+        .OneRig => "failed to get deployment details: ",
+        .RigLogs => "failed to get container logs: ",
+        .Boxes => "failed to list containers: ",
+        .OneBox => "failed to get container details: ",
+        .ChangeRig => "failed to update deployment: ",
+        .NameFirst => "failed to check name availability: ",
+        .NewName => "failed to update cluster name: ",
+        .Longer => "failed to extend deployment: ",
+        .EndRig => "failed to delete deployment: ",
+    }
+}
+
+/// Carries a call to io.net on with its reply.
+pub fn rig_step(mut e: Errand, status: u16, reply: str) -> Next needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let kept = std.mem.replace(mut e.rig, .None)
+    let .Some(r) = move kept else { return .Done(refuse("The call was lost")) }
+    if status < 400 && r.way is .NameFirst && reply.trim() == "true" {
+        let call = rig_ask(.Put, "/clusters/${percent(r.id)}/update-name", "{\"cluster_name\":${jstr(r.text)}}", rig_key(), false)
+        if move call is .Some(upstream) {
+            r.way = .NewName
+            e.rig = .Some(move r)
+            return .Call(upstream)
+        }
+    }
+    let out = if status >= 400 {
+        let c = std.json.Cursor.new(std.bytes.of_str(reply))
+        let told = rig_text(c, "detail")
+        let plain = "API request failed with status $status"
+        let more = if r.way is .TryKey || reply.trim().is_empty() { "" } else { ": ${if reply.len() > 500 { std.text.from_utf8_lossy(std.bytes.of_str(reply)[0..500]) } else { reply.clone() }}" }
+        refuse("${r.failure()}${if told.is_empty() { "$plain$more" } else { told }}")
+    } else { r.answer(reply) }
+    if std.mem.replace(mut r.audit, .None) is .Some(a) { a.end(out, e.rid)? }
+    .Done(out)
+}
+
+priv fn RigCall.answer(r: RigCall, reply: str) -> http.Response needs { std.sys.Clock } {
+    if r.way is .RigLogs { return ok_data(jstr(reply)) }
+    let whole = std.json.Cursor.new(std.bytes.of_str(reply))
+    if (try whole.raw()).is_err() { return refuse("${r.failure()}io.net sent no JSON") }
+    // Most replies are inside `data`.
+    let inner = rig_raw(whole, "data", "{}")
+    let d = std.json.Cursor.new(std.bytes.of_str(inner))
+    match r.way {
+        .TryKey => {
+            let (kinds, free) = rig_hardware(d)
+            ok_data("{\"hardware_count\":${kinds.len()},\"total_available\":$free}")
+        },
+        .Hardware => {
+            let (kinds, free) = rig_hardware(d)
+            ok_data("{\"hardware_types\":${jlist(kinds)},\"total\":${kinds.len()},\"total_available\":$free}")
+        },
+        .AllRigs | .FindRigs => r.rigs(d),
+        .Places => {
+            let out: Vec<str> = []
+            let free: i64 = 0
+            for raw in rig_list(d, "locations") {
+                let c = std.json.Cursor.new(std.bytes.of_str(raw))
+                free += rig_int(c, "available")
+                let fields: Vec<str> = ["\"id\":${rig_int(c, "id")}", "\"name\":${jstr(rig_text(c, "name"))}"]
+                let iso = rig_text(c, "iso2").trim().upper()
+                if !iso.is_empty() { fields.push("\"iso2\":${jstr(iso)}") }
+                for one in rig_pick(c, ["region", "country", "latitude", "longitude", "available", "description"]) { fields.push(one.clone()) }
+                out.push("{${std.text.join(fields, ",")}}")
+            }
+            let told = rig_int(d, "total")
+            ok_data("{\"locations\":${jlist(out)},\"total\":${if told != 0 { told } else if free != 0 { free } else { out.len().to_i64() }}}")
+        },
+        .Replicas => {
+            let out: Vec<str> = []
+            for raw in rig_list(whole, "data") {
+                let c = std.json.Cursor.new(std.bytes.of_str(raw))
+                out.push("{\"location_id\":${rig_int(c, "id")},\"location_name\":${jstr(rig_text(c, "name"))},\"hardware_id\":${r.id},\"hardware_name\":\"\",\"available_count\":${rig_int(c, "available_replicas")},\"max_gpus\":${r.gpus}}")
+            }
+            ok_data("{\"replicas\":${jlist(out)}}")
+        },
+        .RigPrice => {
+            let total = rig_real(d, "total_cost_usdc")
+            let work = total - rig_real(d, "ionet_fee") - rig_real(d, "currency_conversion_fee")
+            ok_data("{\"estimated_cost\":${jnum(total)},\"currency\":${jstr(r.currency.upper())},\"price_breakdown\":{\"compute_cost\":${jnum(work)},\"total_cost\":${jnum(total)},\"hourly_rate\":${jnum(total / r.hours.to_f64())}},\"estimation_valid\":true}")
+        },
+        .FreeName => ok_data("{\"available\":${reply.trim() == "true"},\"name\":${jstr(r.text)}}"),
+        .NameFirst => refuse("deployment name is not available, please choose a different name"),
+        .NewName => ok_data("{\"id\":${jstr(r.id)},\"message\":${jstr(rig_text(whole, "message"))},\"name\":${jstr(r.text)},\"status\":${jstr(rig_text(whole, "status"))}}"),
+        .StartRig => ok_data("{\"deployment_id\":${jstr(rig_text(whole, "deployment_id"))},\"message\":\"Deployment created successfully\",\"status\":${jstr(rig_text(whole, "status"))}}"),
+        .ChangeRig => ok_data("{\"deployment_id\":${jstr(rig_text(whole, "deployment_id"))},\"status\":${jstr(rig_text(whole, "status"))}}"),
+        .EndRig => ok_data("{\"deployment_id\":${jstr(rig_text(whole, "deployment_id"))},\"message\":\"Deployment termination requested successfully\",\"status\":${jstr(rig_text(whole, "status"))}}"),
+        .OneRig => ok_data(rig_detail(d)),
+        .Longer => ok_data(rig_line(d, r.id, rig_int(d, "total_gpus"))),
+        .Boxes => {
+            let out: Vec<str> = []
+            for raw in rig_list(d, "workers") { out.push(rig_box(std.json.Cursor.new(std.bytes.of_str(raw)), "")) }
+            ok_data("{\"containers\":${jlist(out)},\"total\":${rig_int(d, "total")}}")
+        },
+        .OneBox => ok_data(rig_box(whole, r.id)),
+        .RigLogs => ok_empty(),
+    }
+}
+
+/// The kinds of hardware as JSON, and how many are free in all.
+priv fn rig_hardware(d: std.json.Cursor) -> (Vec<str>, i64) {
+    let out: Vec<str> = []
+    let free: i64 = 0
+    for raw in rig_list(d, "hardware") {
+        let c = std.json.Cursor.new(std.bytes.of_str(raw))
+        let id = rig_int(c, "hardware_id")
+        let name = rig_text(c, "hardware_name").trim().clone()
+        if name.is_empty() { name = "Hardware $id" }
+        let count = rig_int(c, "available")
+        free += count
+        let brand = rig_text(c, "brand_name").trim().clone()
+        let more = "${if brand.is_empty() { "" } else { ",\"brand_name\":${jstr(brand)}" }}${if count == 0 { "" } else { ",\"available_count\":$count" }}"
+        out.push("{\"id\":$id,\"name\":${jstr(name)},\"gpu_type\":\"\",\"gpu_memory\":0,\"max_gpus\":${rig_int(c, "max_gpus_per_container")},\"hourly_rate\":0,\"available\":${count > 0}$more}")
+    }
+    let told = rig_int(d, "total")
+    (out, if told != 0 { told } else { free })
+}
+
+priv fn rig_left(minutes: i64) -> str {
+    let hours = minutes / 60
+    let rest = minutes % 60
+    if hours > 0 { "$hours hour $rest minutes" } else if rest > 0 { "$rest minutes" } else { "completed" }
+}
+
+/// A deployment as a line of the console's list.
+priv fn rig_line(c: std.json.Cursor, name: str, count: i64) -> str needs { std.sys.Clock } {
+    let made = rig_time(rig_text(c, "created_at"))
+    if made == 0 { made = now_s() }
+    let left = rig_int(c, "compute_minutes_remaining")
+    let brand = rig_text(c, "brand_name")
+    let hardware = rig_text(c, "hardware_name")
+    let out = "{\"brand_name\":${jstr(brand)},\"completed_percent\":${jnum(rig_real(c, "completed_percent"))},\"compute_minutes_remaining\":$left,\"compute_minutes_served\":${rig_int(c, "compute_minutes_served")},"
+    out.push("\"container_name\":${jstr(name)},\"created_at\":$made,\"deployment_name\":${jstr(name)},\"description\":\"\",\"hardware_info\":${jstr("$brand $hardware x$count")},\"hardware_name\":${jstr(hardware)},")
+    out.push("\"hardware_quantity\":$count,\"id\":${jstr(rig_text(c, "id"))},\"instance_count\":$count,\"model_name\":\"\",\"model_version\":\"\",\"provider\":\"io.net\",\"resource_config\":{\"cpu\":\"\",\"gpu\":\"$count\",\"memory\":\"\"},")
+    out.push("\"status\":${jstr(rig_text(c, "status").lower())},\"time_remaining\":\"${rig_left(left)}\",\"time_remaining_minutes\":$left,\"type\":\"Container\",\"updated_at\":$made}")
+    out
+}
+
+priv fn RigCall.rigs(r: RigCall, d: std.json.Cursor) -> http.Response needs { std.sys.Clock } {
+    let out: Vec<str> = []
+    let names: Vec<str> = ["running", "completed", "failed", "deployment requested", "termination requested", "destroyed"]
+    let counts: Vec<i64> = [0, 0, 0, 0, 0, 0]
+    for raw in rig_list(d, "deployments") {
+        let c = std.json.Cursor.new(std.bytes.of_str(raw))
+        let state = rig_text(c, "status").trim().lower()
+        let known = false
+        for i in 0..names.len() { if names[i] == state { counts[i] = counts[i] + 1; known = true } }
+        if !known { names.push(state); counts.push(1) }
+        let name = rig_text(c, "name")
+        if r.way is .FindRigs && !r.text.is_empty() && !name.lower().contains(r.text) { continue }
+        out.push(rig_line(c, name, rig_int(c, "hardware_quantity")))
+    }
+    let total = rig_int(d, "total")
+    let more = ""
+    if r.way is .FindRigs {
+        if !r.text.is_empty() { total = out.len().to_i64() }
+    } else {
+        let parts: Vec<str> = ["\"all\":$total"]
+        for i in 0..names.len() { parts.push("${jstr(names[i])}:${counts[i]}") }
+        more = ",\"status_counts\":{${std.text.join(parts, ",")}}"
+    }
+    ok_data("{\"items\":${jlist(out)},\"page\":${r.page},\"page_size\":${r.size}$more,\"total\":$total}")
+}
+
+priv fn rig_detail(c: std.json.Cursor) -> str {
+    let made = rig_time(rig_text(c, "created_at"))
+    let gpus = rig_int(c, "total_gpus")
+    let id = rig_text(c, "id")
+    let places: Vec<str> = []
+    for raw in rig_list(c, "locations") {
+        let p = std.json.Cursor.new(std.bytes.of_str(raw))
+        places.push("{\"id\":${rig_int(p, "id")},\"iso2\":${jstr(rig_text(p, "iso2"))},\"name\":${jstr(rig_text(p, "name"))}}")
+    }
+    let inner = rig_raw(c, "container_config", "{}")
+    let config = std.json.Cursor.new(std.bytes.of_str(inner))
+    let out = "{\"amount_paid\":${jnum(rig_real(c, "amount_paid"))},\"brand_name\":${jstr(rig_text(c, "brand_name"))},\"completed_percent\":${jnum(rig_real(c, "completed_percent"))},\"compute_minutes_remaining\":${rig_int(c, "compute_minutes_remaining")},\"compute_minutes_served\":${rig_int(c, "compute_minutes_served")},"
+    out.push("\"container_config\":{\"entrypoint\":${rig_raw(config, "entrypoint", "null")},\"env_variables\":${rig_raw(config, "env_variables", "null")},\"traffic_port\":${rig_int(config, "traffic_port")},\"image_url\":${jstr(rig_text(config, "image_url"))}},")
+    out.push("\"created_at\":$made,\"deployment_name\":${jstr(id)},\"description\":\"\",\"gpus_per_container\":${rig_int(c, "gpus_per_container")},\"hardware_id\":${rig_int(c, "hardware_id")},\"hardware_name\":${jstr(rig_text(c, "hardware_name"))},\"id\":${jstr(id)},")
+    out.push("\"instance_count\":${rig_int(c, "total_containers")},\"locations\":${jlist(places)},\"model_name\":\"\",\"model_version\":\"\",\"resource_config\":{\"cpu\":\"\",\"gpu\":\"$gpus\",\"memory\":\"\"},\"status\":${jstr(rig_text(c, "status").lower())},")
+    out.push("\"total_containers\":${rig_int(c, "total_containers")},\"total_gpus\":$gpus,\"updated_at\":$made}")
+    out
+}
+
+/// One container. `rig` names its deployment where the console wants it.
+priv fn rig_box(c: std.json.Cursor, rig: str) -> str {
+    let events: Vec<str> = []
+    for raw in rig_list(c, "container_events") {
+        let e = std.json.Cursor.new(std.bytes.of_str(raw))
+        events.push("{\"message\":${jstr(rig_text(e, "message"))},\"time\":${rig_time(rig_text(e, "time"))}}")
+    }
+    let whose = if rig.is_empty() { "" } else { "\"deployment_id\":${jstr(rig)}," }
+    let out = "{\"brand_name\":${jstr(rig_text(c, "brand_name"))},\"container_id\":${jstr(rig_text(c, "container_id"))},\"created_at\":${rig_time(rig_text(c, "created_at"))},$whose\"device_id\":${jstr(rig_text(c, "device_id"))},"
+    out.push("\"events\":${jlist(events)},\"gpus_per_container\":${rig_int(c, "gpus_per_container")},\"hardware\":${jstr(rig_text(c, "hardware"))},\"public_url\":${jstr(rig_text(c, "public_url"))},\"status\":${jstr(rig_text(c, "status").trim().lower())},\"uptime_percent\":${rig_int(c, "uptime_percent")}}")
+    out
+}

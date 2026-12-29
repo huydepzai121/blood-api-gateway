@@ -172,7 +172,7 @@ priv fn is_secret(key: str) -> bool {
         "EpayKey" | "StripeApiSecret" | "StripeWebhookSecret" | "SMTPToken" | "ResendApiKey" | "WorkerValidKey" | "TurnstileSecretKey" | "GitHubClientSecret" | "discord.client_secret"
         | "oidc.client_secret" | "TelegramBotToken" | "telegram.client_secret" | "LinuxDOClientSecret" | "WeChatServerToken"
         | "CreemApiKey" | "CreemWebhookSecret" | "WaffoApiKey" | "WaffoPrivateKey" | "WaffoSandboxApiKey" | "WaffoSandboxPrivateKey" | "WaffoPancakePrivateKey"
-        | "payment_setting.epay_merchant_private_key" => true,
+        | "payment_setting.epay_merchant_private_key" | "model_deployment.ionet.api_key" => true,
         _ => false,
     }
 }

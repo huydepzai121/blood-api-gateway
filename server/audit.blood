@@ -78,7 +78,8 @@ priv fn route_name(path: str) -> str {
     let before = ""
     for one in path.split("/") {
         let part = one.clone()
-        let shown = if !part.is_empty() && (try std.num.parse_u64(part)).ok().is_some() { ":id" } else if before == "sessions" && part != "revoke-others" && !part.is_empty() { ":session_id" } else { part.clone() }
+        let known = part == "settings" || part == "test-connection" || part == "price-estimation"
+        let shown = if before == "deployments" && !part.is_empty() && !known { ":id" } else if !part.is_empty() && (try std.num.parse_u64(part)).ok().is_some() { ":id" } else if before == "sessions" && part != "revoke-others" && !part.is_empty() { ":session_id" } else { part.clone() }
         before = part
         out.push(shown)
     }
@@ -163,7 +164,7 @@ pub fn Audit.of(req: http.Request, path: str) -> Option<Audit> needs { sql.Db, s
         "channel" | "log" | "redemption" | "option" | "models" | "vendors" => true,
         "user" => asked == "POST /api/user" || asked == "PUT /api/user" || asked == "POST /api/user/manage" || asked == "POST /api/user/topup/complete" || route.starts_with("/api/user/:id"),
         "subscription" => route.starts_with("/api/subscription/admin"),
-        "system-info" | "system-task" => true,
+        "system-info" | "system-task" | "deployments" => true,
         _ => false,
     }
     if !office { return .None }
@@ -271,6 +272,9 @@ pub fn Audit.of(req: http.Request, path: str) -> Option<Audit> needs { sql.Db, s
         "POST /api/models" => a.listed("model.create"),
         "PUT /api/models" => a.listed("model.update"),
         "DELETE /api/models/:id" | "POST /api/models/:id/delete" => a.listed("model.delete"),
+        "POST /api/deployments" => a.listed("deployment.create"),
+        "PUT /api/deployments/:id" => a.listed("deployment.update"),
+        "DELETE /api/deployments/:id" | "POST /api/deployments/:id/delete" => a.listed("deployment.delete"),
         "POST /api/vendors" => a.listed("vendor.create"),
         "PUT /api/vendors" => a.listed("vendor.update"),
         "DELETE /api/vendors/:id" | "POST /api/vendors/:id/delete" => a.listed("vendor.delete"),
