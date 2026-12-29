@@ -1250,7 +1250,7 @@ priv fn square_row(s: State, at: u64, mut v: web.View<Msg>) {
             box(mut v, "-ml-1.5 max-w-full") { v =>
                 box(mut v, "flex max-w-full min-w-0 items-center gap-1 overflow-hidden") { v =>
                     for g in o.enable_groups {
-                        badge(GROUP_BADGE, g, mut v)
+                        badge(group_ink(GROUP_BADGE, g), group_label(g), mut v)
                     }
                 }
             }
@@ -1551,7 +1551,7 @@ priv fn group_prices(s: State, o: Offer, mut v: web.View<Msg>) {
                 for g in chain {
                     leaf(mut v, "span", "text-muted-foreground/40", "→")
                     span(mut v, "flex items-center gap-1") { v =>
-                        badge(GROUP_BADGE, g, mut v)
+                        badge(group_ink(GROUP_BADGE, g), group_label(g), mut v)
                     }
                 }
             }
@@ -1598,7 +1598,7 @@ priv fn group_prices(s: State, o: Offer, mut v: web.View<Msg>) {
                                 v.td { v =>
                                     v.class(SQ_CELL)
                                     v.attr("data-slot", "table-cell")
-                                    badge(GROUP_BADGE, g, mut v)
+                                    badge(group_ink(GROUP_BADGE, g), group_label(g), mut v)
                                 }
                                 num_cell(PLAIN_TD_DIM, "${trim_decimal(q.ratio(g), 4)}x", mut v)
                                 for k in kinds {
@@ -1726,7 +1726,7 @@ priv fn model_health(s: State, mut v: web.View<Msg>) {
                                             v.td { v =>
                                                 v.class(SQ_CELL)
                                                 v.attr("data-slot", "table-cell")
-                                                badge(GROUP_BADGE, g.group, mut v)
+                                                badge(group_ink(GROUP_BADGE, g.group), group_label(g.group), mut v)
                                             }
                                             num_cell(PLAIN_TD_END, speed_text(g.avg_tps), mut v)
                                             num_cell(PLAIN_TD_END, delay_text(g.avg_ttft_ms), mut v)

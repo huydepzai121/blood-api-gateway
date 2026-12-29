@@ -1,7 +1,7 @@
 /// Channels: the upstream accounts that relay requests are sent to.
 namespace server
 
-priv const CHANNEL_COLUMNS: str = "id, type AS kind, key, status, name, weight, created_time, test_time, response_time, base_url, models, \"group\" AS grp, used_quota, model_mapping, priority, auto_ban, tag, remark, test_model, openai_organization, balance, balance_updated_time, balance_error, plugin"
+priv const CHANNEL_COLUMNS: str = "id, type AS kind, key, status, name, weight, created_time, test_time, response_time, base_url, models, \"group\" AS grp, used_quota, model_mapping, priority, auto_ban, tag, remark, test_model, openai_organization, balance, balance_updated_time, balance_error, plugin, settings"
 
 pub const CHANNEL_ENABLED: i64 = 1
 /// Turned off by the gateway itself.
@@ -17,6 +17,8 @@ pub struct Channel {
     pub balance_error: str,
     /// The task plugin a channel of the type Task Plugin or New API is bound to, or "".
     pub plugin: str,
+    /// See `Watch`.
+    pub settings: str,
 }
 
 /// The fields a console may send. A missing field keeps the stored value on update.
@@ -38,6 +40,7 @@ pub struct ChannelForm {
     remark: Option<str> = .None,
     test_model: Option<str> = .None,
     openai_organization: Option<str> = .None,
+    settings: Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -52,7 +55,7 @@ pub fn Channel.json(c: Channel) -> str {
     out.push("\"group\":${jstr(c.grp)},\"used_quota\":${c.used_quota},\"model_mapping\":${jopt(c.model_mapping)},")
     out.push("\"status_code_mapping\":\"\",\"priority\":${c.priority},\"auto_ban\":${c.auto_ban},\"other_info\":\"\",\"tag\":${jopt(c.tag)},")
     out.push("\"setting\":null,\"param_override\":null,\"header_override\":null,\"remark\":${jopt(c.remark)},")
-    out.push("\"channel_info\":{\"is_multi_key\":false,\"multi_key_size\":0,\"multi_key_status_list\":null,\"multi_key_polling_index\":0,\"multi_key_mode\":\"\"},\"settings\":\"\"}")
+    out.push("\"channel_info\":{\"is_multi_key\":false,\"multi_key_size\":0,\"multi_key_status_list\":null,\"multi_key_polling_index\":0,\"multi_key_mode\":\"\"},\"settings\":${jstr(c.settings)}}")
     out
 }
 
@@ -68,7 +71,7 @@ pub fn Channel.blank(kind: i64, key: str, base_url: str) -> Channel {
     Channel {
         id: 0, kind, key: key.clone(), status: 1, name: "", weight: 0, created_time: 0, test_time: 0, response_time: 0, base_url: base_url.clone(),
         models: "", grp: "default", used_quota: 0, model_mapping: .None, priority: 0, auto_ban: 1, tag: .None, remark: .None,
-        test_model: .None, openai_organization: .None, balance: 0.0, balance_updated_time: 0, balance_error: "", plugin: "",
+        test_model: .None, openai_organization: .None, balance: 0.0, balance_updated_time: 0, balance_error: "", plugin: "", settings: "",
     }
 }
 
@@ -175,6 +178,14 @@ pub fn list_channels(query: str) -> http.Response needs { sql.Db } fails { sql.E
     let group = query_value(query, "group")
     let status = query_value(query, "status")
     let parts: Vec<sql.Query> = []
+    let by_tag = query_value(query, "tag_mode") == "true"
+    if by_tag && !(word.is_empty() && model.is_empty()) {
+        // One channel that fits brings its whole tag.
+        let id = std.num.parse_i64(word) ?? -1
+        parts.push(sql"tag IN (SELECT tag FROM channels WHERE tag <> '' AND (id = $id OR name LIKE ${like_any(word)} ESCAPE '!' OR key = $word OR base_url LIKE ${like_any(word)} ESCAPE '!') AND models LIKE ${like_any(model)} ESCAPE '!')")
+        word = ""
+        model = ""
+    }
     if !word.is_empty() {
         let id = std.num.parse_i64(word) ?? -1
         parts.push(sql"(id = $id OR name LIKE ${like_any(word)} ESCAPE '!' OR key = $word OR base_url LIKE ${like_any(word)} ESCAPE '!')")
@@ -201,11 +212,24 @@ pub fn list_channels(query: str) -> http.Response needs { sql.Db } fails { sql.E
         "response_time" => "response_time",
         "test_time" => "test_time",
         "used_quota" => "used_quota",
+        "balance" => "balance",
         "weight" => "weight",
         _ => "priority",
     }
     let order = sql.unsafe_raw("$column $dir, id DESC")
-    let rows = sql"SELECT ${sql.unsafe_raw(CHANNEL_COLUMNS)} FROM channels $narrowed ORDER BY $order LIMIT ${page.size} OFFSET ${page.offset()}".query_as<Channel>()?
+    let rows: Vec<Channel> = []
+    if by_tag {
+        let tagged = parts.clone()
+        let (tags, count) = tag_page(mut tagged, page.size, page.offset())?
+        total = count
+        for tag in tags {
+            let own = parts.clone()
+            own.push(sql"tag = $tag")
+            for c in sql"SELECT ${sql.unsafe_raw(CHANNEL_COLUMNS)} FROM channels ${sql.where_all(own)} ORDER BY $order".query_as<Channel>()? { rows.push(c.clone()) }
+        }
+    } else {
+        rows = sql"SELECT ${sql.unsafe_raw(CHANNEL_COLUMNS)} FROM channels $narrowed ORDER BY $order LIMIT ${page.size} OFFSET ${page.offset()}".query_as<Channel>()?
+    }
     let items: Vec<str> = []
     for c in rows { items.push(c.json()) }
     let joined = std.text.join(counts, ",")
@@ -216,7 +240,7 @@ pub fn list_channels(query: str) -> http.Response needs { sql.Db } fails { sql.E
 priv struct KindCount { kind: i64, n: i64 }
 
 /// Trimmed, de-duplicated model names joined with commas.
-priv fn clean_csv(text: str) -> str {
+pub fn clean_csv(text: str) -> str {
     let out: Vec<str> = []
     for part in text.replace("\n", ",").split(",") {
         let item = part.trim()
@@ -247,7 +271,7 @@ pub fn add_channel(req: http.Request) -> http.Response needs { sql.Db, std.sys.C
     for raw in keys {
         let key = raw.trim()
         if !key.is_empty() {
-            let id = sql"INSERT INTO channels(type, key, status, name, weight, created_time, base_url, models, \"group\", model_mapping, priority, auto_ban, tag, remark, test_model, openai_organization) VALUES(${f.kind ?? 1}, $key, ${f.status ?? 1}, $name, ${f.weight ?? 0}, $now, $base, $models, $group_or_default, ${f.model_mapping}, ${f.priority ?? 0}, ${f.auto_ban ?? 1}, ${f.tag}, ${f.remark}, ${f.test_model}, ${f.openai_organization}) RETURNING id".scalar<i64>()?
+            let id = sql"INSERT INTO channels(type, key, status, name, weight, created_time, base_url, models, \"group\", model_mapping, priority, auto_ban, tag, remark, test_model, openai_organization, settings) VALUES(${f.kind ?? 1}, $key, ${f.status ?? 1}, $name, ${f.weight ?? 0}, $now, $base, $models, $group_or_default, ${f.model_mapping}, ${f.priority ?? 0}, ${f.auto_ban ?? 1}, ${f.tag}, ${f.remark}, ${f.test_model}, ${f.openai_organization}, ${Watch.edited(f.settings ?? "", "")}) RETURNING id".scalar<i64>()?
             results.push("{\"channel_id\":$id,\"input_index\":${ids.len()}}")
             ids.push("$id")
         }
@@ -273,7 +297,8 @@ pub fn update_channel(req: http.Request) -> http.Response needs { sql.Db } fails
     let tag = f.tag ?? (old.tag ?? "")
     let remark = f.remark ?? (old.remark ?? "")
     let test_model = f.test_model ?? (old.test_model ?? "")
-    let _ = sql"UPDATE channels SET type = ${f.kind ?? old.kind}, key = $key, name = $name, weight = ${f.weight ?? old.weight}, base_url = $base, models = $models, \"group\" = $group, model_mapping = nullif($mapping, ''), priority = ${f.priority ?? old.priority}, auto_ban = ${f.auto_ban ?? old.auto_ban}, tag = nullif($tag, ''), remark = nullif($remark, ''), test_model = nullif($test_model, '') WHERE id = ${old.id}".exec()?
+    let settings = if f.settings is .Some(sent) { Watch.edited(sent, old.settings) } else { old.settings.clone() }
+    let _ = sql"UPDATE channels SET type = ${f.kind ?? old.kind}, key = $key, name = $name, weight = ${f.weight ?? old.weight}, base_url = $base, models = $models, \"group\" = $group, model_mapping = nullif($mapping, ''), priority = ${f.priority ?? old.priority}, auto_ban = ${f.auto_ban ?? old.auto_ban}, tag = nullif($tag, ''), remark = nullif($remark, ''), test_model = nullif($test_model, ''), settings = $settings WHERE id = ${old.id}".exec()?
     let .Some(now) = Channel.find(old.id) else { return refuse("Channel not found") }
     ok_data(now.json())
 }
@@ -325,7 +350,7 @@ pub fn copy_channel(id: i64, query: str) -> http.Response needs { sql.Db, std.sy
     let suffix = if query.contains("suffix=") { query_value(query, "suffix") } else { "_copy" }
     let keep = match query_value(query, "reset_balance") { "false" | "0" | "f" | "F" | "FALSE" | "False" => true, _ => false }
     let name = "${c.name}$suffix"
-    let made = sql"INSERT INTO channels(type, key, status, name, weight, created_time, base_url, models, \"group\", model_mapping, priority, auto_ban, tag, remark, test_model, openai_organization, balance, balance_updated_time, balance_error, used_quota) SELECT type, key, status, $name, weight, ${now_s()}, base_url, models, \"group\", model_mapping, priority, auto_ban, tag, remark, test_model, openai_organization, CASE WHEN $keep THEN balance ELSE 0 END, balance_updated_time, balance_error, CASE WHEN $keep THEN used_quota ELSE 0 END FROM channels WHERE id = $id RETURNING id".scalar<i64>()?
+    let made = sql"INSERT INTO channels(type, key, status, name, weight, created_time, base_url, models, \"group\", model_mapping, priority, auto_ban, tag, remark, test_model, openai_organization, settings, balance, balance_updated_time, balance_error, used_quota) SELECT type, key, status, $name, weight, ${now_s()}, base_url, models, \"group\", model_mapping, priority, auto_ban, tag, remark, test_model, openai_organization, settings, CASE WHEN $keep THEN balance ELSE 0 END, balance_updated_time, balance_error, CASE WHEN $keep THEN used_quota ELSE 0 END FROM channels WHERE id = $id RETURNING id".scalar<i64>()?
     ok_data("{\"id\":$made}")
 }
 

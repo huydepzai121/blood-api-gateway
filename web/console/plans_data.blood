@@ -286,10 +286,7 @@ pub fn item_label(items: [ShopItem], id: str) -> str {
 
 /// The colour of a group's name: the same name always has the same one.
 pub fn group_class(base: str, name: str) -> str {
-    let colours: [str; 15] = ["text-warning", "text-chart-1", "text-chart-2", "text-success", "text-muted-foreground", "text-chart-1", "text-info", "text-chart-3", "text-warning", "text-chart-5", "text-chart-4", "text-destructive", "text-chart-2", "text-chart-4", "text-warning"]
-    let sum: u64 = 0
-    for c in name.chars() { sum += c.to_u64() }
-    base.replace("text-chart-1", colours[sum % 15])
+    base.replace("text-chart-1", tint(name))
 }
 
 priv fn ids(d: PlanDesk) -> str {

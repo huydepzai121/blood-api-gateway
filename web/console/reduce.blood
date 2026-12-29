@@ -48,6 +48,7 @@ priv const STORE_FOLD: u32 = 32
 priv const STORE_DRESS: u32 = 40
 priv const STORE_COLUMNS: u32 = 33
 priv const STORE_GEARS: u32 = 34
+priv const STORE_FLOCK: u32 = 35
 priv const COLUMNS_KEY: str = "blood:columns-off"
 priv const FOLD_KEY: str = "sidebar_state"
 priv const MEDIA_DARK: u32 = 16
@@ -137,7 +138,6 @@ pub enum Ask {
     DropKey
     SaveChannel(i64)
     ChannelStatus(i64)
-    ChannelStep
     DropChannel
     TestChannel
     /// A model of the test dialog, by its place, and the number of the dialog.
@@ -190,6 +190,8 @@ pub enum Ask {
     /// About deployments.
     Rig(RigAsk)
     Gear(GearAsk)
+    Flock(FlockAsk)
+    Watch(WatchAsk)
     /// The shops in Waffo Pancake, and a new shop with a product.
     Shops
     NewShop
@@ -251,6 +253,7 @@ pub struct Call {
 priv fn is_list(ask: Ask) -> bool {
     match ask {
         .CleanTask | .Nodes | .ActiveTasks | .TaskHistory | .LinkModels | .Catalog | .HealthAll | .Ranks | .HealthOne | .Keys | .Channels | .Logs | .Audit | .Drawings | .Works | .Found | .Person | .Stat | .Users | .Groups | .Codes | .Plans | .Subs | .Offers | .OwnSubs | .Me | .Sessions | .Orders | .Quote(_) | .Usage | .Models | .Vendors | .Options | .Uptime | .PageText => true,
+        .Flock(a) => a == FlockAsk.Models || a == FlockAsk.Known,
         .Rig(a) => a != RigAsk.Save && a != RigAsk.Drop,
         .Gear(a) => match a { .Option | .List | .Detail | .Versions | .Other | .Markets | .Offers | .Code | .Offer => true, _ => false },
         _ => false,
@@ -327,6 +330,7 @@ pub fn init(mut s: State, mut cmds: web.Cmds<Msg>) {
     cmds.storage_get(STORE_FOLD, FOLD_KEY)
     cmds.storage_get(STORE_COLUMNS, COLUMNS_KEY)
     cmds.storage_get(STORE_GEARS, "task-plugins-view-mode")
+    cmds.storage_get(STORE_FLOCK, "enable-tag-mode")
     cmds.clock(CLOCK_ID)
     cmds.storage_get(STORE_PREFS, PREFS_KEY)
     cmds.storage_get(STORE_LANG, LANG_KEY)
@@ -367,6 +371,7 @@ priv fn visit(mut s: State, to: Route, mut cmds: web.Cmds<Msg>) {
         if to_works { s.works = WorkBook {} }
         s.rigs = RigDesk { trusted: s.rigs.trusted }
         s.gears = GearDesk { table: s.gears.table }
+        s.flock = FlockDesk { tags: s.flock.tags }
     }
     s.route = next
     s.menu = .None
@@ -666,7 +671,7 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
             let group = if s.desk.group.is_empty() { "" } else { "&group=${web.percent_encode(s.desk.group)}" }
             send(
                 mut s, .Channels, "GET",
-                "$path?$page&keyword=$word&model=$model$status$kind$group&sort_by=${sort_key(s.sort)}&sort_order=$dir", "", mut cmds,
+                "$path?$page&keyword=$word&model=$model$status$kind$group&sort_by=${sort_key(s.sort)}&sort_order=$dir${if s.flock.tags { "&tag_mode=true" } else { "" }}", "", mut cmds,
             )
         }
         .Logs => {
@@ -1222,10 +1227,10 @@ pub fn State.field_text(s: State, field: Field) -> str {
         .ChannelModels => s.channel_form.typing.clone(),
         .ChannelPriority => s.channel_form.priority.clone(),
         .ChannelWeight => s.channel_form.weight.clone(),
-        .ChannelMapping => s.channel_form.mapping.clone(),
         .ChannelTestModel => s.channel_form.test_model.clone(),
         .ChannelTag => s.channel_form.tag.clone(),
         .ChannelRemark => s.channel_form.remark.clone(),
+        .ChannelIgnored => s.channel_form.ignored.clone(),
         .ProviderSearch => s.provider_word.clone(),
         .FilterKeyName => s.key_name.clone(),
         .FilterKeyText => s.key_text.clone(),
@@ -1302,6 +1307,7 @@ pub fn State.field_text(s: State, field: Field) -> str {
         .GateFind => s.gates.find.clone(),
         .RigWord => s.rigs.word.clone(),
         .Gear(f) => s.gears.typed(f),
+        .Flock(f) => s.flock.typed(f),
         .RigPart(n) => s.rigs.part(n.to_u64()),
         .GatePart(n) => s.gates.part(n.to_u64()),
         .OptionCell(row, col) => s.option_rows[row][col].clone(),
@@ -1453,6 +1459,7 @@ priv fn typed(mut s: State, field: Field, move text: str, mut cmds: web.Cmds<Msg
             cmds.timeout(TIMER_SEARCH, 500)
         }
         .Gear(f) => gear_typed(mut s, f, text),
+        .Flock(f) => flock_typed(mut s, f, text, mut cmds),
         .RigPart(n) => rig_typed(mut s, n.to_u64(), text, mut cmds),
         .GatePart(n) => if n.to_u64() < s.gates.parts.len() { s.gates.parts[n.to_u64()] = text },
         .KeyName => {
@@ -1489,10 +1496,10 @@ priv fn typed(mut s: State, field: Field, move text: str, mut cmds: web.Cmds<Msg
         }
         .ChannelPriority => s.channel_form.priority = text,
         .ChannelWeight => s.channel_form.weight = text,
-        .ChannelMapping => s.channel_form.mapping = text,
         .ChannelTestModel => s.channel_form.test_model = text,
         .ChannelTag => s.channel_form.tag = text,
         .ChannelRemark => s.channel_form.remark = text,
+        .ChannelIgnored => s.channel_form.ignored = text,
         .ProviderSearch => s.provider_word = text,
         .FilterKeyName => {
             s.key_name = text
@@ -1817,6 +1824,7 @@ priv fn State.key_status_of(s: State, id: i64) -> i64 {
 // ── Channels ─────────────────────────────────────────────────────────────────
 
 priv fn channel_form_of(c: ChannelRow) -> ChannelForm {
+    let w = watch_note(c.settings)
     ChannelForm {
         kind: c.kind,
         name: c.name.clone(),
@@ -1832,6 +1840,7 @@ priv fn channel_form_of(c: ChannelRow) -> ChannelForm {
         remark: (c.remark ?? "").clone(),
         auto_ban: (c.auto_ban ?? 1) != 0,
         status: c.status,
+        watched: w.on, synced: w.sync, ignored: joined(w.ignored, ","), checked: w.checked, found: w.found.clone(),
     }
 }
 
@@ -2136,11 +2145,22 @@ priv fn save_channel(mut s: State, mut cmds: web.Cmds<Msg>) {
         return
     }
     let mapping = s.channel_form.mapping.trim()
-    if !mapping.is_empty() && !(try std.json.decode<std.json.Value>(mapping)).is_ok() {
+    let problem = map_problem(mapping)
+    if !problem.is_empty() {
         s.channel_form.tab = 1
-        toast(mut s, false, "Model mapping must be valid JSON", mut cmds)
+        toast(mut s, false, problem, mut cmds)
         return
     }
+    if !s.flock.asked && !s.map_missing().is_empty() {
+        let same = false
+        for c in s.channels { if c.id == id { same = words(c.models) == s.channel_form.models && (c.model_mapping ?? "").trim() == mapping } }
+        if !same {
+            s.dialog = .MapMissing
+            cmds.focus_sel("[role=alertdialog]")
+            return
+        }
+    }
+    s.flock.asked = false
     s.busy = true
     let f = s.channel_form
     let fields: Vec<(str, str)> = [
@@ -2149,7 +2169,7 @@ priv fn save_channel(mut s: State, mut cmds: web.Cmds<Msg>) {
         ("priority", "${std.num.parse_i64(f.priority.trim()) ?? 0}"), ("weight", "${std.num.max(std.num.parse_i64(f.weight.trim()) ?? 0, 0)}"),
         ("model_mapping", json_text(mapping)), ("test_model", json_text(f.test_model.trim())), ("tag", json_text(f.tag.trim())),
         ("remark", json_text(f.remark.trim())), ("openai_organization", json_text(f.org.trim())),
-        ("auto_ban", if f.auto_ban { "1" } else { "0" }),
+        ("auto_ban", if f.auto_ban { "1" } else { "0" }), ("settings", json_text(watch_settings(f))),
     ]
     if !f.key.trim().is_empty() { fields.push(("key", json_text(f.key.trim()))) }
     if id == 0 {
@@ -3102,6 +3122,12 @@ priv fn menu_selector(m: Menu, s_mobile: bool) -> str {
         .RigBox => "#menu-rig-box",
         .RigStream => "#menu-rig-stream",
         .GearRow(i) => "#menu-gear-$i",
+        .FlockRow(id) => "#menu-flock-$id",
+        .FlockKnown => "#menu-flock-known",
+        .FlockGroups => "#menu-flock-groups",
+        .MapCell(id, left) => if left { "#map-from-$id" } else { "#map-to-$id" },
+        .MapRule => "#menu-map-rule",
+        .MapHelp => "#menu-map-help",
         .GearHelp => "#menu-gear-help",
         .GearOrder(n) => "#menu-gear-order-$n",
         .GearAgainst => "#menu-gear-against",
@@ -3601,6 +3627,8 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
         .GateJson => s.gates.json = !s.gates.json,
         .Rig(act) => rig_act(mut s, act, mut cmds),
         .Gear(act) => gear_act(mut s, act, mut cmds),
+        .Flock(act) => flock_act(mut s, act, mut cmds),
+        .Watch(act) => watch_act(mut s, act, mut cmds),
         .PancakeMake(sure) => {
             if s.gates.making || s.gates.looking || !s.pancake_ready() { return false }
             let back = s.gate("WaffoPancakeReturnURL").trim().clone()
@@ -3769,15 +3797,6 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             for c in s.channels { if c.id == id && c.status == 1 { to = 2 } }
             send(mut s, .ChannelStatus(to), "POST", "/api/channel/$id/status", "{\"status\":$to}", mut cmds)
         }
-        .ChannelStep(id, first, n) => {
-            for i in 0..s.channels.len() {
-                if s.channels[i].id == id {
-                    if first { s.channels[i].priority = n } else { s.channels[i].weight = n }
-                }
-            }
-            let name = if first { "priority" } else { "weight" }
-            send(mut s, .ChannelStep, "PUT", "/api/channel/", "{\"id\":$id,\"$name\":$n}", mut cmds)
-        }
         .ChannelTable(on) => s.channel_table = on,
         .DropModel(i) => {
             if i < s.channel_form.models.len() { let _ = s.channel_form.models.remove(i) catch { _ => return false } }
@@ -3804,6 +3823,10 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             cmds.focus_sel("#confirm-delete, #confirm-ask, #buy-balance")
         }
         .CloseDialog => {
+            if s.dialog == Dialog.Watch {
+                if s.busy { return true }
+                if s.watch.asking { s.watch.asking = false; return true }
+            }
             if s.desk.trial.why.is_some() || s.desk.trial.asking {
                 s.desk.trial.why = .None
                 s.desk.trial.asking = false
@@ -3811,6 +3834,7 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                 return true
             }
             if s.dialog == Dialog.TestModels { leave_tests(mut s) }
+            leave_names(mut s)
             if s.dialog == Dialog.Orders && s.wallet.finishing != 0 {
                 s.wallet.finishing = 0
                 s.busy = false
@@ -3916,7 +3940,9 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                     let how = "remove_from_channels=${s.drop_from_channels}&remove_pricing=${s.drop_price}"
                     send(mut s, .DropModel, "DELETE", "/api/models/$id?$how", "", mut cmds)
                 }
-                .Rig(_) | .GearUsed | .GearUpload | .GearSources => s.busy = false,
+                .Rig(_) | .GearUsed | .GearUpload | .GearSources | .FlockTag | .FlockEdit | .FlockMany | .MapAdd | .MapMissing | .Watch => s.busy = false,
+                .FlockDrop => send(mut s, .Flock(.Drop), "POST", "/api/channel/batch", "{\"ids\":${picked_json(s)}}", mut cmds),
+                .FlockStep => send(mut s, .Flock(.Step), "PUT", "/api/channel/tag", "{\"tag\":${json_text(s.flock.tag)},\"${if s.flock.first { "priority" } else { "weight" }}\":${s.flock.value}}", mut cmds),
                 .GearsOff => turn_gears(mut s, false, mut cmds),
                 .GearSwitch => switch_gear(mut s, "", mut cmds),
                 .GearDrop => drop_gear(mut s, "", mut cmds),
@@ -4533,6 +4559,9 @@ priv fn open_sheet(mut s: State, sheet: Sheet, mut cmds: web.Cmds<Msg>) {
             for c in s.channels { if c.id == id { s.channel_form = channel_form_of(c) } }
             s.editing_channel = id
             s.desk.pick = Pick {}
+            s.flock.map = map_edit(s.channel_form.mapping)
+            s.flock.asked = false
+            ask_known(mut s, mut cmds)
             cmds.focus_sel("[role=dialog]")
         }
         .PickProvider => {
@@ -4541,6 +4570,9 @@ priv fn open_sheet(mut s: State, sheet: Sheet, mut cmds: web.Cmds<Msg>) {
             if !(s.sheet is .Channel(_)) {
                 s.editing_channel = 0
                 s.channel_form = ChannelForm {}
+                s.flock.map = MapEdit {}
+                s.flock.asked = false
+                ask_known(mut s, mut cmds)
             }
             cmds.focus_sel("[role=dialog]")
         }
@@ -4608,6 +4640,10 @@ pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool 
             use_theme(s, mut cmds)
             return false
         }
+        .Storage(STORE_FLOCK, text) => if text == "true" && !s.flock.tags {
+            s.flock.tags = true
+            if s.route == Route.Channels && s.auth == Auth.In { load(mut s, mut cmds) }
+        } else { return false },
         .Storage(STORE_GEARS, text) => s.gears.table = text == "table",
         .Storage(STORE_COLUMNS, text) => {
             if text.is_empty() { return false }
@@ -4671,6 +4707,10 @@ pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool 
             }
             if s.dialog == Dialog.Hunt && k.key != "Escape" { return if k.composing { false } else { hunt_key(mut s, k.key, mut cmds) } }
             if k.key != "Escape" { return false }
+            if s.flock.writing != 0 {
+                s.flock.writing = 0
+                return true
+            }
             if s.menu != Menu.None {
                 s.menu = .None
             } else if s.dialog == Dialog.Orders && s.wallet.finishing != 0 {
@@ -4682,6 +4722,7 @@ pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool 
                 s.busy = false
             } else if s.dialog != Dialog.None {
                 if s.dialog == Dialog.TestModels { leave_tests(mut s) }
+                leave_names(mut s)
                 s.dialog = .None
                 s.busy = false
             } else if s.sheet != Sheet.None {
@@ -4967,6 +5008,9 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
                 s.paging.total = page.total
                 s.channels = page.items.clone()
                 s.desk.counts = page.type_counts.clone()
+                let still: Vec<i64> = []
+                for c in s.channels { if s.flock.picked.contains(c.id) { still.push(c.id) } }
+                s.flock.picked = still
                 for c in s.channels { if c.id == s.desk.of.id { s.desk.of = c.clone() } }
                 s.max_retries = page.max_retries
             } else {
@@ -5150,9 +5194,6 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
             if worked(mut s, r, if to == 1 { "Channel enabled successfully" } else { "Channel disabled successfully" }, mut cmds) {
                 load(mut s, mut cmds)
             }
-        }
-        .ChannelStep => {
-            if worked(mut s, r, "Channel updated successfully", mut cmds) { load(mut s, mut cmds) }
         }
         .Models => {
             s.loading = false
@@ -5779,6 +5820,8 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
         }
         .Rig(what) => rig_answer(mut s, what, r, body, mut cmds),
         .Gear(_) => {},
+        .Flock(what) => flock_answer(mut s, what, r, body, mut cmds),
+        .Watch(what) => watch_answer(mut s, what, r, body, mut cmds),
         .Shops => {
             s.gates.looking = false
             if (std.json.decode<PayState>(body) ?? PayState {}).message != "success" {

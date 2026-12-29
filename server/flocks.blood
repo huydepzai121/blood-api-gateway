@@ -1,0 +1,91 @@
+/// Channels by their tag: the list in groups, and changes to every channel with one tag.
+namespace server
+
+@derive(sql.Row)
+priv struct TagRow { tag: str }
+
+/// The tags on this page of the filtered channels, and how many tags there are.
+pub fn tag_page(mut parts: Vec<sql.Query>, size: i64, skip: i64) -> (Vec<str>, i64) needs { sql.Db } fails { sql.Error } {
+    parts.push(sql"tag IS NOT NULL AND tag <> ''")
+    let filter = sql.where_all(parts)
+    let total = sql"SELECT count(DISTINCT tag) FROM channels $filter".scalar<i64>()?
+    let out: Vec<str> = []
+    for r in sql"SELECT DISTINCT tag AS tag FROM channels $filter ORDER BY tag LIMIT $size OFFSET $skip".query_as<TagRow>()? { out.push(r.tag.clone()) }
+    (out, total)
+}
+
+@derive(std.Json)
+priv struct TagForm {
+    tag: str = "",
+    new_tag: Option<str> = .None,
+    priority: Option<i64> = .None,
+    weight: Option<i64> = .None,
+    model_mapping: Option<str> = .None,
+    models: Option<str> = .None,
+    groups: Option<str> = .None,
+}
+
+/// `POST /api/channel/tag/enabled` and `/tag/disabled`.
+pub fn switch_tag(req: http.Request, on: bool) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let f = std.json.decode_bytes<TagForm>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    if f.tag.is_empty() { return refuse("Invalid parameters") }
+    let _ = sql"UPDATE channels SET status = ${if on { 1i64 } else { 2i64 }} WHERE tag = ${f.tag}".exec()?
+    ok_empty()
+}
+
+/// `PUT /api/channel/tag`: what is sent replaces the value of every channel with the tag. An empty new name takes the tag away.
+pub fn edit_tag(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let f = std.json.decode_bytes<TagForm>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    if f.tag.is_empty() { return refuse("Tag cannot be empty") }
+    let sets: Vec<sql.Query> = []
+    if f.model_mapping is .Some(m) {
+        let text = m.trim()
+        if !text.is_empty() && !text.starts_with("{") { return refuse("Model mapping must be a valid JSON object") }
+        if !text.is_empty() && !(try std.json.decode<std.json.Value>(text)).is_ok() { return refuse("Model mapping must be valid JSON") }
+        let kept = if text == "{}" { "" } else { text }
+        sets.push(sql"model_mapping = nullif($kept, '')")
+    }
+    if f.models is .Some(m) {
+        let list = clean_csv(m)
+        if !list.is_empty() { sets.push(sql"models = $list") }
+    }
+    if f.groups is .Some(g) {
+        let list = clean_csv(g)
+        if !list.is_empty() { sets.push(sql"\"group\" = $list") }
+    }
+    if f.priority is .Some(n) { sets.push(sql"priority = $n") }
+    if f.weight is .Some(n) { sets.push(sql"weight = ${std.num.max(n, 0)}") }
+    if f.new_tag is .Some(name) { if name.trim() != f.tag { sets.push(sql"tag = nullif(${name.trim()}, '')") } }
+    if !sets.is_empty() { let _ = sql"UPDATE channels ${sql.set_all(sets)} WHERE tag = ${f.tag}".exec()? }
+    ok_empty()
+}
+
+/// `GET /api/channel/tag/models`: the longest list of models among the channels with the tag.
+pub fn tag_models(query: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let tag = query_value(query, "tag")
+    if tag.is_empty() { return json_reply(400, "{\"success\":false,\"message\":\"Tag cannot be empty\"}") }
+    let best = ""
+    let most: u64 = 0
+    for c in all_channels()? {
+        if (c.tag ?? "") == tag && !c.models.is_empty() && c.models.split(",").len() > most {
+            most = c.models.split(",").len()
+            best = c.models.clone()
+        }
+    }
+    ok_data(jstr(best))
+}
+
+/// `GET /api/channel/models`: the names to choose from, those of the channels and those with a price of their own.
+pub fn known_models() -> http.Response needs { sql.Db } fails { sql.Error } {
+    let seen: Vec<str> = []
+    for c in all_channels()? {
+        for part in c.models.split(",") {
+            let m = part.trim()
+            if !m.is_empty() && !seen.contains(m) { seen.push(m.clone()) }
+        }
+    }
+    seen.sort()
+    let out: Vec<str> = []
+    for m in seen { out.push("{\"id\":${jstr(m)},\"object\":\"model\"}") }
+    ok_data(jlist(out))
+}

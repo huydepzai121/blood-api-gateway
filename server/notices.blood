@@ -208,6 +208,17 @@ pub fn tell_admins(news: ChannelNews) needs { sql.Db, std.sys.Clock } fails { sq
     }
 }
 
+/// Tells the administrators who asked for news about their providers' models.
+pub fn tell_watchers(words: str -> (str, str)) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    for admin in sql"SELECT id FROM users WHERE status = 1 AND role >= $ROLE_ADMIN ORDER BY id".query_as<AdminRow>()? {
+        let .Some(u) = User.find(admin.id) else { continue }
+        let w = u.wishes()
+        if !(w.upstream_model_update_notify_enabled ?? false) { continue }
+        let (title, text) = words(w.language)
+        tell(u, w, Notice { kind: "channel_update", title, html: html_text(text), text })?
+    }
+}
+
 @derive(sql.Row)
 priv struct AdminRow { id: i64 }
 

@@ -288,10 +288,10 @@ pub fn draw_channel_sheet(s: State, id: i64, mut v: web.View<Msg>) {
                         v.attr("data-slot", "tabs-list")
                         v.attr("data-variant", "line")
                         v.attr("aria-label", "Channel configuration")
-                        form_tab(f.tab, 0, "Connection & Models", !f.name.is_empty() && !f.models.is_empty() && (id != 0 || !f.key.is_empty()), mut v)
-                        form_tab(f.tab, 1, "Routing & Mapping", id != 0, mut v)
-                        form_tab(f.tab, 2, "Request & Response", false, mut v)
-                        form_tab(f.tab, 3, "Other Settings", false, mut v)
+                        form_tab(f, 0, "Connection & Models", !f.name.is_empty() && !f.models.is_empty() && (id != 0 || !f.key.is_empty()), mut v)
+                        form_tab(f, 1, "Routing & Mapping", false, mut v)
+                        form_tab(f, 2, "Request & Response", false, mut v)
+                        form_tab(f, 3, "Other Settings", false, mut v)
                     }
                 }
                 v.div { v =>
@@ -302,6 +302,7 @@ pub fn draw_channel_sheet(s: State, id: i64, mut v: web.View<Msg>) {
                     match f.tab {
                         0 => connection_tab(s, id, mut v),
                         1 => routing_tab(s, mut v),
+                        3 => other_tab(s, mut v),
                         _ => later_tab(s, mut v),
                     }
                 }
@@ -347,7 +348,7 @@ priv fn quick_options(f: ChannelForm, mut v: web.View<Msg>) {
         quick_option("Don't charge failures without output", false, .Unavailable, mut v)
         quick_option("Auto-disable channel", f.auto_ban, .ChannelAutoBan, mut v)
         if lists_models(f.kind) {
-            quick_option("Detect model updates", false, .Unavailable, mut v)
+            quick_option("Detect model updates", f.watched, .Watch(.On), mut v)
         }
         if takes_sockets(f.kind) {
             quick_option("Responses WebSocket", false, .Unavailable, mut v)
@@ -382,21 +383,34 @@ priv fn quick_option(label: str, on: bool, msg: Msg, mut v: web.View<Msg>) {
     }
 }
 
-priv fn form_tab(now: u32, at: u32, label: str, ready: bool, mut v: web.View<Msg>) {
+priv fn form_tab(f: ChannelForm, at: u32, label: str, ready: bool, mut v: web.View<Msg>) {
+    let on = f.tab == at
+    let maps = if at == 1 { mapping_of(f.mapping).len() } else { 0 }
+    let set = (at == 1 && maps == 0 && (f.routed() || !f.mapping.trim().is_empty())) || (at == 3 && (f.watches() || f.noted()))
     v.button { v =>
         v.class(FORM_TAB)
         v.attr("type", "button")
         v.attr("role", "tab")
-        v.attr("aria-selected", if now == at { "true" } else { "false" })
-        if now == at { v.attr("data-active", "") }
+        v.attr("aria-selected", if on { "true" } else { "false" })
+        if on { v.attr("data-active", "") }
         v.attr("data-slot", "tabs-trigger")
         v.on_click(.ChannelTab(at))
         v.text(label)
-        if ready {
+        if maps > 0 {
+            v.span { v =>
+                v.class(TAB_COUNT)
+                v.attr("data-slot", "badge")
+                v.attr("data-variant", "secondary")
+                v.attr("aria-label", "$maps model mapping(s)")
+                v.text("$maps")
+            }
+        }
+        if ready || set {
             v.span { v =>
                 v.class("inline-flex shrink-0 items-center text-success")
                 v.attr("role", "img")
-                v.attr("aria-label", "Ready")
+                v.attr("aria-label", if ready { "Ready" } else { "Configured" })
+                v.attr("title", if ready { "Ready" } else { "Configured" })
                 icon(mut v, "check", "24", "size-3.5")
             }
         }
@@ -551,6 +565,7 @@ priv fn connection_tab(s: State, id: i64, mut v: web.View<Msg>) {
                                         v.on_input(.Type(.ChannelModels))
                                     }
                                 }
+                                map_hints(s, mut v)
                                 field_error(f.models_error, mut v)
                             }
                             form_models(s, mut v)
@@ -636,43 +651,7 @@ priv fn connection_tab(s: State, id: i64, mut v: web.View<Msg>) {
 
 priv fn routing_tab(s: State, mut v: web.View<Msg>) {
     box(mut v, "flex min-w-0 flex-col gap-5") { v =>
-        v.section { v =>
-            v.class(SECTION)
-            section_head(SECTION_ICON_INFO, "route", "Routing", "Priority, weight and labels for this channel.", mut v)
-            box(mut v, "grid gap-4 sm:grid-cols-2") { v =>
-                box(mut v, "grid gap-2") { v =>
-                    input_field(s, .ChannelPriority, "channel-priority", "Priority", "0", "", "Channels with a higher priority are used first.", mut v)
-                }
-                box(mut v, "grid gap-2") { v =>
-                    input_field(s, .ChannelWeight, "channel-weight", "Weight", "0", "", "Share of requests among channels with the same priority.", mut v)
-                }
-                input_field(s, .ChannelTestModel, "channel-test-model", "Test Model", "gpt-4o-mini", "", "", mut v)
-                input_field(s, .ChannelTag, "channel-tag", "Tag", "Optional tag", "", "", mut v)
-            }
-            input_field(s, .ChannelRemark, "channel-remark", "Remark", "Notes for administrators", "", "", mut v)
-        }
-        v.section { v =>
-            v.class(SECTION)
-            section_head(SECTION_ICON_MODELS, "boxes", "Model Mapping", "Sends a different model name upstream.", mut v)
-            v.div { v =>
-                v.class("grid gap-2")
-                v.attr("data-slot", "form-item")
-                v.label { v =>
-                    v.class(LABEL)
-                    v.attr("data-slot", "form-label")
-                    v.attr("for", "channel-mapping")
-                    v.text("Model Mapping (JSON)")
-                }
-                v.textarea { v =>
-                    v.class(KEY_AREA)
-                    v.attr("id", "channel-mapping")
-                    v.attr("rows", "5")
-                    v.attr("placeholder", "{\"gpt-4o\": \"gpt-4o-2024-08-06\"}")
-                    v.attr("data-slot", "form-control")
-                    v.prop_str("value", s.channel_form.mapping)
-                    v.on_input(.Type(.ChannelMapping))
-                }
-            }
-        }
+        map_section(s, mut v)
+        routing_block(s, mut v)
     }
 }

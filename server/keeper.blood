@@ -12,6 +12,8 @@ pub struct Desk {
     /// When channels were last tested and status pages last read, in seconds.
     tested: i64,
     asked: i64 = 0,
+    /// When the time of the last check of models was looked up.
+    looked: i64 = 0,
     /// The status pages asked last, so that a change shows at once.
     pages: str = "",
     /// The running test of all channels.
@@ -19,7 +21,7 @@ pub struct Desk {
     reported: i64 = 0,
 }
 
-priv struct Round { id: i64, weighs: bool = false, tells: bool = false, total: i64, done: i64 = 0, ok: i64 = 0, bad: i64 = 0, off: i64 = 0, on: i64 = 0 }
+priv struct Round { id: i64, weighs: bool = false, survey: Option<Survey> = .None, tells: bool = false, total: i64, done: i64 = 0, ok: i64 = 0, bad: i64 = 0, off: i64 = 0, on: i64 = 0 }
 
 priv enum Finding { Fine, Bad, Off, On }
 
@@ -27,12 +29,14 @@ priv enum Job {
     Test { flight: Flight, call: http.ClientRequest, mode: str }
     Pages(Vec<StatusPage>)
     Weigh { scale: Weighing, call: http.ClientRequest }
+    List { channel: i64, fetch: ModelFetch, call: http.ClientRequest }
 }
 
 priv enum News {
     Tested { channel: i64, mode: str, ms: i64, status: u16, reply: str, problem: str }
     Pages(str)
     Weighed { channel: i64, told: Result<f64, str> }
+    Listed { channel: i64, told: Result<Vec<str>, str> }
 }
 
 /// Does the jobs one after another until the server stops.
@@ -73,6 +77,22 @@ priv fn do_job(move job: Job) -> News needs { http.Client, std.sys.Clock } {
                 }
             }
             .Weighed { channel: id, told: .Err("The provider did not answer") }
+        },
+        .List { channel, fetch, call } => {
+            let f = fetch
+            let next = call
+            while true {
+                let (status, reply): (u16, str) = match try http.Client.execute(next) {
+                    .Ok(r) => (r.status, std.text.from_utf8_lossy(r.body)),
+                    .Err(_) => (502, ""),
+                }
+                match f.hear(status, reply) {
+                    .More(more) => next = more,
+                    .Got(list) => return .Listed { channel, told: .Ok(list) },
+                    .Lost(why) => return .Listed { channel, told: .Err(why) },
+                }
+            }
+            .Listed { channel, told: .Err("the provider did not answer") }
         },
         .Test { flight, call, mode } => {
             let from = std.sys.Clock.now()
@@ -145,9 +165,10 @@ priv fn look_around(desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { sql.Db,
                 }
                 tick_off(desk, .Fine)?
             },
+            .Listed { channel, told } => survey(desk, channel, told)?,
         }
     }
-    let (waiting, tested, asked, known) = std.sync.Shared.with_mutex(desk, { d => (d.waiting, d.tested, d.asked, d.pages.clone()) })
+    let (waiting, tested, asked, known, looked) = std.sync.Shared.with_mutex(desk, { d => (d.waiting, d.tested, d.asked, d.pages.clone(), d.looked) })
     if waiting > 0 { return }
     let jobs: Vec<Job> = []
     let round: Option<Round> = .None
@@ -187,6 +208,29 @@ priv fn look_around(desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { sql.Db,
             if r.total == 0 { r.close()? } else { round = .Some(r) }
         }
     }
+    if round is .None {
+        let wanted = active_chore("model_update")?
+        if wanted is .None && now - looked >= 60 {
+            looked = now
+            if check_is_due()? { wanted = .Some(queue_chore("model_update", "")?.0) }
+        }
+        if wanted is .Some(chore) {
+            let s = Survey { manual: chore.ask().manual }
+            for c in all_channels()? {
+                if !s.wants(c, now) { continue }
+                let fetch = ModelFetch.of(c)
+                let call: Option<http.ClientRequest> = if lists_no_models(c.kind) { .None } else { fetch.call() }
+                match move call {
+                    .Some(first) => jobs.push(.List { channel: c.id, fetch, call: first }),
+                    .None => s.note(c.id, .Err("the models of this channel cannot be listed"))?,
+                }
+            }
+            let r = Round { id: chore.id, survey: .Some(move s), total: jobs.len().to_i64() }
+            begin_chore(r.id)?
+            note_progress(r.id, 0, r.total)?
+            if r.total == 0 { r.close()? } else { round = .Some(r) }
+        }
+    }
     let list = if setting_on("console_setting.uptime_kuma_enabled") { setting("list.uptime") } else { "" }
     if list != known || (now - asked >= 60 && !list.is_empty()) {
         asked = now
@@ -195,6 +239,7 @@ priv fn look_around(desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { sql.Db,
     std.sync.Shared.with_mutex(desk, { mut d =>
         d.tested = tested
         d.asked = asked
+        d.looked = looked
         d.pages = move list
         d.round = round
         d.waiting = jobs.len().to_i64()
@@ -202,11 +247,26 @@ priv fn look_around(desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { sql.Db,
     })
 }
 
+/// Files one provider's list of models in the running round.
+priv fn survey(desk: std.sync.Shared<std.sync.Mutex<Desk>>, id: i64, told: Result<Vec<str>, str>) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let round = std.sync.Shared.with_mutex(desk, { mut d => std.mem.replace(mut d.round, .None) })
+    let .Some(r) = move round else { return }
+    if r.survey is .Some(now) {
+        let s = now.clone()
+        s.note(id, told)?
+        r.survey = .Some(move s)
+    }
+    r.done += 1
+    note_progress(r.id, r.done, r.total)?
+    if r.done >= r.total { return r.close()? }
+    std.sync.Shared.with_mutex(desk, { mut d => d.round = .Some(move r) })
+}
+
 /// Counts one finished job of the running round, and closes the round after its last.
 priv fn tick_off(desk: std.sync.Shared<std.sync.Mutex<Desk>>, found: Finding) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let round = std.sync.Shared.with_mutex(desk, { mut d =>
         if d.round is .Some(r) { let next = r.clone(); next.count(found); d.round = .Some(next) }
-        d.round
+        d.round.clone()
     })
     if round is .Some(r) {
         note_progress(r.id, r.done, r.total)?
@@ -226,6 +286,7 @@ priv fn Round.count(mut r: Round, found: Finding) {
 
 priv fn Round.close(r: Round) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     if r.weighs { return end_chore(r.id, "{\"queried\":${r.total}}", "")? }
+    if r.survey is .Some(s) { return end_chore(r.id, s.close()?, "")? }
     if r.tells { tell_admins(.Tested)? }
     end_chore(r.id, "{\"tested\":${r.total},\"succeeded\":${r.ok},\"failed\":${r.bad},\"disabled\":${r.off},\"enabled\":${r.on}}", "")?
 }

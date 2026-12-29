@@ -41,6 +41,7 @@ priv struct AuditBody {
     mode: str = "",
     method: str = "",
     scope: str = "",
+    tag: str = "",
     flow_token: str = "",
     preview: bool = false,
     key: str = "",
@@ -238,6 +239,21 @@ pub fn Audit.of(req: http.Request, path: str) -> Option<Audit> needs { sql.Db, s
             a.params.push(("sourceId", "$id"))
             a.params.push(("name", jstr(name)))
         },
+        "POST /api/channel/tag/enabled" | "POST /api/channel/tag/disabled" | "PUT /api/channel/tag" => {
+            let (name, verb) = if method == "PUT" { ("channel.tag_edit", "Edited") } else if asked.ends_with("enabled") { ("channel.tag_enable", "Enabled") } else { ("channel.tag_disable", "Disabled") }
+            a.done(name, "$verb channels with tag ${b.tag}")
+            a.params.push(("tag", jstr(b.tag)))
+        },
+        "POST /api/channel/upstream_updates/apply" => {
+            a.done("channel.upstream_apply", "Applied upstream model changes to channel (ID: ${b.id})")
+            a.params.push(("id", "${b.id}"))
+        },
+        "POST /api/channel/upstream_updates/apply_all" => {
+            let n = waiting_channels() ?? 0
+            a.done("channel.upstream_apply_all", "Applied upstream model changes to $n channels")
+            a.params.push(("count", "$n"))
+        },
+        "POST /api/channel/upstream_updates/detect_all" => a.done("channel.upstream_detect_all", "channel.upstream_detect_all"),
         "POST /api/channel/batch" | "POST /api/channel/batch/tag" | "POST /api/channel/status/batch" => {
             let ids = b.ids ?? []
             let n: i64 = 0

@@ -15,6 +15,8 @@ It is a modified version, started in December 2026, and not an official New API 
 - Plugins: the JavaScript plugins that New API ships (Alibaba, Doubao, Google, Hailuo, Kling, Suno, Vidu and others) run in an interpreter written in Blood, in `js/`. The page lists them, shows source, versions, differences, billing parameters and permissions, tries out a plugin, takes uploads and offers the marketplaces.
 - Channels: list, filters by status, provider and group, hidden columns, sort, create, edit, copy, enable, disable, delete, models fetched from the provider, balances of one or all channels, tests of one or many models on an endpoint of choice, and scheduled tests that switch channels off and on.
 - API keys: list, filter, create, edit, copy, enable, disable, delete, quota, expiry, group and model limits, and the list of API addresses. The tables of keys, users, codes, models and vendors have columns that can be hidden.
+- Many channels at once: batch mode, tag mode with settings for a whole tag, and a helper for model redirects with rules for many names.
+- Models of the providers: a preview of new and lost models before anything changes, scheduled checks of the watched channels, and automatic additions where wanted.
 - Notices of a low balance and of channels that were turned off or on, by e-mail, webhook, Bark or Gotify, with a filter (SSRF protection) on the addresses people may enter.
 - Models, their prices, and vendors. Model Square with filters, price table and a page for each model.
 - Users: list, create, edit, enable, disable, promote, delete, adjust quota.
@@ -38,7 +40,8 @@ It is a modified version, started in December 2026, and not an official New API 
 - Payment methods named by a react-icons name show no picture; a picture address works.
 - Passkey attestation is not checked, and domains are not compared with the public suffix list. Tested with Chromium's virtual authenticator, not with a real device.
 - E-mail needs a server with TLS 1.3 and a valid certificate; there is no way to skip the check, and no NTLM sign-in.
-- Exports of tables other than the usage logs, batch and tag modes of the channel list, upstream model updates, model and price sync.
+- Exports of tables other than the usage logs, model and price sync.
+- Channel options of the tabs "Request & Response" and "Channel Extra Settings" (overrides, proxy, HTTP version), and the floating panel that sets up redirects from a list of fetched models. On a phone the bar for marked channels is shown here, while New API hides it.
 - Plugins: those that relay chats or change requests on their way (they are listed, but do not run), the `openai_image` and `openai_responses` protocols, streamed submissions, Vertex AI's signed sign-in, `utils.fetch`, and prices by formula. Channel types that only exist through a plugin of your own can't be picked in the channel form.
 - The marketplace fills in the upload window instead of having its own install window; it shows no readme or change log, has no button to update everything, and does not check a list of withdrawn plugins.
 - Sora through `/v1/responses`, the notification address of a Midjourney order, and prices of tasks in steps.
@@ -88,7 +91,7 @@ python3 tools/billing.py                           # see its first lines
 RUN=folder node tools/settings-flow.cjs             # own database
 RUN=folder node tools/formats.mjs                   # official OpenAI, Claude and Gemini clients
 node tools/flow.cjs http://localhost:3000 shots     # empty database
-node tools/{account,auth,chat,playground,square,pay,stripe,twofa,passkey,checkin,audit,logs,system,plans,channels,notices,groups,cache,currency,look,tasks,gates,rigs,plugins}-flow.cjs # a test server; the first lines of each say what it needs
+node tools/{account,auth,chat,playground,square,pay,stripe,twofa,passkey,checkin,audit,logs,system,plans,channels,flocks,notices,groups,cache,currency,look,tasks,gates,rigs,plugins}-flow.cjs # a test server; the first lines of each say what it needs
 ```
 
 The browser tests need Playwright. Browsers allow passkeys on localhost only, so `tools/passkey-flow.cjs` wants `http://localhost:PORT`. They change settings and balances, so never run them against a real server.

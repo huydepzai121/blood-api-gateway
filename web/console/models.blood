@@ -1287,7 +1287,7 @@ priv fn model_links(s: State, mut v: web.View<Msg>) {
                     leaf(mut v, "h3", "font-medium", "Enable Groups")
                     box(mut v, "flex flex-wrap gap-2") { v =>
                         for g in m.enable_groups {
-                            badge(GROUP_BADGE, g, mut v)
+                            badge(group_ink(GROUP_BADGE, g), group_label(g), mut v)
                         }
                     }
                 }

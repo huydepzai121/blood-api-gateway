@@ -135,6 +135,8 @@ pub struct Errand {
     /// A list of models or a balance asked from a channel's provider.
     fetch: Option<ModelFetch> = .None,
     scale: Option<Weighing> = .None,
+    /// The channel whose settings note which models its provider has, or 0.
+    watched: i64 = 0,
     /// An order for a picture or a video.
     drawing: Option<DrawOrder> = .None,
     clip: Option<ClipOrder> = .None,

@@ -287,6 +287,7 @@ pub struct ChannelRow {
     pub auto_ban: Option<i64> = .None
     pub tag: Option<str> = .None
     pub remark: Option<str> = .None
+    pub settings: str = ""
 }
 
 @derive(std.Json)
