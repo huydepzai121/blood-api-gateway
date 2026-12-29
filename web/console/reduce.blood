@@ -124,6 +124,21 @@ pub enum Ask {
     Me
     Invite
     TopupInfo
+    Plans
+    SavePlan(i64)
+    /// A plan is offered now, or no longer.
+    SwitchPlan(bool)
+    ResetPlan
+    Subs
+    GrantPlan
+    EndSub
+    DropSub
+    ResetSubs
+    Offers
+    OwnSubs
+    PayFirst
+    /// 0 with balance, 1 by card, 2 on the shop page.
+    BuyPlan(u32)
     Redeem
     /// The price of an amount; `true` opens the confirmation with it.
     Quote(bool)
@@ -181,7 +196,7 @@ pub struct Call {
 
 priv fn is_list(ask: Ask) -> bool {
     match ask {
-        .CleanTask | .Nodes | .ActiveTasks | .TaskHistory | .LinkModels | .Catalog | .HealthAll | .Ranks | .HealthOne | .Keys | .Channels | .Logs | .Audit | .Stat | .Users | .Groups | .Codes | .Me | .Sessions | .Orders | .Quote(_) | .Usage | .Models | .Vendors | .Options | .Uptime | .PageText => true,
+        .CleanTask | .Nodes | .ActiveTasks | .TaskHistory | .LinkModels | .Catalog | .HealthAll | .Ranks | .HealthOne | .Keys | .Channels | .Logs | .Audit | .Stat | .Users | .Groups | .Codes | .Plans | .Subs | .Offers | .OwnSubs | .Me | .Sessions | .Orders | .Quote(_) | .Usage | .Models | .Vendors | .Options | .Uptime | .PageText => true,
         _ => false,
     }
 }
@@ -587,6 +602,11 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
             let base = if s.is_admin() && !s.log.mine { "/api/log" } else { "/api/log/self" }
             send(mut s, .Logs, "GET", "$base/?$page&$query", "", mut cmds)
             send(mut s, .Stat, "GET", "$base/stat?$query", "", mut cmds)
+            if s.is_admin() && !s.log.mine {
+                send(mut s, .Plans, "GET", "/api/subscription/admin/plans", "", mut cmds)
+            } else {
+                send(mut s, .OwnSubs, "GET", "/api/subscription/self", "", mut cmds)
+            }
         }
         .System => {
             load_nodes(mut s, mut cmds)
@@ -672,6 +692,8 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
             send(mut s, .Invite, "GET", "/api/user/aff", "", mut cmds)
             s.wallet.amount = ""
             send(mut s, .TopupInfo, "GET", "/api/user/topup/info", "", mut cmds)
+            send(mut s, .Offers, "GET", "/api/subscription/plans", "", mut cmds)
+            send(mut s, .OwnSubs, "GET", "/api/subscription/self", "", mut cmds)
         }
         .Security => {
             send(mut s, .Me, "GET", "/api/user/self", "", mut cmds)
@@ -688,6 +710,11 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
             }
             let path = if word.is_empty() && status.is_empty() { "/api/redemption/" } else { "/api/redemption/search" }
             send(mut s, .Codes, "GET", "$path?$page&keyword=$word$status", "", mut cmds)
+        }
+        .Plans => {
+            s.loading = true
+            send(mut s, .Plans, "GET", "/api/subscription/admin/plans", "", mut cmds)
+            if s.groups.len() < 2 { send(mut s, .Groups, "GET", "/api/group/", "", mut cmds) }
         }
         _ => {},
     }
@@ -1065,6 +1092,17 @@ pub fn State.field_text(s: State, field: Field) -> str {
         .CodeName => s.code_form.name.clone(),
         .CodeQuota => s.code_form.quota.clone(),
         .CodeCount => s.code_form.count.clone(),
+        .PlanTitle => s.plans.form.title.clone(),
+        .PlanSubtitle => s.plans.form.subtitle.clone(),
+        .PlanPrice => s.plans.form.price.clone(),
+        .PlanQuota => s.plans.form.quota.clone(),
+        .PlanLimit => s.plans.form.limit.clone(),
+        .PlanOrder => s.plans.form.order.clone(),
+        .PlanLength => s.plans.form.length.clone(),
+        .PlanSeconds => s.plans.form.seconds.clone(),
+        .PlanCycleSeconds => s.plans.form.cycle_seconds.clone(),
+        .PlanStripe => s.plans.form.stripe.clone(),
+        .PlanCreem => s.plans.form.creem.clone(),
         .RedeemCode => s.redeem_text.clone(),
         .TopupAmount => s.wallet.amount.clone(),
         .TransferAmount => s.transfer.clone(),
@@ -1335,6 +1373,29 @@ priv fn typed(mut s: State, field: Field, move text: str, mut cmds: web.Cmds<Msg
             s.code_form.count = text
             s.code_form.count_error = ""
         }
+        .PlanTitle => {
+            s.plans.form.title = text
+            s.plans.form.title_error = ""
+        }
+        .PlanSubtitle => s.plans.form.subtitle = text,
+        .PlanPrice => {
+            s.plans.form.price = text
+            s.plans.form.price_error = ""
+        }
+        .PlanQuota => {
+            s.plans.form.quota = text
+            s.plans.form.quota_error = ""
+        }
+        .PlanLimit => s.plans.form.limit = text,
+        .PlanOrder => s.plans.form.order = text,
+        .PlanLength => {
+            s.plans.form.length = text
+            s.plans.form.length_error = ""
+        }
+        .PlanSeconds => s.plans.form.seconds = text,
+        .PlanCycleSeconds => s.plans.form.cycle_seconds = text,
+        .PlanStripe => s.plans.form.stripe = text,
+        .PlanCreem => s.plans.form.creem = text,
     }
 }
 
@@ -1777,6 +1838,42 @@ priv fn save_code(mut s: State, mut cmds: web.Cmds<Msg>) {
     send(mut s, .SaveCode(id), if id == 0 { "POST" } else { "PUT" }, "/api/redemption/", body, mut cmds)
 }
 
+// ── Subscriptions ────────────────────────────────────────────────────────────
+
+priv fn load_subs(mut s: State, user: i64, mut cmds: web.Cmds<Msg>) {
+    s.plans.subs_busy = true
+    send(mut s, .Subs, "GET", "/api/subscription/admin/users/$user/subscriptions", "", mut cmds)
+}
+
+priv fn pick_for_plan(mut s: State, i: u64, mut cmds: web.Cmds<Msg>) {
+    let menu = s.menu
+    s.menu = .None
+    let group = if i == 0 || i > s.groups.len() { "" } else { s.groups[i - 1].clone() }
+    match menu {
+        .PlanUp => s.plans.form.up = group,
+        .PlanDown => s.plans.form.down = group,
+        .PlanUnit => if i < PLAN_UNITS.len() { s.plans.form.unit = PLAN_UNITS[i].0.clone() },
+        .PlanCycle => if i < PLAN_CYCLES.len() { s.plans.form.cycle = PLAN_CYCLES[i].0.clone() },
+        .SubPlan => if i < s.plans.rows.len() { s.plans.picked = s.plans.rows[i].id },
+        .BuyWay => s.plans.way = i,
+        .PayFirst => if i < PAY_FIRST.len() {
+            // Shown at once; the answer, or the next look at the server, puts a refusal right.
+            s.plans.own.billing_preference = PAY_FIRST[i].0.clone()
+            send(mut s, .PayFirst, "PUT", "/api/subscription/self/preference", json_object([("billing_preference", json_text(PAY_FIRST[i].0))]), mut cmds)
+        },
+        _ => {},
+    }
+}
+
+priv fn buy_plan(mut s: State, how: u32, mut cmds: web.Cmds<Msg>) {
+    let .BuyPlan(id) = s.dialog else { return }
+    if s.busy { return }
+    s.busy = true
+    let door = match how { 0 => "balance", 1 => "stripe", _ => "epay" }
+    let way = if how == 2 { s.wallet.way_part(s.plans.way, "type") } else { "" }
+    send(mut s, .BuyPlan(how), "POST", "/api/subscription/$door/pay", json_object([("plan_id", "$id"), ("payment_method", json_text(way))]), mut cmds)
+}
+
 // ── Events ───────────────────────────────────────────────────────────────────
 
 // ── Models ───────────────────────────────────────────────────────────────────
@@ -1986,6 +2083,15 @@ priv fn menu_selector(m: Menu, s_mobile: bool) -> str {
         .FormGroup => "#menu-form-group",
         .CodeRow(id) => "#menu-code-$id",
         .CodeStatus => "#menu-code-status",
+        .PlanSort(n) => "#menu-plan-sort-$n",
+        .PlanUp => "#menu-plan-up",
+        .PlanDown => "#menu-plan-down",
+        .PlanUnit => "#menu-plan-unit",
+        .PlanCycle => "#menu-plan-cycle",
+        .SubPlan => "#menu-sub-plan",
+        .SubRow(id) => "#menu-sub-$id",
+        .PayFirst => "#menu-pay-first",
+        .BuyWay => "#menu-buy-way",
         .DashStep => "#menu-dash-step",
         .PrefRange => "#menu-pref-range",
         .PrefStep => "#menu-pref-step",
@@ -2551,7 +2657,12 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             s.drop_price = false
             s.menu = .None
             s.dialog = d
-            cmds.focus_sel("#confirm-delete")
+            s.plans.advance = true
+            if d is .BuyPlan(_) {
+                let ways = s.wallet.shop_ways()
+                s.plans.way = if ways.is_empty() { 0 } else { ways[0] }
+            }
+            cmds.focus_sel("#confirm-delete, #confirm-ask, #buy-balance")
         }
         .CloseDialog => {
             if s.dialog == Dialog.Orders && s.wallet.finishing != 0 {
@@ -2604,6 +2715,17 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                 .ResetStep(id) => ask_proof(mut s, .ResetStep(id), mut cmds),
                 .StepSetup => s.busy = false,
                 .DeleteCode(id) => send(mut s, .DropCode, "POST", "/api/redemption/$id/delete", "", mut cmds),
+                .SwitchPlan(id) => {
+                    let on = !s.plans.find(id).enabled
+                    send(mut s, .SwitchPlan(on), "PATCH", "/api/subscription/admin/plans/$id", "{\"enabled\":$on}", mut cmds)
+                }
+                .ResetPlan(id) => send(mut s, .ResetPlan, "POST", "/api/subscription/admin/plans/$id/subscriptions/reset", "{\"advance_reset_time\":${s.plans.advance}}", mut cmds),
+                .ResetSubs(id) => if s.sheet is .Subs(user) {
+                    send(mut s, .ResetSubs, "POST", "/api/subscription/admin/users/$user/subscriptions/reset", "{\"plan_id\":$id,\"advance_reset_time\":${s.plans.advance}}", mut cmds)
+                },
+                .EndSub(id) => send(mut s, .EndSub, "POST", "/api/subscription/admin/user_subscriptions/$id/invalidate", "", mut cmds),
+                .DropSub(id) => send(mut s, .DropSub, "DELETE", "/api/subscription/admin/user_subscriptions/$id", "", mut cmds),
+                .BuyPlan(_) => s.busy = false,
                 .ClearCodes => send(mut s, .DropDeadCodes, "POST", "/api/redemption/invalid/clear", "", mut cmds),
                 .EndSession(i) => {
                     let sid = s.sessions[i].sid.clone()
@@ -2816,6 +2938,38 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             send(mut s, .CodeStatus(to), "PUT", "/api/redemption/?status_only=true", "{\"id\":$id,\"status\":$to}", mut cmds)
         }
         .CodeExpiry(days) => s.code_form.expires_at = if days == 0 { 0 } else { s.now + days * 86_400 },
+        .SortPlans(n, up) => {
+            s.menu = .None
+            s.plans.sort = .Some(n)
+            s.plans.sort_up = up
+        }
+        .PlanPick(i) => pick_for_plan(mut s, i, mut cmds),
+        .PlanFlip(n) => match n {
+            0 => s.plans.form.enabled = !s.plans.form.enabled,
+            1 => s.plans.form.by_balance = !s.plans.form.by_balance,
+            2 => s.plans.form.overflow = !s.plans.form.overflow,
+            _ => s.plans.advance = !s.plans.advance,
+        },
+        .SavePlan => {
+            cmds.prevent_default()
+            let .Plan(id) = s.sheet else { return false }
+            if s.busy || !s.plans.form.check() { return true }
+            s.busy = true
+            let at = if id == 0 { "" } else { "/$id" }
+            let body = s.plans.form.body()
+            send(mut s, .SavePlan(id), if id == 0 { "POST" } else { "PUT" }, "/api/subscription/admin/plans$at", body, mut cmds)
+        }
+        .GrantPlan => {
+            let .Subs(user) = s.sheet else { return false }
+            if s.busy || s.plans.picked == 0 { return false }
+            s.busy = true
+            send(mut s, .GrantPlan, "POST", "/api/subscription/admin/users/$user/subscriptions", "{\"plan_id\":${s.plans.picked}}", mut cmds)
+        }
+        .SubsReload => {
+            s.plans.spin = true
+            send(mut s, .OwnSubs, "GET", "/api/subscription/self", "", mut cmds)
+        }
+        .BuyPlan(how) => buy_plan(mut s, how, mut cmds),
         .Redeem => {
             cmds.prevent_default()
             if s.busy { return false }
@@ -3150,6 +3304,17 @@ priv fn open_sheet(mut s: State, sheet: Sheet, mut cmds: web.Cmds<Msg>) {
                 }
             }
             cmds.focus_sel("#name")
+        }
+        .Plan(id) => {
+            s.plans.form = if id == 0 { PlanForm {} } else { PlanForm.of(s.plans.find(id)) }
+            cmds.focus_sel("#title")
+        }
+        .Subs(id) => {
+            s.plans.picked = 0
+            s.plans.subs = []
+            send(mut s, .Plans, "GET", "/api/subscription/admin/plans", "", mut cmds)
+            load_subs(mut s, id, mut cmds)
+            cmds.focus_sel("[role=dialog]")
         }
         .Vendor(id) => {
             s.vendor_form = VendorForm {}
@@ -4093,6 +4258,89 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
             let ok = worked(mut s, r, "Successfully deleted $n invalid redemption codes", mut cmds)
             s.dialog = .None
             if ok { load(mut s, mut cmds) }
+        }
+        .Plans => {
+            let got = std.json.decode<PlansReply>(body) ?? PlansReply { message: r.message.clone() }
+            if got.success { s.plans.rows = plans_of(got) } else { toast(mut s, false, got.message, mut cmds) }
+            if s.route == Route.Plans {
+                s.loading = false
+                s.paging.total = s.plans.rows.len().to_i64()
+                s.paging.page = std.num.min(s.paging.page, s.paging.pages())
+            }
+        }
+        .SavePlan(id) => {
+            if worked(mut s, r, if id == 0 { "Create succeeded" } else { "Update succeeded" }, mut cmds) {
+                s.sheet = .None
+                load(mut s, mut cmds)
+            }
+        }
+        .SwitchPlan(on) => {
+            if worked(mut s, r, if on { "Has been enabled" } else { "Has been disabled" }, mut cmds) {
+                s.dialog = .None
+                load(mut s, mut cmds)
+            }
+        }
+        .Subs => {
+            s.plans.subs_busy = false
+            let got = std.json.decode<SubsReply>(body) ?? SubsReply { message: r.message.clone() }
+            if !got.success { return toast(mut s, false, got.message, mut cmds) }
+            s.plans.subs = []
+            for one in got.data { s.plans.subs.push(one.subscription.clone()) }
+        }
+        .ResetPlan | .ResetSubs | .GrantPlan | .EndSub | .DropSub => {
+            let news = (std.json.decode<SubNewsReply>(body) ?? SubNewsReply {}).data
+            let done = match ask {
+                .ResetPlan | .ResetSubs => s.say("Reset {{count}} active subscriptions", [("count", "${news.reset_count}")]),
+                .GrantPlan => if news.message.is_empty() { "Added successfully" } else { news.message.clone() },
+                .EndSub => if news.message.is_empty() { "Has been invalidated" } else { news.message.clone() },
+                _ => "Deleted successfully",
+            }
+            let ok = worked(mut s, r, done, mut cmds)
+            if ok && ask == Ask.GrantPlan { s.plans.picked = 0 }
+            if ok || !(ask == Ask.ResetPlan) { s.dialog = .None }
+            if ok && s.sheet is .Subs(user) {
+                load_subs(mut s, user, mut cmds)
+                // The person may have moved to another group.
+                load(mut s, mut cmds)
+            }
+        }
+        .Offers => {
+            s.plans.offers_ready = true
+            let got = std.json.decode<PlansReply>(body) ?? PlansReply { message: r.message.clone() }
+            if got.success { s.plans.offers = plans_of(got) } else { toast(mut s, false, got.message, mut cmds) }
+        }
+        .OwnSubs => {
+            s.plans.own_ready = true
+            s.plans.spin = false
+            let got = std.json.decode<OwnReply>(body) ?? OwnReply { message: r.message.clone() }
+            if got.success { s.plans.own = got.data.clone() } else { toast(mut s, false, got.message, mut cmds) }
+        }
+        .PayFirst => {
+            let now = (std.json.decode<SubNewsReply>(body) ?? SubNewsReply {}).data.billing_preference
+            if worked(mut s, r, "Updated successfully", mut cmds) {
+                if !now.is_empty() { s.plans.own.billing_preference = now }
+            } else {
+                send(mut s, .OwnSubs, "GET", "/api/subscription/self", "", mut cmds)
+            }
+        }
+        .BuyPlan(how) => {
+            s.busy = false
+            let good = if how == 0 { r.success } else { (std.json.decode<PayState>(body) ?? PayState {}).message == "success" }
+            if good {
+                s.dialog = .None
+                if how == 1 {
+                    cmds.port(LINK_OPENER, "{\"url\":${json_text((std.json.decode<PayLinkReply>(body) ?? PayLinkReply {}).data.pay_link)}}")
+                } else if how == 2 {
+                    cmds.port(PAY_FORM, body)
+                } else {
+                    send(mut s, .Me, "GET", "/api/user/self", "", mut cmds)
+                }
+                toast(mut s, true, match how { 0 => "Subscription purchased successfully", 1 => "Payment page opened", _ => "Payment initiated" }, mut cmds)
+                send(mut s, .OwnSubs, "GET", "/api/subscription/self", "", mut cmds)
+            } else {
+                let why = if how == 0 { r.message.clone() } else { (std.json.decode<PayReply>(body) ?? PayReply {}).data }
+                toast(mut s, false, if why.is_empty() { "Payment request failed" } else { why }, mut cmds)
+            }
         }
         .TestChannel => {
             let name = "Channel"

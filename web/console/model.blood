@@ -40,6 +40,7 @@ pub enum Route {
     Audit
     System
     Users
+    Plans
     Codes
     Wallet
     Profile
@@ -124,6 +125,18 @@ pub enum Menu {
     FormGroup
     CodeRow(i64)
     CodeStatus
+    PlanSort(u32)
+    /// Choices in the form of a plan.
+    PlanUp
+    PlanDown
+    PlanUnit
+    PlanCycle
+    /// The plan to give, and the menu of one subscription, in a person's drawer.
+    SubPlan
+    SubRow(i64)
+    /// In the wallet: what pays first, and the way to pay for a plan.
+    PayFirst
+    BuyWay
     DashStep
     PrefRange
     PrefStep
@@ -154,6 +167,10 @@ pub enum Sheet {
     User(i64)
     /// Redemption code being edited, or 0 for new ones.
     Code(i64)
+    /// Plan being edited, or 0 for a new one.
+    Plan(i64)
+    /// The subscriptions of a person.
+    Subs(i64)
     /// The model in `State.model_form`.
     Model
     /// Vendor being edited, or 0 for a new one.
@@ -174,6 +191,14 @@ pub enum Dialog {
     DeleteUser(i64)
     DeleteCode(i64)
     ClearCodes
+    /// Offers a plan or takes it back, and gives everyone on it their quota back.
+    SwitchPlan(i64)
+    ResetPlan(i64)
+    /// Gives one person back the quota of this plan.
+    ResetSubs(i64)
+    EndSub(i64)
+    DropSub(i64)
+    BuyPlan(i64)
     AdjustQuota(i64)
     /// Asks for the password before the change in `State.proof`.
     Verify
@@ -371,6 +396,17 @@ pub enum Field {
     CodeName
     CodeQuota
     CodeCount
+    PlanTitle
+    PlanSubtitle
+    PlanPrice
+    PlanQuota
+    PlanLimit
+    PlanOrder
+    PlanLength
+    PlanSeconds
+    PlanCycleSeconds
+    PlanStripe
+    PlanCreem
     RedeemCode
     TopupAmount
     TransferAmount
@@ -594,6 +630,16 @@ pub enum Msg {
     /// Days until new codes run out, or 0 for never.
     CodeExpiry(i64)
     SaveCode
+    SortPlans(u32, bool)
+    /// A line of the open choice menu about plans.
+    PlanPick(u64)
+    /// A switch: 0 offered, 1 can be bought with balance, 2 balance pays on, 3 the next refill moves too.
+    PlanFlip(u32)
+    SavePlan
+    GrantPlan
+    SubsReload
+    /// Buys the open plan: 0 with balance, 1 by card, 2 on the shop page.
+    BuyPlan(u32)
     Redeem
     TopupPreset(i64)
     /// Opens the confirmation for this way to pay.
@@ -1044,6 +1090,7 @@ pub struct State {
     pub code_word: str = ""
     pub code_status: i64 = 0
     pub code_form: CodeForm = CodeForm {}
+    pub plans: PlanDesk = PlanDesk {}
 
     /// Usage rows of the open dashboard page, oldest first, and the time they cover.
     pub usage: Vec<UsageRow> = []
@@ -1165,7 +1212,7 @@ pub fn State.open(init_state: str) -> State {
 
 /// Logs show 100 lines a page, 20 on a phone, the admin lists 10 on a phone, and other lists 20.
 pub fn first_page(r: Route, narrow: bool) -> Paging {
-    let short = r == Route.Channels || r == Route.Users || r == Route.Codes || r == Route.Models || r == Route.Vendors
+    let short = r == Route.Channels || r == Route.Users || r == Route.Codes || r == Route.Plans || r == Route.Models || r == Route.Vendors
     Paging { size: if r == Route.Logs { if narrow { 20 } else { 100 } } else if short && narrow { 10 } else { 20 } }
 }
 
@@ -1228,6 +1275,7 @@ pub fn route_of(target: str) -> Route {
         "/system-info" => return .System,
         "/users" => return .Users,
         "/redemption-codes" => return .Codes,
+        "/subscriptions" => return .Plans,
         "/playground" => return .Playground,
         "/chat2link" => return .ChatJump,
         "/wallet" => return .Wallet,
@@ -1279,6 +1327,7 @@ pub fn route_path(r: Route) -> str {
         .System => "/system-info",
         .Users => "/users",
         .Codes => "/redemption-codes",
+        .Plans => "/subscriptions",
         .Playground => "/playground",
         .Chat(n) => "/chat/$n",
         .ChatJump => "/chat2link",
@@ -1337,6 +1386,7 @@ pub fn route_title(r: Route) -> str {
         .System => "System Info",
         .Users => "Users",
         .Codes => "Redemption Codes",
+        .Plans => "Subscriptions",
         .Playground => "Playground",
         .Chat(_) | .ChatJump => "Chat",
         .Wallet => "Wallet",
@@ -1396,7 +1446,7 @@ pub const ROLE_ROOT: i64 = 100
 /// Pages only administrators can open.
 pub fn is_admin_page(r: Route) -> bool {
     match r {
-        .Channels | .Users | .Codes | .DashUsers | .Models | .Vendors | .Deployments | .Settings(_) => true,
+        .Channels | .Users | .Codes | .Plans | .System | .DashUsers | .Models | .Vendors | .Deployments | .Settings(_) => true,
         _ => false,
     }
 }

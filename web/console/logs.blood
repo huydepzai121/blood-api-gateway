@@ -540,7 +540,7 @@ priv fn log_row(s: State, i: u64, admin: bool, mut v: web.View<Msg>) {
             v.td { v =>
                 v.class(LOG_TD)
                 v.attr("data-slot", "table-cell")
-                log_cost(l, mut v)
+                log_cost(s, l, mut v)
             }
         }
         if s.shows_log("Timing", admin) {
@@ -605,13 +605,32 @@ priv fn throughput(l: LogRow, mut v: web.View<Msg>) {
     }
 }
 
-priv fn log_cost(l: LogRow, mut v: web.View<Msg>) {
+priv fn log_cost(s: State, l: LogRow, mut v: web.View<Msg>) {
     if l.kind == 2 || l.kind == 6 {
+        let x = log_extra(l)
+        let by_plan = x.billing_source == "subscription"
         box(mut v, "inline-flex w-fit items-center gap-1.5") { v =>
             v.span { v =>
                 v.class(LOG_COST)
                 v.attr("data-slot", "status-badge")
-                leaf(mut v, "span", "whitespace-nowrap", "$$${log_dollars(l.quota)}")
+                if by_plan {
+                    v.span { v =>
+                        v.class("inline-flex shrink-0 cursor-help items-center")
+                        v.attr("role", "img")
+                        v.attr("aria-label", "Subscription")
+                        v.attr("title", "Subscription")
+                        icon(mut v, "svg-1449", "24", "size-3.5")
+                    }
+                } else if x.billing_source == "wallet" && s.names_payer() {
+                    v.span { v =>
+                        v.class("inline-flex shrink-0 cursor-help items-center")
+                        v.attr("role", "img")
+                        v.attr("aria-label", "Wallet")
+                        v.attr("title", "Wallet")
+                        icon(mut v, "svg-204a", "24", "size-3.5")
+                    }
+                }
+                leaf(mut v, "span", "whitespace-nowrap", "$$${log_dollars(if by_plan && x.subscription_consumed >= 0 { x.subscription_consumed } else { l.quota })}")
             }
         }
     }
@@ -702,7 +721,7 @@ priv fn log_card(s: State, i: u64, mut v: web.View<Msg>) {
                     }
                 }
                 box(mut v, CARD_COST) { v =>
-                    log_cost(l, mut v)
+                    log_cost(s, l, mut v)
                 }
             }
             box(mut v, "grid min-w-0 grid-cols-2 items-stretch gap-x-3") { v =>

@@ -7,6 +7,7 @@ It is a modified version, started in December 2026, and not an official New API 
 
 - First-run setup, sign in, sign up, sign out, session refresh, list of signed-in devices, consent to the user agreement and privacy policy.
 - E-mail through SMTP or Resend: codes for new accounts, password resets, changing the address, address rules. Sign-in through GitHub, Discord, LinuxDO and OpenID Connect, and binding them to an account.
+- Two-factor sign-in with backup codes, Turnstile, daily check-in, and menu entries an administrator hides.
 - The public home page and its footer, Rankings, and chat presets: pages inside the console, apps that open from an API key, CC Switch and AstrLink.
 - Overview and dashboards: balance, usage, charts by model and by user, announcements, API addresses, FAQ, Uptime Kuma status, model health.
 - Channels: list, filter, sort, create, edit, enable, disable, delete, connection test, and scheduled tests that switch channels off and on.
@@ -14,23 +15,24 @@ It is a modified version, started in December 2026, and not an official New API 
 - Models, their prices, and vendors. Model Square with filters, price table and a page for each model.
 - Users: list, create, edit, enable, disable, promote, delete, adjust quota.
 - Redemption codes, the wallet, invitation rewards, and online top-up through Stripe Checkout or an Epay gateway with MD5 signatures.
+- Subscription plans: bought with balance, through Epay or Stripe, or given by an administrator; quotas that fill up again, group changes while a plan lasts, a limit per person, and the choice of what pays first.
 - Playground: streamed replies, editing, asking again, parameters, reasoning, export.
-- Usage logs.
+- Usage Logs with details, time ranges, columns and CSV export, Audit Logs, and System Info with servers, background tasks and log cleanup.
 - The console in seven languages: English, Vietnamese, Chinese (simplified and traditional), French, Japanese and Russian.
 - System settings: all 39 pages open and save. Settings that nothing uses yet say so when saved.
 - `POST /v1/chat/completions`, `/v1/messages` (Claude) and `/v1beta/models/...:generateContent` (Gemini), to channels that speak any of the three, plain and streaming, with tools, images and thinking.
 - `/v1/completions`, `/v1/embeddings`, `/v1/responses` and `/v1/moderations`, to channels in the OpenAI format only.
-- Billing by token and group ratio. A failed request goes on to the next channel, as set under Request policies. New API may ask the same channel twice; this version never does.
+- Billing by token and group ratio. The input price is set aside before a request goes out, from the plan or the wallet, and the rest is given back or taken afterwards, also when the server was stopped in between. A failed request goes on to the next channel, as set under Request policies. New API may ask the same channel twice; this version never does.
 - A conversation stays on the channel that answered it (session affinity), rate limits per user and per group, and switching off channels whose account stopped working.
 
 ## What does not work yet
 
-- Pages: Audit, Task and Drawing Logs, Deployments, Subscriptions, System Info, Plugins, Request processing.
-- Sign-in through Telegram, WeChat and custom OAuth providers, passkeys, two-factor sign-in, Turnstile, check-in.
+- Pages: Task and Drawing Logs, Deployments, Plugins, Request processing. System Info has no management of log files, and logs leave out request policy decisions.
+- Sign-in through Telegram, WeChat and custom OAuth providers, passkeys.
 - Payment through Creem or Waffo, and Epay with RSA signatures.
 - E-mail needs a server with TLS 1.3 and a valid certificate; there is no way to skip the check, and no NTLM sign-in.
-- Theme settings, site search, exports of tables, batch and tag modes, model fetch, channel balance, model and price sync.
-- Saved but without effect: SSRF filter, drawing, worker proxy, io.net, Grok, disk cache and performance monitor, pre-consumed quota, keep-alive pings, display currency, dashboard defaults, model price table (prices are set under Models), group ratio exceptions, log files. Notices show as plain text, not Markdown.
+- Theme settings, site search, exports of tables other than the usage logs, batch and tag modes, model fetch, channel balance, model and price sync.
+- Saved but without effect: SSRF filter, drawing, worker proxy, io.net, Grok, disk cache and performance monitor, keep-alive pings, display currency, dashboard defaults, model price table (prices are set under Models), group ratio exceptions, log files. Notices show as plain text, not Markdown.
 - Session affinity follows the two standard rules only, the thinking blacklist takes no `re:` patterns, and scheduled tests run one at a time.
 - `reasoning_effort` is not passed on to Claude and Gemini channels, the surcharge for writing Claude's cache is not billed, and Gemini embeddings are missing.
 - A channel test uses the channel's test model; choosing several models in one test is missing.
@@ -51,7 +53,9 @@ PORT=3000 SQLITE_PATH=data.db WEB_DIR=dist ./gateway
 
 Then open http://localhost:3000. The server listens on this computer only, unless `LISTEN_ALL=1` is set.
 
-Only for tests, `STRIPE_URL`, `RESEND_URL` and `OAUTH_STAND_IN` name stand-ins for Stripe, Resend and the sign-in services.
+`NODE_NAME` is the name of this server on System Info.
+
+Only for tests, `STRIPE_URL`, `TURNSTILE_URL`, `RESEND_URL` and `OAUTH_STAND_IN` name stand-ins for Stripe, Turnstile, Resend and the sign-in services.
 For Stripe, let it call `https://your-address/api/stripe/webhook` with the events `checkout.session.completed`, `checkout.session.expired`,
 `checkout.session.async_payment_succeeded` and `checkout.session.async_payment_failed`.
 
@@ -64,7 +68,7 @@ python3 tools/effects.py ./gateway                  # settings that change what 
 RUN=folder node tools/settings-flow.cjs             # own database
 RUN=folder node tools/formats.mjs                   # official OpenAI, Claude and Gemini clients
 node tools/flow.cjs http://localhost:3000 shots     # empty database
-node tools/{account,auth,chat,playground,square,pay,stripe}-flow.cjs # a test server; the first lines of each say what it needs
+node tools/{account,auth,chat,playground,square,pay,stripe,twofa,checkin,audit,logs,system,plans}-flow.cjs # a test server; the first lines of each say what it needs
 ```
 
 The browser tests need Playwright. They change settings and balances, so never run them against a real server.

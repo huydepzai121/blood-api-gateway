@@ -2,6 +2,7 @@
 // Needs Playwright, a test gateway with the payment terms confirmed and STRIPE_URL=http://127.0.0.1:9150, tools/mock-stripe.cjs,
 // and a channel for gpt-4o-mini in the group "default" that asks tools/upstream-chat.cjs. Changes that gateway's payment settings.
 const { createHash } = require('crypto');
+const { chromium } = require('playwright');
 const [,, base, root, rootPassword] = process.argv;
 const MODEL = 'gpt-4o-mini', KEY = 'epay-test-key';
 let bad = 0;
@@ -13,6 +14,7 @@ const signed = (d) => createHash('md5').update(Object.keys(d).sort().filter((k) 
 const LONG = 'word '.repeat(8000) + 'slow';
 (async () => {
   const boss = (await call('POST', '/api/user/login', { username: root, password: rootPassword })).data.access_token;
+  const ways = (await call('GET', '/api/option/', null, boss)).data.find((x) => x.key === 'PayMethods').value;
   for (const [key, value] of Object.entries({ PayAddress: 'http://127.0.0.1:9102', EpayId: '1001', EpayKey: KEY, PayMethods: '[{"name":"Alipay","type":"alipay"}]', StripeApiSecret: 'sk_test_only', StripeWebhookSecret: 'whsec_test_only', StripePriceId: 'price_plain' })) await call('PUT', '/api/option/', { key, value }, boss);
   const newcomer = async (quota) => {
     const name = 'sub' + Math.random().toString(36).slice(2, 9), password = 'plans-pass-1';
@@ -104,8 +106,79 @@ const LONG = 'word '.repeat(8000) + 'slow';
   ok('a card payment gives the plan', (await c.subs()).subscriptions.length === 2);
   ok('a plan without a Stripe price says so', (await call('POST', '/api/subscription/stripe/pay', { plan_id: strict.id }, c.token)).message === 'StripePriceId is not configured for this plan');
 
+  // The same in the console.
+  const browser = await chromium.launch();
+  const enter = async (name, password) => {
+    const page = await (await browser.newContext({ viewport: { width: 1440, height: 900 } })).newPage();
+    page.setDefaultTimeout(6000);
+    await page.goto(base + '/sign-in'); await page.waitForSelector('#username, input');
+    await page.locator('input').first().fill(name); await page.locator('input[type=password]').fill(password);
+    await page.locator('input[type=password]').press('Enter'); await page.waitForURL((u) => !u.pathname.includes('sign-in'));
+    return page;
+  };
+  const says = async (page, text) => { try { await page.getByText(text).first().waitFor(); return true; } catch { return false; } };
+  const admin = await enter(root, rootPassword);
+  await admin.goto(base + '/subscriptions');
+  await admin.click('#create-plan'); await admin.click('#save-plan');
+  ok('the form wants a title', await says(admin, 'Please enter plan title'));
+  const title = 'Page plan ' + Math.random().toString(36).slice(2, 7);
+  await admin.fill('#title', title); await admin.fill('#price_amount', '1.5'); await admin.fill('#total_amount', '2');
+  await admin.click('#menu-plan-unit'); await admin.getByRole('option', { name: 'days' }).click(); await admin.fill('#duration_value', '7');
+  await admin.click('#menu-plan-cycle'); await admin.getByRole('option', { name: 'Daily' }).click();
+  await admin.click('#menu-plan-up'); await admin.getByRole('option', { name: 'vip', exact: true }).click();
+  await admin.fill('#stripe_price_id', 'price_monthly'); await admin.click('#save-plan');
+  ok('the page makes a plan', await says(admin, 'Create succeeded'));
+  const row = admin.locator('tr', { hasText: title }); await row.waitFor();
+  const shown = (await row.innerText()).replace(/\s+/g, ' ');
+  ok('and lists it', ['$1.50', '7 days', 'Daily', 'Enabled', 'Stripe', '$2', 'vip'].every((x) => shown.includes(x)), shown);
+  const q = (await call('GET', '/api/subscription/admin/plans', null, boss)).data.find((x) => x.plan.title === title).plan; made.push(q);
+  ok('with what was typed', q.total_amount === 1000000 && q.duration_unit === 'day' && q.duration_value === 7 && q.quota_reset_period === 'daily' && q.upgrade_group === 'vip', q);
+  await row.getByRole('button', { name: 'Edit' }).click(); await admin.fill('#subtitle', 'edited here');
+  await admin.getByRole('switch', { name: 'Allow balance redemption' }).click(); await admin.click('#save-plan');
+  ok('it can be edited', await says(admin, 'Update succeeded') && await says(admin, 'edited here'));
+  await row.getByRole('button', { name: 'Disable' }).click(); await admin.click('#confirm-delete');
+  ok('taken back', await says(admin, 'Has been disabled'));
+  await row.getByRole('button', { name: 'Enable' }).click(); await admin.click('#confirm-ask');
+  ok('and offered again', await says(admin, 'Has been enabled'));
+  await admin.click('#menu-plan-sort-0'); await admin.getByRole('menuitem', { name: 'Desc' }).click();
+  ok('the list can be sorted', (await admin.locator('tbody tr').first().innerText()).includes(title));
+
+  const d = await newcomer(1000000);
+  await admin.goto(base + '/users'); await admin.getByPlaceholder(/Filter by/).fill(d.name); await admin.waitForTimeout(900);
+  await admin.click(`#menu-user-${d.id}`); await admin.getByRole('menuitem', { name: 'Manage Subscriptions' }).click();
+  ok("a person's drawer starts empty", await says(admin, 'No subscription records'));
+  await admin.click('#menu-sub-plan'); await admin.getByRole('option', { name: title }).click(); await admin.click('#grant-plan');
+  ok('a plan is given there', await says(admin, 'User group will be upgraded to vip') && await says(admin, 'Source: admin'));
+  const one = (await d.subs()).subscriptions[0].subscription;
+  await d.chat(); await sleep(300);
+  await admin.click(`#menu-sub-${one.id}`); await admin.getByRole('menuitem', { name: 'Reset quota' }).click(); await admin.click('#confirm-ask');
+  ok('its quota is given back', await says(admin, 'Reset 1 active subscriptions') && (await d.subs()).subscriptions[0].subscription.amount_used === 0);
+  await admin.click(`#menu-sub-${one.id}`); await admin.getByRole('menuitem', { name: 'Invalidate' }).click(); await admin.click('#confirm-ask');
+  ok('it is ended', await says(admin, 'User group will be reverted to default') && (await d.self()).group === 'default');
+  await admin.click(`#menu-sub-${one.id}`); await admin.getByRole('menuitem', { name: 'Delete' }).click(); await admin.click('#confirm-delete');
+  ok('and removed', await says(admin, 'Deleted successfully') && (await d.subs()).all_subscriptions.length === 0);
+
+  const own = await enter(d.name, d.password);
+  await own.goto(base + '/wallet'); await own.click(`#buy-plan-${q.id}`);
+  ok('a plan closed to balance says so', await says(own, 'This plan does not allow balance redemption') && await own.isDisabled('#buy-balance'));
+  const popup = own.context().waitForEvent('page', { timeout: 6000 }).catch(() => null);
+  await own.click('#buy-card'); const paying = await popup;
+  ok('a card opens the payment page', (paying && paying.url().includes('/pay/cs_test')) || false, paying && paying.url());
+  await own.click(`#buy-plan-${p.id}`); await own.click('#buy-balance');
+  ok('balance buys a plan', await says(own, 'Subscription purchased successfully') && await says(own, '1 active'));
+  ok('and shows what is left', await says(own, '$0/$0.002') && (await d.self()).quota === 500000, await own.locator('main').innerText());
+  await own.click('#menu-pay-first'); await own.getByRole('option', { name: 'Wallet Only' }).click();
+  ok('what pays first can be chosen', await says(own, 'Updated successfully') && (await d.subs()).billing_preference === 'wallet_only');
+  await d.chat(); await call('PUT', '/api/subscription/self/preference', { billing_preference: 'subscription_first' }, d.token); await d.chat(); await sleep(300);
+  await own.goto(base + '/usage-logs/common');
+  ok('the log tells who paid', await says(own, 'gpt-4o-mini') && await own.getByRole('img', { name: 'Subscription' }).count() === 2 && await own.getByRole('img', { name: 'Wallet' }).count() === 1);
+  await own.locator('button[title="Click to view full details"]').first().click();
+  ok('with the details', await says(own, 'Subscription Billing') && await says(own, `#${p.id} Test plan`));
+  await browser.close();
+
   if (process.env.LOOK) return console.log(JSON.stringify({ a: a.name, c: c.name }));
+  await call('PUT', '/api/option/', { key: 'PayMethods', value: ways }, boss);
   for (const x of made) await call('PATCH', `/api/subscription/admin/plans/${x.id}`, { enabled: false }, boss);
-  for (const x of [a, b, c]) await call('DELETE', '/api/user/' + x.id, null, boss);
+  for (const x of [a, b, c, d]) await call('DELETE', '/api/user/' + x.id, null, boss);
   console.log(bad ? `${bad} failed` : 'all passed'); process.exit(bad ? 1 : 0);
 })();

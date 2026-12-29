@@ -645,6 +645,16 @@ pub struct LogExtra {
     pub request_path: str = ""
     pub request_conversion: Vec<str> = []
     pub admin_info: LogAdmin = LogAdmin {}
+    /// "wallet" or "subscription"; the amounts below are only there for a subscription.
+    pub billing_source: str = ""
+    pub subscription_id: i64 = 0
+    pub subscription_plan_id: i64 = 0
+    pub subscription_plan_title: str = ""
+    pub subscription_pre_consumed: i64 = -1
+    pub subscription_post_delta: i64 = 0
+    pub subscription_consumed: i64 = -1
+    pub subscription_total: i64 = -1
+    pub subscription_remain: i64 = -1
 }
 
 @derive(std.Json)
@@ -738,10 +748,25 @@ pub fn parse_dollars(text: str) -> Option<i64> {
     .Some((x * QUOTA_PER_UNIT.to_f64() + 0.5).to_i64())
 }
 
+priv fn civil_number(at: std.time.DateTime, directive: str) -> i64 { std.num.parse_i64(std.time.format_civil(at, directive)) ?? 0 }
+
 /// Local time as `2026-12-28 21:25:31`, or in another `strftime` layout.
 pub fn clock_text(s: State, at: i64, layout: str) -> str {
     let ns = (at + s.tz_min * 60) * 1_000_000_000
-    std.time.format_civil(std.time.utc(std.time.Timestamp { ns }), layout)
+    let at_civil = std.time.utc(std.time.Timestamp { ns })
+    if !layout.contains("%-") && !layout.contains("%p") { return std.time.format_civil(at_civil, layout) }
+    // The clock of the standard library has no numbers without a leading zero, and no twelve hours.
+    let hour = civil_number(at_civil, "%H")
+    let noon = (hour + 11) % 12 + 1
+    let short = layout.replace("%-m", "${civil_number(at_civil, "%m")}").replace("%-d", "${civil_number(at_civil, "%d")}").replace("%-I", "$noon").replace("%I", "${if noon < 10 { "0" } else { "" }}$noon").replace("%p", if hour < 12 { "AM" } else { "PM" })
+    std.time.format_civil(at_civil, short)
+}
+
+test "short dates have no leading zeros" {
+    let s = State {}
+    assert clock_text(s, 1_798_515_086, "%-m/%-d/%Y, %-I:%M:%S %p") == "12/29/2026, 3:31:26 AM"
+    assert clock_text(s, 1_798_502_400, "%b %-d, %I %p") == "Dec 29, 12 AM"
+    assert clock_text(s, 1_798_515_086, "%b %-d, %I %p") == "Dec 29, 03 AM"
 }
 
 /// `3m ago`, in the short English form browsers use.

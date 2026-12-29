@@ -24,7 +24,7 @@ pub fn draw_wallet(s: State, mut v: web.View<Msg>) {
                 wallet_stat(STAT_ICON_BLUE, "chart-column", "Total Usage", "$$${dollars(s.user.used_quota, 4)}", "Total consumed quota", mut v)
                 wallet_stat(STAT_ICON_VIOLET, "activity", "API Requests", grouped(s.user.request_count), "Total requests made", mut v)
             }
-            box(mut v, "grid gap-4") { v =>
+            box(mut v, if s.plans.on_card() { "grid gap-4 xl:grid-cols-[minmax(0,1.05fr)_minmax(360px,0.95fr)] xl:items-start" } else { "grid gap-4" }) { v =>
                 box(mut v, "scroll-mt-4") { v =>
                     v.div { v =>
                         v.class(PANEL)
@@ -119,6 +119,7 @@ pub fn draw_wallet(s: State, mut v: web.View<Msg>) {
                         }
                     }
                 }
+                plans_panel(s, mut v)
             }
             v.div { v =>
                 v.class(REFERRAL_CARD)

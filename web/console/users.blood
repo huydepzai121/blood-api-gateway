@@ -405,7 +405,7 @@ pub fn draw_user_menu(s: State, id: i64, mut v: web.View<Msg>) {
                         menu_item(.AskProof(.Manage(id, .Promote)), "Promote", "arrow-up", MENU_ITEM, mut v)
                     }
                     menu_item(.Unavailable, "Manage Bindings", "link2", MENU_ITEM, mut v)
-                    menu_item(.Unavailable, "Manage Subscriptions", "credit-card", MENU_ITEM, mut v)
+                    menu_item(.OpenSheet(.Subs(id)), "Manage Subscriptions", "credit-card", MENU_ITEM, mut v)
                     menu_line(mut v)
                     menu_item_if(!root, .Unavailable, "Reset Passkey", "key-round", MENU_ITEM, mut v)
                     menu_item_if(!root, .AskDelete(.ResetStep(id)), "Reset 2FA", "shield-alert", MENU_ITEM, mut v)

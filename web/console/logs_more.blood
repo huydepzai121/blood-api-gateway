@@ -213,6 +213,11 @@ pub fn draw_log_details(s: State, i: u64, mut v: web.View<Msg>) {
                                 log_billing(s, l, x, admin, mut v)
                             }
                         }
+                        if x.billing_source == "subscription" {
+                            details_block("Subscription Billing", mut v) { v =>
+                                log_plan(x, mut v)
+                            }
+                        }
                         if admin && l.kind != 2 && l.kind != 6 && l.other.contains("\"admin_info\"") {
                             box(mut v, DETAILS_ROW) { v =>
                                 leaf(mut v, "span", "text-muted-foreground min-w-0 text-xs", "Billing Path")
@@ -303,6 +308,27 @@ priv fn log_billing(s: State, l: LogRow, x: LogExtra, admin: bool, mut v: web.Vi
         details_plain("Billing Path", billing_path(x), true, mut v)
     }
     details_plain("Total Cost", "$$${log_dollars(l.quota)}", true, mut v)
+}
+
+priv fn log_plan(x: LogExtra, mut v: web.View<Msg>) {
+    if x.subscription_plan_id > 0 {
+        details_plain("Plan", "#${x.subscription_plan_id} ${x.subscription_plan_title}", false, mut v)
+    }
+    if x.subscription_id > 0 {
+        details_plain("Instance", "#${x.subscription_id}", true, mut v)
+    }
+    if x.subscription_pre_consumed >= 0 {
+        details_plain("Pre-consumed", "$$${log_dollars(x.subscription_pre_consumed)}", true, mut v)
+    }
+    if x.subscription_post_delta != 0 {
+        details_plain("Post Delta", "$$${log_dollars(x.subscription_post_delta)}", true, mut v)
+    }
+    if x.subscription_consumed >= 0 {
+        details_plain("Final Consumed", "$$${log_dollars(x.subscription_consumed)}", true, mut v)
+    }
+    if x.subscription_remain >= 0 {
+        details_plain("Remaining", "$$${log_dollars(x.subscription_remain)}${if x.subscription_total >= 0 { " / $$${log_dollars(x.subscription_total)}" } else { "" }}", true, mut v)
+    }
 }
 
 pub fn draw_export(s: State, mut v: web.View<Msg>) {
