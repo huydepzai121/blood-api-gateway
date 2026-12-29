@@ -339,7 +339,7 @@ pub fn toaster(s: State, mut v: web.View<Msg>) {
                     v.attr("data-front", "true")
                     v.attr("data-swiping", "false")
                     v.attr("data-dismissible", "true")
-                    v.attr("data-type", if s.toast.ok { "success" } else { "error" })
+                    v.attr("data-type", if s.toast.going { "loading" } else if s.toast.ok { "success" } else { "error" })
                     v.attr("data-expanded", "false")
                     v.attr("style", "--index: 0; --toasts-before: 0; --z-index: 1; --offset: 0px;")
                     v.button { v =>
@@ -351,13 +351,23 @@ pub fn toaster(s: State, mut v: web.View<Msg>) {
                     }
                     v.div { v =>
                         v.attr("data-icon", "")
-                        icon(mut v, if s.toast.ok { "success" } else { "error" }, "24", "size-4")
+                        if s.toast.going {
+                            icon(mut v, "loader-circle", "24", "size-4 animate-spin")
+                        } else {
+                            icon(mut v, if s.toast.ok { "success" } else { "error" }, "24", "size-4")
+                        }
                     }
                     v.div { v =>
                         v.attr("data-content", "")
                         v.div { v =>
                             v.attr("data-title", "")
                             v.text(s.toast.text)
+                        }
+                        if !s.toast.more.is_empty() {
+                            v.div { v =>
+                                v.attr("data-description", "")
+                                v.text(s.toast.more)
+                            }
                         }
                     }
                 }

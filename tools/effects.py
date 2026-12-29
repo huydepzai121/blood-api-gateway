@@ -86,7 +86,7 @@ try:
     def channel(name, kind, models, priority=0):
         return call('POST', '/api/channel', {'mode': 'single', 'channel': {'type': kind, 'name': name, 'key': 'k', 'base_url': f'http://127.0.0.1:{UP}/{name}', 'models': models, 'group': 'default', 'priority': priority}}, R)['data']['id']
     a, b = channel('a', 1, 'gpt-x', 5), channel('b', 1, 'gpt-x')
-    c, gm = channel('c', 14, 'claude-x'), channel('g', 24, 'gemini-x-thinking,gemini-draw')
+    c, gm = channel('c', 14, 'claude-x'), channel('g', 24, 'gemini-2.5-x-thinking,gemini-draw')
     call('POST', '/api/token', {'name': 't', 'unlimited_quota': True, 'expired_time': -1, 'remain_quota': 0}, R)
     tid = call('GET', '/api/token', head=R)['data']['items'][0]['id']
     k = call('POST', f'/api/token/{tid}/key', head=R)['data']
@@ -114,11 +114,11 @@ try:
     call('POST', '/v1/messages', {'model': 'claude-x', 'max_tokens': 9, 'messages': [{'role': 'user', 'content': 'hi'}]}, {**K, 'anthropic-beta': 'two,three'})
     head = {x.lower(): v for x, v in last()[3].items()}
     check('Claude headers are joined', head.get('anthropic-beta') == 'two,three,one', head.get('anthropic-beta'))
-    chat('gemini-x-thinking', max_tokens=1000)
+    chat('gemini-2.5-x-thinking', max_tokens=1000)
     check('Gemini thinks for its share', last()[2]['generationConfig'].get('thinkingConfig', {}).get('thinkingBudget') == 600, last()[2])
-    put(global__thinking_model_blacklist=['gemini-x-thinking'])
-    chat('gemini-x-thinking', max_tokens=1000)
-    check('names on the exception list are kept whole', 'gemini-x-thinking:' in last()[1] and 'thinkingConfig' not in last()[2]['generationConfig'], last()[1])
+    put(global__thinking_model_blacklist=['gemini-2.5-x-thinking'])
+    chat('gemini-2.5-x-thinking', max_tokens=1000)
+    check('names on the exception list are kept whole', 'gemini-2.5-x-thinking:' in last()[1] and 'thinkingConfig' not in last()[2]['generationConfig'], last()[1])
     chat('gemini-draw')
     check('drawing models are asked for pictures', last()[2]['generationConfig'].get('responseModalities') == ['TEXT', 'IMAGE'], last()[2])
     put(global__pass_through_request_enabled='true')

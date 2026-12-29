@@ -115,9 +115,11 @@ pub fn draw_channels(s: State, mut v: web.View<Msg>) {
                     v.button { v =>
                         v.class(ICON_OUTLINE)
                         v.attr("type", "button")
+                        v.attr("id", "menu-channel-more")
                         v.attr("data-slot", "dropdown-menu-trigger")
+                        v.attr("aria-haspopup", "menu")
                         v.attr("aria-label", "More actions")
-                        v.on_click(.Unavailable)
+                        v.on_click(.OpenMenu(.ChannelMore))
                         icon(mut v, "ellipsis", "24", "size-4")
                     }
                 }
@@ -266,22 +268,8 @@ priv fn channel_filters(s: State, mut v: web.View<Msg>) {
         v.text("Status")
         facet_value(if s.channel_status == 1 { "Enabled" } else if s.channel_status == 2 { "Disabled" } else { "" }, mut v)
     }
-    v.button { v =>
-        v.class(FACET_BUTTON)
-        v.attr("type", "button")
-        v.attr("data-slot", "popover-trigger")
-        v.on_click(.Unavailable)
-        icon(mut v, "circle-plus", "24", "size-4")
-        v.text("Type")
-    }
-    v.button { v =>
-        v.class(FACET_BUTTON)
-        v.attr("type", "button")
-        v.attr("data-slot", "popover-trigger")
-        v.on_click(.Unavailable)
-        icon(mut v, "circle-plus", "24", "size-4")
-        v.text("Group")
-    }
+    facet_button("menu-channel-kind", "Type", if s.desk.kind < 0 { "" } else { provider_name(s.desk.kind) }, .ChannelKind, mut v)
+    facet_button("menu-channel-group", "Group", s.desk.group, .ChannelGroup, mut v)
 }
 
 priv fn channel_tools(s: State, mut v: web.View<Msg>) {
@@ -324,14 +312,7 @@ priv fn channel_tools(s: State, mut v: web.View<Msg>) {
             icon(mut v, "table2", "24", "size-3.5")
         }
     }
-    v.button { v =>
-        v.class(VIEW_BUTTON)
-        v.attr("type", "button")
-        v.attr("data-slot", "dropdown-menu-trigger")
-        v.attr("aria-label", "View")
-        v.on_click(.Unavailable)
-        v.text("View")
-    }
+    view_button(s, mut v)
 }
 
 /// The channel's name, or dots while names are hidden.
@@ -472,10 +453,9 @@ priv fn channel_card(s: State, c: ChannelRow, mut v: web.View<Msg>) {
                             v.class(ROW_ICON)
                             v.attr("type", "button")
                             v.attr("data-slot", "tooltip-trigger")
-                            v.disabled(s.testing > 0)
                             v.attr("aria-label", "Test Channel Connection")
                             v.attr("title", "Test Channel Connection")
-                            v.on_click(.TestChannel(c.id))
+                            v.on_click(.Desk(.Test(c.id)))
                             icon(mut v, "plug-zap", "24", "size-4")
                         }
                         channel_power(c, mut v)
@@ -502,8 +482,8 @@ priv fn channel_card(s: State, c: ChannelRow, mut v: web.View<Msg>) {
                         v.el("dd") { v =>
                             v.class(BALANCE_DD)
                             box(mut v, "-ml-1.5 flex items-center gap-1") { v =>
-                                badge(BALANCE_USED, dollars(c.used_quota, 4), mut v)
-                                badge(BALANCE_LEFT, trim_decimal(c.balance, 2), mut v)
+                                badge(BALANCE_USED, s.bare_quota(c.used_quota), mut v)
+                                badge(BALANCE_LEFT, trim_decimal(c.balance * s.site.purse().rate, 2), mut v)
                             }
                         }
                     }
@@ -536,16 +516,43 @@ priv fn tested(s: State, c: ChannelRow, mut v: web.View<Msg>) {
     leaf(mut v, "span", "text-muted-foreground text-xs", if c.test_time > 0 { ago(s, c.test_time) } else { "-" })
 }
 
+priv fn channel_th(s: State, name: str, mut v: web.View<Msg>) {
+    match name {
+        "ID" => sort_th(s, name, 1, mut v),
+        "Name" => sort_th(s, name, 2, mut v),
+        "Priority" => sort_th(s, name, 0, mut v),
+        "Response" => sort_th(s, name, 3, mut v),
+        _ => plain_th(name, mut v),
+    }
+}
+
+/// The columns with their widths.
+priv const CHANNEL_WIDTHS: [(str, i64); 12] = [
+    ("ID", 80), ("Name", 260), ("Type", 220), ("Status", 120), ("Models", 200), ("Groups", 150), ("Tag", 120), ("Priority", 100), ("Weight", 90),
+    ("Used / Remaining", 180), ("Response", 110), ("Last Tested", 120),
+]
+
+priv fn channel_table_width(s: State) -> i64 {
+    let n: i64 = 0
+    for (name, w) in CHANNEL_WIDTHS { if !s.hides_column("channel", name) { n += w } }
+    n
+}
+
 priv fn channel_table(s: State, mut v: web.View<Msg>) {
     v.table { v =>
         v.class(TABLE)
         v.attr("data-slot", "table")
-        v.attr("style", "min-width: max(100%, 1430px); table-layout: auto; width: 100%;")
+        v.attr("style", "min-width: max(100%, ${channel_table_width(s)}px); table-layout: auto; width: 100%;")
         v.el("colgroup") { v =>
-            for w in ["80px", "260px", "220px", "120px", "150px", "100px", "90px", "180px", "110px", "120px", "1%"] {
-                v.el("col") { v =>
-                    v.attr("style", "width: $w;")
+            for (name, w) in CHANNEL_WIDTHS {
+                if !s.hides_column("channel", name) {
+                    v.el("col") { v =>
+                        v.attr("style", "width: ${w}px;")
+                    }
                 }
+            }
+            v.el("col") { v =>
+                v.attr("style", "width: 1%;")
             }
         }
         v.thead { v =>
@@ -554,16 +561,11 @@ priv fn channel_table(s: State, mut v: web.View<Msg>) {
             v.tr { v =>
                 v.class(HEAD_ROW)
                 v.attr("data-slot", "table-row")
-                sort_th(s, "ID", 1, mut v)
-                sort_th(s, "Name", 2, mut v)
-                plain_th("Type", mut v)
-                plain_th("Status", mut v)
-                plain_th("Groups", mut v)
-                sort_th(s, "Priority", 0, mut v)
-                plain_th("Weight", mut v)
-                plain_th("Used / Remaining", mut v)
-                sort_th(s, "Response", 3, mut v)
-                plain_th("Last Tested", mut v)
+                for (name, _) in CHANNEL_WIDTHS {
+                    if !s.hides_column("channel", name) {
+                        channel_th(s, name, mut v)
+                    }
+                }
                 v.th { v =>
                     v.class(TH_ACTIONS)
                     v.attr("data-slot", "table-head")
@@ -579,66 +581,14 @@ priv fn channel_table(s: State, mut v: web.View<Msg>) {
                     v.class(if c.status == 1 { HEAD_ROW } else { ROW_OFF })
                     v.key("channel-${c.id}")
                     v.attr("data-slot", "table-row")
-                    v.td { v =>
-                        v.class(TD)
-                        v.attr("data-slot", "table-cell")
-                        leaf(mut v, "span", "text-muted-foreground inline-block font-mono tabular-nums", "${c.id}")
-                    }
-                    v.td { v =>
-                        v.class(TD)
-                        v.attr("data-slot", "table-cell")
-                        channel_name(s, c, mut v)
-                    }
-                    v.td { v =>
-                        v.class(TD)
-                        v.attr("data-slot", "table-cell")
-                        provider_badge(c.kind, mut v)
-                    }
-                    v.td { v =>
-                        v.class(TD)
-                        v.attr("data-slot", "table-cell")
-                        if c.status == 1 {
-                            badge(BADGE_SUCCESS, "Enabled", mut v)
-                        } else {
-                            badge(BADGE_DANGER, if c.status == 3 { "Auto Disabled" } else { "Disabled" }, mut v)
-                        }
-                    }
-                    v.td { v =>
-                        v.class(TD)
-                        v.attr("data-slot", "table-cell")
-                        box(mut v, "-ml-1.5 max-w-full") { v =>
-                            box(mut v, "flex max-w-full min-w-0 items-center gap-1 overflow-hidden") { v =>
-                                channel_groups(c, mut v)
+                    for (name, _) in CHANNEL_WIDTHS {
+                        if !s.hides_column("channel", name) {
+                            v.td { v =>
+                                v.class(TD)
+                                v.attr("data-slot", "table-cell")
+                                channel_cell(s, c, name, mut v)
                             }
                         }
-                    }
-                    v.td { v =>
-                        v.class(TD)
-                        v.attr("data-slot", "table-cell")
-                        spinner(c, true, mut v)
-                    }
-                    v.td { v =>
-                        v.class(TD)
-                        v.attr("data-slot", "table-cell")
-                        spinner(c, false, mut v)
-                    }
-                    v.td { v =>
-                        v.class(TD)
-                        v.attr("data-slot", "table-cell")
-                        box(mut v, "-ml-1.5 flex items-center gap-1") { v =>
-                            badge(USED_BADGE, "$$${dollars(c.used_quota, 4)}", mut v)
-                            badge(LEFT_BADGE, "$$${trim_decimal(c.balance, 2)}", mut v)
-                        }
-                    }
-                    v.td { v =>
-                        v.class(TD)
-                        v.attr("data-slot", "table-cell")
-                        badge(BADGE_MUTED, response_text(c), mut v)
-                    }
-                    v.td { v =>
-                        v.class(TD)
-                        v.attr("data-slot", "table-cell")
-                        tested(s, c, mut v)
                     }
                     v.td { v =>
                         v.class(TD_ACTIONS)
@@ -669,6 +619,67 @@ priv fn channel_table(s: State, mut v: web.View<Msg>) {
                 }
             }
         }
+    }
+}
+
+priv fn channel_cell(s: State, c: ChannelRow, name: str, mut v: web.View<Msg>) {
+    match name {
+        "Name" => channel_name(s, c, mut v),
+        "Type" => provider_badge(c.kind, mut v),
+        "Status" => channel_state(c, mut v),
+        "Models" => channel_models(c, mut v),
+        "Groups" => channel_group_cell(c, mut v),
+        "Tag" => channel_tag(c, mut v),
+        "Priority" => spinner(c, true, mut v),
+        "Weight" => spinner(c, false, mut v),
+        "Used / Remaining" => channel_money(s, c, mut v),
+        "Response" => badge(BADGE_MUTED, response_text(c), mut v),
+        "Last Tested" => tested(s, c, mut v),
+        _ => leaf(mut v, "span", "text-muted-foreground inline-block font-mono tabular-nums", "${c.id}"),
+    }
+}
+
+priv fn channel_state(c: ChannelRow, mut v: web.View<Msg>) {
+    if c.status == 1 {
+        badge(BADGE_SUCCESS, "Enabled", mut v)
+    } else {
+        badge(BADGE_DANGER, if c.status == 3 { "Auto Disabled" } else { "Disabled" }, mut v)
+    }
+}
+
+priv fn channel_group_cell(c: ChannelRow, mut v: web.View<Msg>) {
+    box(mut v, "-ml-1.5 max-w-full") { v =>
+        box(mut v, "flex max-w-full min-w-0 items-center gap-1 overflow-hidden") { v =>
+            channel_groups(c, mut v)
+        }
+    }
+}
+
+priv fn channel_models(c: ChannelRow, mut v: web.View<Msg>) {
+    let all = words(c.models)
+    box(mut v, "-ml-1.5 flex max-w-full min-w-0 items-center gap-1 overflow-hidden") { v =>
+        for i in 0..std.num.min(all.len(), 2u64) {
+            badge(BADGE_MUTED, all[i], mut v)
+        }
+        if all.len() > 2 {
+            badge(BADGE_MUTED, "+${all.len() - 2}", mut v)
+        }
+    }
+}
+
+priv fn channel_tag(c: ChannelRow, mut v: web.View<Msg>) {
+    let tag = c.tag ?? ""
+    if tag.is_empty() {
+        leaf(mut v, "span", "text-muted-foreground text-xs", "-")
+    } else {
+        badge(BADGE_MUTED, tag, mut v)
+    }
+}
+
+priv fn channel_money(s: State, c: ChannelRow, mut v: web.View<Msg>) {
+    box(mut v, "-ml-1.5 flex items-center gap-1") { v =>
+        badge(USED_BADGE, "${s.quota(c.used_quota)}${if s.shows_tokens() { " Tokens" } else { "" }}", mut v)
+        badge(LEFT_BADGE, "${s.credit(c.balance, 2)}${if s.shows_tokens() { " Tokens" } else { "" }}", mut v)
     }
 }
 
@@ -712,12 +723,12 @@ pub fn draw_channel_menu(s: State, id: i64, mut v: web.View<Msg>) {
             v.attr("data-side", "bottom")
             v.attr("data-slot", "dropdown-menu-content")
             menu_item(.OpenSheet(.Channel(id)), "Edit", "pencil", MENU_ITEM, mut v)
-            menu_item(.TestChannel(id), "Test Connection", "plug-zap", MENU_ITEM, mut v)
-            menu_item(.Unavailable, "Query Balance", "dollar-sign", MENU_ITEM, mut v)
-            menu_item(.Unavailable, "Fetch Models", "download", MENU_ITEM, mut v)
+            menu_item(.Desk(.Test(id)), "Test Connection", "plug-zap", MENU_ITEM, mut v)
+            menu_item(.Desk(.Balance(id)), "Query Balance", "dollar-sign", MENU_ITEM, mut v)
+            menu_item(.Desk(.Fetch(id)), "Fetch Models", "download", MENU_ITEM, mut v)
             menu_item(.Unavailable, "Upstream Updates", "refresh-cw", MENU_ITEM, mut v)
             menu_line(mut v)
-            menu_item(.Unavailable, "Copy Channel", "copy", MENU_ITEM, mut v)
+            menu_item(.Desk(.Copy(id)), "Copy Channel", "copy", MENU_ITEM, mut v)
             menu_line(mut v)
             menu_item(.AskDelete(.DeleteChannel(id)), "Delete", "trash2", MENU_DANGER, mut v)
         }

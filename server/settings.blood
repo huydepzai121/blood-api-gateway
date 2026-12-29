@@ -16,6 +16,7 @@ pub fn default_of(key: str) -> str {
         "DataExportInterval" => "5",
         "DefaultCollapseSidebar" => "false",
         "DefaultUseAutoGroup" => "false",
+        "MaxTokenAutoGroups" => "5",
         "DisplayInCurrencyEnabled" => "true",
         "DisplayTokenStatEnabled" => "true",
         "DrawingEnabled" => "true",
@@ -28,6 +29,9 @@ pub fn default_of(key: str) -> str {
         "LinuxDOOAuthEnabled" => "false",
         "LogConsumeEnabled" => "true",
         "MinTopUp" => "1",
+        "StripeMinTopUp" => "1",
+        "StripePromotionCodesEnabled" => "false",
+        "StripeUnitPrice" => "8",
         "MjAccountFilterEnabled" => "false",
         "MjActionCheckSuccessEnabled" => "true",
         "MjForwardUrlEnabled" => "true",
@@ -58,6 +62,9 @@ pub fn default_of(key: str) -> str {
         "TaskEnabled" => "true",
         "TelegramOAuthEnabled" => "false",
         "TurnstileCheckEnabled" => "false",
+        "AutoGroups" => "[\"default\"]",
+        "GroupGroupRatio" => "{\n  \"vip\": {\n    \"edit_this\": 0.9\n  }\n}",
+        "group_ratio_setting.group_special_usable_group" => "{}",
         "TopupGroupRatio" => "{\"default\":1,\"svip\":1,\"vip\":1}",
         "USDExchangeRate" => "7.3",
         "WeChatAuthEnabled" => "false",
@@ -156,7 +163,7 @@ pub fn setting_int(key: str) -> i64 needs { sql.Db } { std.num.parse_i64(setting
 /// Values that are accepted but never sent back.
 priv fn is_secret(key: str) -> bool {
     match key {
-        "EpayKey" | "SMTPToken" | "ResendKey" | "WorkerValidKey" | "TurnstileSecretKey" | "GitHubClientSecret" | "discord.client_secret"
+        "EpayKey" | "StripeApiSecret" | "StripeWebhookSecret" | "SMTPToken" | "ResendApiKey" | "WorkerValidKey" | "TurnstileSecretKey" | "GitHubClientSecret" | "discord.client_secret"
         | "oidc.client_secret" | "TelegramBotToken" | "telegram.client_secret" | "LinuxDOClientSecret" | "WeChatServerToken" => true,
         _ => false,
     }
@@ -187,9 +194,6 @@ priv fn setting_problem(o: Setting) -> Option<str> {
     if o.key.is_empty() || o.key.len() > 100 || o.value.len() > 1_000_000 { return .Some("Invalid parameters") }
     if o.key.starts_with("payment_setting.compliance") { return .Some("Invalid parameters") }
     if (d == "true" || d == "false") && v != "true" && v != "false" { return .Some("Invalid parameters") }
-    if o.key == "PasswordLoginEnabled" && v == "false" {
-        return .Some("Password sign-in is the only method in this version, so it can't be turned off")
-    }
     if (try std.num.parse_f64(d)).is_ok() {
         let x = std.num.parse_f64(v) ?? return .Some("${o.key} must be a number")
         if x < 0.0 { return .Some("${o.key} can't be negative") }
@@ -205,10 +209,35 @@ priv fn setting_problem(o: Setting) -> Option<str> {
     if o.key == "payment_setting.epay_sign_type" && v != "MD5" { return .Some("Only MD5 signatures work in this version") }
     if o.key == "PayAddress" && !v.is_empty() && !v.starts_with("https://") && !v.starts_with("http://") { return .Some("Invalid parameters") }
     if o.key == "monitor_setting.channel_test_mode" && v != "scheduled_all" && v != "auto_ban_only" && v != "passive_recovery" { return .Some("Invalid parameters") }
+    if o.key == "general_setting.ping_interval_seconds" && (std.num.parse_i64(v) ?? 0) < 1 { return .Some("Invalid parameters") }
+    if o.key == "general_setting.quota_display_type" && v != "USD" && v != "CNY" && v != "CUSTOM" && v != "TOKENS" { return .Some("Invalid parameters") }
+    if (o.key == "general_setting.custom_currency_exchange_rate" || o.key == "USDExchangeRate") && (std.num.parse_f64(v) ?? 0.0) < 0.0001 { return .Some("Exchange rate must be greater than 0") }
+    if o.key == "general_setting.custom_currency_symbol" && (v.is_empty() || v.char_count() > 8) { return .Some("Custom currency symbol is required") }
     if o.key == "channel_affinity_setting.session_mode" && v != "off" && v != "prefer" && v != "strict" { return .Some("Invalid parameters") }
     if o.key.starts_with("kept.") { return .Some("Invalid parameters") }
+    if o.key == "fetch_setting.allowed_ports" && !ports_problem(v).is_empty() { return .Some(ports_problem(v)) }
+    if o.key == "fetch_setting.ip_list" && !ips_problem(v).is_empty() { return .Some(ips_problem(v)) }
     if o.key == "list.groups" { return groups_problem(v) }
+    if o.key == "MaxTokenAutoGroups" && (std.num.parse_i64(v) ?? 0) < 1 { return .Some("MaxTokenAutoGroups must be a positive integer") }
+    if o.key == "AutoGroups" && (try std.json.decode<Vec<str>>(v)).is_err() { return .Some("${o.key} is not valid JSON") }
+    if o.key == "group_ratio_setting.group_special_usable_group" && (try std.json.decode<std.Map<str, std.Map<str, str>>>(v)).is_err() { return .Some("${o.key} is not valid JSON") }
+    if o.key == "GroupGroupRatio" {
+        let rules = std.json.decode<std.Map<str, std.Map<str, f64>>>(v) ?? return .Some("${o.key} is not valid JSON")
+        for who in rules.keys() {
+            let .Some(own) = rules.get_view(who) else { continue }
+            for (name, x) in own.entries() { if x < 0.0 { return .Some("The ratio of $name must be a number, 0 or more") } }
+        }
+    }
     .None
+}
+
+/// Whether turning `key` off would leave no way to sign in.
+priv fn locks_out(key: str) -> bool needs { sql.Db } {
+    match key {
+        "PasswordLoginEnabled" => !other_ways_in(""),
+        "GitHubOAuthEnabled" | "LinuxDOOAuthEnabled" | "discord.enabled" | "oidc.enabled" => !setting_on("PasswordLoginEnabled") && !other_ways_in(key),
+        _ => false,
+    }
 }
 
 priv fn is_json(text: str) -> bool {
@@ -231,7 +260,17 @@ pub fn save_settings(req: http.Request, many: bool) -> http.Response needs { sql
         [std.json.decode_bytes<Setting>(req.body_bytes()) ?? return refuse("Invalid parameters")]
     }
     if list.len() > 200 { return refuse("Invalid parameters") }
-    for o in list { if setting_problem(o) is .Some(why) { return refuse(why) } }
+    for o in list {
+        if setting_problem(o) is .Some(why) { return refuse(why) }
+        if o.value.trim() == "false" && locks_out(o.key) { return refuse("Turn on another way to sign in first, or nobody could sign in") }
+    }
+    let site_key = setting("TurnstileSiteKey")
+    let guards = setting_on("TurnstileCheckEnabled")
+    for o in list {
+        if o.key == "TurnstileSiteKey" { site_key = o.value.clone() }
+        if o.key == "TurnstileCheckEnabled" { guards = o.value.trim() == "true" }
+    }
+    if guards && site_key.trim().is_empty() { return refuse("Cannot enable Turnstile verification. Enter the Turnstile settings first.") }
     let _ = sql.tx_write<i64>({ mut tx: sql.Tx =>
         for o in list {
             let _ = tx.exec(sql"INSERT INTO options(key, value) VALUES(${o.key}, ${o.value}) ON CONFLICT(key) DO UPDATE SET value = excluded.value")?
@@ -258,19 +297,63 @@ pub fn group_factor(name: str) -> f64 needs { sql.Db } {
     1.0
 }
 
-/// Whether `user` may put `name` on an API key: groups open to all, and the user's own.
+/// The ratio that users of `own` pay when they call as `name`, if a special rule sets one.
+pub fn special_factor(own: str, name: str) -> Option<f64> needs { sql.Db } {
+    let rules = std.json.decode<std.Map<str, std.Map<str, f64>>>(setting("GroupGroupRatio")) ?? return .None
+    let .Some(mine) = rules.get_view(own) else { return .None }
+    let x = mine.get(name) ?? return .None
+    .Some(x)
+}
+
+/// What users of `own` pay when they call as `name`.
+pub fn factor_for(own: str, name: str) -> f64 needs { sql.Db } { special_factor(own, name) ?? group_factor(name) }
+
+/// The groups that users of `own` may call as: those open to all, changed by the visibility rules of
+/// their group, and their own. With "", those open to all.
+pub fn usable_groups(own: str) -> Vec<Group> needs { sql.Db } {
+    let all = all_groups()
+    let rules = std.json.decode<std.Map<str, std.Map<str, str>>>(setting("group_ratio_setting.group_special_usable_group")) ?? std.Map.new()
+    let more: std.Map<str, str> = std.Map.new()
+    let less: Vec<str> = []
+    if rules.get_view(own) is .Some(mine) {
+        for rule in mine.keys() {
+            let about = mine.get_cloned_str(rule) ?? ""
+            if rule.starts_with("-:") { less.push(rule[2..rule.len()].clone()) } else { more.insert(if rule.starts_with("+:") { rule[2..rule.len()].clone() } else { rule.clone() }, about) }
+        }
+    }
+    let out: Vec<Group> = []
+    for g in all {
+        let added = more.get_cloned_str(g.name)
+        let open = g.selectable == "true" && !less.contains(g.name)
+        if !open && added.is_none() && g.name != own { continue }
+        let one = g.clone()
+        if added is .Some(about) { if !about.is_empty() { one.description = about } }
+        out.push(one)
+    }
+    out
+}
+
+/// The groups that a key on "auto" tries for a user of `own`, in order.
+pub fn auto_groups(own: str) -> Vec<str> needs { sql.Db } {
+    let open = usable_groups(own)
+    let out: Vec<str> = []
+    for name in std.json.decode<Vec<str>>(setting("AutoGroups")) ?? [] {
+        for g in open { if g.name == name && !out.contains(name) { out.push(name.clone()) } }
+    }
+    out
+}
+
+/// Whether `user` may put `name` on an API key.
 pub fn may_use_group(user: User, name: str) -> bool needs { sql.Db } {
     if name.is_empty() || name == "auto" || name == user.grp { return true }
-    for g in all_groups() { if g.name == name { return g.selectable == "true" } }
+    for g in usable_groups(user.grp) { if g.name == name { return true } }
     false
 }
 
 pub fn groups_json(user: User) -> str needs { sql.Db } {
     let out: Vec<str> = []
-    for g in all_groups() {
-        if g.selectable == "true" || g.name == user.grp {
-            out.push("${jstr(g.name)}:{\"desc\":${jstr(if g.description.is_empty() { g.name } else { g.description })},\"ratio\":${jnum(g.factor())}}")
-        }
+    for g in usable_groups(user.grp) {
+        out.push("${jstr(g.name)}:{\"desc\":${jstr(if g.description.is_empty() { g.name } else { g.description })},\"ratio\":${if g.name == "auto" { "\"auto\"" } else { jnum(special_factor(user.grp, g.name) ?? g.factor()) }}}")
     }
     let list = jlist(out)
     "{${list[1..list.len() - 1]}}"
@@ -350,7 +433,7 @@ pub fn over_limit(user_id: i64, group: str) -> Option<str> needs { sql.Db, std.s
 }
 
 /// Turns the channel off when the reply shows that its account no longer works.
-pub fn ban_channel(id: i64, status: u16, reply: str) needs { sql.Db } fails { sql.Error } {
+pub fn ban_channel(id: i64, status: u16, reply: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     if status == 200 || !setting_on("AutomaticDisableChannelEnabled") { return }
     let low = std.text.ascii_lower_str(reply)
     let bad = code_in(setting("AutomaticDisableStatusCodes"), status)
@@ -358,5 +441,10 @@ pub fn ban_channel(id: i64, status: u16, reply: str) needs { sql.Db } fails { sq
         let w = std.text.ascii_lower_str(word.trim())
         if !w.is_empty() && low.contains(w) { bad = true }
     }
-    if bad { let _ = sql"UPDATE channels SET status = $CHANNEL_AUTO_OFF WHERE id = $id AND auto_ban = 1 AND status = $CHANNEL_ENABLED".exec()? }
+    if !bad { return }
+    if sql"UPDATE channels SET status = $CHANNEL_AUTO_OFF WHERE id = $id AND auto_ban = 1 AND status = $CHANNEL_ENABLED".exec()? > 0 {
+        let why = failure_text(std.bytes.of_str(reply))
+        if why.is_empty() { why = "The upstream answered with an error" }
+        tell_admins(.Off { id, why: "status_code=$status, $why" })?
+    }
 }

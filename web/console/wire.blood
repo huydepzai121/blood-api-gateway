@@ -22,6 +22,9 @@ pub struct Faq { pub question: str = "", pub answer: str = "" }
 
 /// What the gateway tells anyone about itself.
 @derive(std.Json)
+pub struct Preset { pub name: str = "", pub url: str = "" }
+
+@derive(std.Json)
 pub struct Site {
     pub system_name: str = "New API"
     pub version: str = ""
@@ -31,6 +34,26 @@ pub struct Site {
     pub demo_site_enabled: bool = false
     pub docs_link: str = "https://docs.newapi.pro"
     pub register_enabled: bool = true
+    pub password_login_enabled: bool = true
+    pub password_register_enabled: bool = true
+    pub email_verification: bool = false
+    pub github_oauth: bool = false
+    pub github_client_id: str = ""
+    pub discord_oauth: bool = false
+    pub discord_client_id: str = ""
+    pub linuxdo_oauth: bool = false
+    pub linuxdo_client_id: str = ""
+    pub oidc_enabled: bool = false
+    pub oidc_client_id: str = ""
+    pub oidc_authorization_endpoint: str = ""
+    pub oidc_display_name: str = ""
+    pub turnstile_check: bool = false
+    pub turnstile_site_key: str = ""
+    pub checkin_enabled: bool = false
+    pub quota_remind_enabled: bool = true
+    pub quota_remind_threshold: i64 = 1000
+    pub log_export_enabled: bool = true
+    pub log_max_range_days: i64 = 365
     pub user_agreement_enabled: bool = false
     pub privacy_policy_enabled: bool = false
     pub enable_data_export: bool = true
@@ -38,9 +61,15 @@ pub struct Site {
     /// What a dollar of quota costs here, and the exchange rate, both in the local currency.
     pub price: f64 = 1.0
     pub usd_exchange_rate: f64 = 1.0
+    /// "USD", "CNY", "CUSTOM" or "TOKENS": how quota is shown.
+    pub quota_display_type: str = "USD"
+    pub custom_currency_symbol: str = "¤"
+    pub custom_currency_exchange_rate: f64 = 1.0
     pub server_address: str = ""
     pub default_collapse_sidebar: bool = false
+    pub default_use_auto_group: bool = false
     pub hidden: Vec<str> = []
+    pub chat_presets: Vec<Preset> = []
     pub announcements: Vec<Announcement> = []
     pub api_info: Vec<ApiInfo> = []
     pub faq: Vec<Faq> = []
@@ -144,9 +173,41 @@ pub struct User {
     pub aff_count: i64 = 0
     pub aff_quota: i64 = 0
     pub aff_history_quota: i64 = 0
+    pub email: str = ""
+    pub github_id: str = ""
+    pub discord_id: str = ""
+    pub oidc_id: str = ""
+    pub linux_do_id: str = ""
+    pub has_password: bool = true
     /// The person's own choices, as JSON.
     pub setting: str = ""
+    /// Which menu entries they want to see, as JSON.
+    pub sidebar_modules: str = ""
 }
+
+/// Codes on their way to a new address, and to the old one when there is one.
+@derive(std.Json)
+pub struct MailFlow {
+    pub flow_token: str = ""
+    pub email: str = ""
+    pub current_email: str = ""
+    pub old_email_required: bool = false
+    pub expires_at: i64 = 0
+    pub resend_at: i64 = 0
+}
+
+@derive(std.Json)
+pub struct MailFlowReply { pub success: bool = false, pub code: str = "", pub data: Option<MailFlow> = .None }
+
+@derive(std.Json)
+pub struct ServiceFlow { pub flow_token: str = "" }
+
+@derive(std.Json)
+pub struct ServiceFlowReply { pub success: bool = false, pub data: Option<ServiceFlow> = .None }
+
+/// What a service answered in the window opened to link an account.
+@derive(std.Json)
+pub struct LinkAnswer { pub query: str = "" }
 
 @derive(std.Json)
 pub struct GroupsReply { pub success: bool = false, pub data: Map<str, GroupNote> = Map.new() }
@@ -155,7 +216,8 @@ pub struct GroupsReply { pub success: bool = false, pub data: Map<str, GroupNote
 pub struct GroupNote { pub desc: str = "" }
 
 @derive(std.Json)
-pub struct Session { pub access_token: str = "", pub user: User = User {} }
+/// `require_verification` asks for a code before there is a session; `flow_token` goes with that code.
+pub struct Session { pub require_verification: bool = false, pub flow_token: str = "", pub access_token: str = "", pub user: User = User {} }
 
 @derive(std.Json)
 pub struct SessionReply { pub success: bool = false, pub message: str = "", pub data: Option<Session> = .None }
@@ -182,6 +244,8 @@ pub struct KeyRow {
     pub allow_ips: Option<str> = .None
     pub used_quota: i64 = 0
     pub group: str = ""
+    pub auto_groups: Option<Vec<str>> = .None
+    pub cross_group_retry: bool = false
 }
 
 @derive(std.Json)
@@ -212,6 +276,8 @@ pub struct ChannelRow {
     pub group: str = ""
     pub used_quota: i64 = 0
     pub balance: f64 = 0.0
+    pub balance_updated_time: i64 = 0
+    pub balance_error: str = ""
     pub model_mapping: Option<str> = .None
     pub test_model: Option<str> = .None
     pub openai_organization: Option<str> = .None
@@ -221,7 +287,7 @@ pub struct ChannelRow {
 }
 
 @derive(std.Json)
-pub struct ChannelPage { pub total: i64 = 0, pub max_retries: i64 = 0, pub items: Vec<ChannelRow> = [] }
+pub struct ChannelPage { pub total: i64 = 0, pub type_counts: Map<str, i64> = Map.new(), pub max_retries: i64 = 0, pub items: Vec<ChannelRow> = [] }
 
 @derive(std.Json)
 pub struct ChannelsReply { pub success: bool = false, pub message: str = "", pub data: Option<ChannelPage> = .None }
@@ -244,11 +310,85 @@ pub struct LogRow {
     pub channel: i64 = 0
     pub channel_name: str = ""
     pub group: str = ""
+    pub ip: str = ""
+    pub request_id: str = ""
     pub other: str = ""
 }
 
 @derive(std.Json)
 pub struct LogPage { pub total: i64 = 0, pub items: Vec<LogRow> = [] }
+
+@derive(std.Json)
+pub struct NodeName { pub name: str = "", pub should_configure_manually: bool = false }
+
+@derive(std.Json)
+pub struct NodeRole { pub is_master: bool = false }
+
+@derive(std.Json)
+pub struct NodeRuntime { pub version: str = "", pub goos: str = "", pub goarch: str = "" }
+
+@derive(std.Json)
+pub struct NodeHost { pub hostname: str = "" }
+
+@derive(std.Json)
+pub struct NodeUsage { pub usage_percent: f64 = 0.0 }
+
+@derive(std.Json)
+pub struct NodeStorage { pub total_bytes: i64 = 0, pub used_bytes: i64 = 0, pub free_bytes: i64 = 0, pub used_percent: f64 = 0.0 }
+
+@derive(std.Json)
+pub struct NodeResources { pub cpu: NodeUsage = NodeUsage {}, pub memory: NodeUsage = NodeUsage {}, pub storage: NodeStorage = NodeStorage {} }
+
+@derive(std.Json)
+pub struct NodeInfo {
+    pub node: NodeName = NodeName {}
+    pub role: NodeRole = NodeRole {}
+    pub runtime: NodeRuntime = NodeRuntime {}
+    pub host: NodeHost = NodeHost {}
+    pub resources: NodeResources = NodeResources {}
+}
+
+/// A server that reports to this gateway's database.
+@derive(std.Json)
+pub struct NodeRow {
+    pub node_name: str = ""
+    pub status: str = ""
+    pub started_at: i64 = 0
+    pub last_seen_at: i64 = 0
+    pub info: NodeInfo = NodeInfo {}
+}
+
+@derive(std.Json)
+pub struct NodesReply { pub success: bool = false, pub message: str = "", pub data: Option<Vec<NodeRow>> = .None }
+
+@derive(std.Json)
+pub struct TaskState { pub progress: i64 = 0, pub processed: i64 = 0, pub total: i64 = 0 }
+
+/// A run of a background task.
+@derive(std.Json)
+pub struct TaskRow {
+    pub id: i64 = 0
+    pub task_id: str = ""
+    @std.Json(rename: "type")
+    pub kind: str = ""
+    pub status: str = ""
+    pub state: Option<TaskState> = .None
+    pub error: str = ""
+    pub locked_by: str = ""
+    pub updated_at: i64 = 0
+}
+
+@derive(std.Json)
+pub struct TasksReply { pub success: bool = false, pub message: str = "", pub data: Option<Vec<TaskRow>> = .None, pub total: i64 = 0 }
+
+@derive(std.Json)
+pub struct TaskReply { pub success: bool = false, pub message: str = "", pub data: Option<TaskRow> = .None }
+
+@derive(std.Json)
+pub struct DeletedCount { pub deleted_count: i64 = 0 }
+
+@derive(std.Json)
+pub struct DeletedReply { pub data: Option<DeletedCount> = .None }
 
 @derive(std.Json)
 pub struct LogsReply { pub success: bool = false, pub message: str = "", pub data: Option<LogPage> = .None }
@@ -289,6 +429,7 @@ pub struct ModelPrice {
     pub input: f64 = 0.0
     pub output: f64 = 0.0
     pub cache_read: f64 = 0.0
+    pub cache_write: f64 = 0.0
     /// Set by an administrator rather than built in.
     pub own: bool = false
 }
@@ -306,6 +447,8 @@ pub struct ModelRow {
     pub status: i64 = 0
     pub sync_official: i64 = 0
     pub name_rule: i64 = 0
+    pub created_time: i64 = 0
+    pub updated_time: i64 = 0
     pub bound_channels: Vec<BoundChannel> = []
     pub enable_groups: Vec<str> = []
     pub square_state: str = ""
@@ -384,6 +527,8 @@ pub struct TopupInfo {
     pub amount_options: Vec<f64> = []
     pub discount: std.Map<str, f64> = std.Map.new()
     pub min_topup: i64 = 1
+    pub enable_stripe_topup: bool = false
+    pub stripe_min_topup: i64 = 1
     /// Each has a `name`, a `type`, maybe an `icon` and a smallest amount `min_topup`.
     pub pay_methods: Vec<std.Map<str, str>> = []
 }
@@ -392,7 +537,7 @@ pub struct TopupInfo {
 pub struct Order {
     pub id: i64 = 0
     pub user_id: i64 = 0
-    pub amount: i64 = 0
+    pub amount: f64 = 0.0
     pub money: f64 = 0.0
     pub trade_no: str = ""
     pub payment_method: str = ""
@@ -411,6 +556,12 @@ pub struct OrdersReply { pub success: bool = false, pub message: str = "", pub d
 pub struct PayReply { pub message: str = "", pub data: str = "" }
 
 @derive(std.Json)
+pub struct PayLink { pub pay_link: str = "" }
+
+@derive(std.Json)
+pub struct PayLinkReply { pub data: PayLink = PayLink {} }
+
+@derive(std.Json)
 pub struct PayState { pub message: str = "" }
 
 @derive(std.Json)
@@ -422,6 +573,7 @@ pub struct LoginSession {
     pub current: bool = false
     pub ip: str = ""
     pub user_agent: str = ""
+    pub login_method: str = ""
     pub last_active_at: i64 = 0
     pub expires_at: i64 = 0
 }
@@ -443,6 +595,31 @@ pub struct TextsReply { pub success: bool = false, pub message: str = "", pub da
 
 @derive(std.Json)
 pub struct CountReply { pub success: bool = false, pub message: str = "", pub data: i64 = 0 }
+
+@derive(std.Json)
+pub struct StepStatus { pub enabled: bool = false, pub locked: bool = false, pub backup_codes_remaining: i64 = 0 }
+
+@derive(std.Json)
+pub struct StepStatusReply { pub data: Option<StepStatus> = .None }
+
+/// What setting up two-step sign-in needs, or new backup codes alone.
+@derive(std.Json)
+pub struct StepSetup { pub secret: str = "", pub qr_code_data: str = "", pub backup_codes: Vec<str> = [], pub flow_token: str = "" }
+
+@derive(std.Json)
+pub struct StepSetupReply { pub data: Option<StepSetup> = .None }
+
+@derive(std.Json)
+pub struct CodeReply { pub code: str = "" }
+
+@derive(std.Json)
+pub struct ProofWay { pub method: str = "", pub available: bool = false, pub reason: Option<str> = .None }
+
+@derive(std.Json)
+pub struct ProofWays { pub methods: Vec<ProofWay> = [] }
+
+@derive(std.Json)
+pub struct ProofWaysReply { pub data: Option<ProofWays> = .None }
 
 @derive(std.Json)
 pub struct ProofToken { pub proof_token: str = "" }
@@ -475,7 +652,37 @@ pub struct LogExtra {
     pub completion_ratio: f64 = 0.0
     pub model_price: f64 = -1.0
     pub frt: f64 = 0.0
+    pub group_ratio: f64 = 1.0
+    pub cache_ratio: f64 = 1.0
+    pub cache_tokens: i64 = 0
+    pub cache_creation_ratio: f64 = 1.0
+    pub cache_creation_ratio_5m: f64 = 0.0
+    pub cache_creation_ratio_1h: f64 = 0.0
+    pub cache_creation_ratio_12h: f64 = 0.0
+    pub cache_creation_tokens: i64 = 0
+    pub cache_creation_tokens_5m: i64 = 0
+    pub cache_creation_tokens_1h: i64 = 0
+    pub cache_creation_tokens_12h: i64 = 0
+    /// The ratio this user's group pays for the used group, or -1 without such a rule.
+    pub user_group_ratio: f64 = -1.0
+    pub claude: bool = false
+    pub request_path: str = ""
+    pub request_conversion: Vec<str> = []
+    pub admin_info: LogAdmin = LogAdmin {}
+    /// "wallet" or "subscription"; the amounts below are only there for a subscription.
+    pub billing_source: str = ""
+    pub subscription_id: i64 = 0
+    pub subscription_plan_id: i64 = 0
+    pub subscription_plan_title: str = ""
+    pub subscription_pre_consumed: i64 = -1
+    pub subscription_post_delta: i64 = 0
+    pub subscription_consumed: i64 = -1
+    pub subscription_total: i64 = -1
+    pub subscription_remain: i64 = -1
 }
+
+@derive(std.Json)
+pub struct LogAdmin { pub use_channel: Vec<str> = [], pub usage_billing_path: str = "" }
 
 // ── Text ─────────────────────────────────────────────────────────────────────
 
@@ -498,11 +705,40 @@ pub fn trim_decimal(x: f64, digits: u32) -> str {
     "$sign$whole.$frac"
 }
 
-/// Quota units as dollars: two decimals from one dollar up, `small` below it.
-pub fn dollars(quota: i64, small: u32) -> str {
-    let x = quota.to_f64() / QUOTA_PER_UNIT.to_f64()
-    let size = if x < 0.0 { 0.0 - x } else { x }
-    trim_decimal(x, if size >= 1.0 { 2 } else { small })
+@derive(std.Json)
+pub struct CheckinDay { pub checkin_date: str = "", pub quota_awarded: i64 = 0 }
+
+@derive(std.Json)
+pub struct CheckinStats { pub total_quota: i64 = 0, pub total_checkins: i64 = 0, pub checked_in_today: bool = false, pub records: Vec<CheckinDay> = [] }
+
+@derive(std.Json)
+pub struct CheckinState { pub stats: CheckinStats = CheckinStats {} }
+
+@derive(std.Json)
+pub struct CheckinReply { pub success: bool = false, pub message: str = "", pub data: Option<CheckinState> = .None }
+
+@derive(std.Json)
+pub struct CheckinPaid { pub data: Option<CheckinDay> = .None }
+
+/// Days from 1970-01-01 to the first of a month; `month` counts months from year 0.
+pub fn month_start(month: i64) -> i64 {
+    // Years that begin in March put the leap day last.
+    let y = if month % 12 < 2 { month / 12 - 1 } else { month / 12 }
+    let m = (month + 10) % 12
+    y * 365 + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 - 719_468
+}
+
+pub fn month_name(month: i64) -> str {
+    let n = month % 12 + 1
+    "${month / 12}-${if n < 10 { "0" } else { "" }}$n"
+}
+
+test "months of the calendar" {
+    assert month_start(1970 * 12) == 0
+    assert month_start(2026 * 12 + 11) == 20_788
+    assert month_start(2024 * 12 + 2) - month_start(2024 * 12 + 1) == 29
+    assert month_start(2100 * 12 + 2) - month_start(2100 * 12 + 1) == 28
+    assert month_name(2026 * 12 + 8) == "2026-09"
 }
 
 /// One decimal, always shown: `0.0`, `12.3`.
@@ -511,17 +747,25 @@ pub fn one_decimal(x: f64) -> str {
     "${n / 10}.${n % 10}"
 }
 
-/// Quota units for a dollar amount typed by the user, or `None`.
-pub fn parse_dollars(text: str) -> Option<i64> {
-    let x = std.num.parse_f64(text.trim()) ?? return .None
-    if x < 0.0 || x > 1000000000.0 { return .None }
-    .Some((x * QUOTA_PER_UNIT.to_f64() + 0.5).to_i64())
-}
+priv fn civil_number(at: std.time.DateTime, directive: str) -> i64 { std.num.parse_i64(std.time.format_civil(at, directive)) ?? 0 }
 
 /// Local time as `2026-12-28 21:25:31`, or in another `strftime` layout.
 pub fn clock_text(s: State, at: i64, layout: str) -> str {
     let ns = (at + s.tz_min * 60) * 1_000_000_000
-    std.time.format_civil(std.time.utc(std.time.Timestamp { ns }), layout)
+    let at_civil = std.time.utc(std.time.Timestamp { ns })
+    if !layout.contains("%-") && !layout.contains("%p") { return std.time.format_civil(at_civil, layout) }
+    // The clock of the standard library has no numbers without a leading zero, and no twelve hours.
+    let hour = civil_number(at_civil, "%H")
+    let noon = (hour + 11) % 12 + 1
+    let short = layout.replace("%-m", "${civil_number(at_civil, "%m")}").replace("%-d", "${civil_number(at_civil, "%d")}").replace("%-I", "$noon").replace("%I", "${if noon < 10 { "0" } else { "" }}$noon").replace("%p", if hour < 12 { "AM" } else { "PM" })
+    std.time.format_civil(at_civil, short)
+}
+
+test "short dates have no leading zeros" {
+    let s = State {}
+    assert clock_text(s, 1_798_515_086, "%-m/%-d/%Y, %-I:%M:%S %p") == "12/29/2026, 3:31:26 AM"
+    assert clock_text(s, 1_798_502_400, "%b %-d, %I %p") == "Dec 29, 12 AM"
+    assert clock_text(s, 1_798_515_086, "%b %-d, %I %p") == "Dec 29, 03 AM"
 }
 
 /// `3m ago`, in the short English form browsers use.
@@ -572,14 +816,7 @@ pub fn initial(name: str) -> str {
 }
 
 test "money is trimmed like the original" {
-    assert dollars(381, 6) == "0.000762"
-    assert dollars(185, 6) == "0.00037"
-    assert dollars(381, 4) == "0.0008"
-    assert dollars(5_000_000, 4) == "10"
-    assert dollars(0, 4) == "0"
     assert trim_decimal(2.5, 4) == "2.5"
-    assert (parse_dollars("1.5") ?? 0) == 750_000
-    assert parse_dollars("x").is_none()
 }
 
 test "lists split and drop repeats" {

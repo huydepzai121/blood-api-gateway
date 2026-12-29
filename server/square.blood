@@ -16,13 +16,11 @@ priv const MAKERS: [(str, str, str); 30] = [
     ("o1", "OpenAI", "OpenAI"), ("o3", "OpenAI", "OpenAI"), ("yi", "零一万物", "Yi.Color"),
 ]
 
-/// The groups `user` may choose, or anyone when nobody is signed in.
+/// The groups `user` may choose, or anyone when nobody is signed in, with what that user pays.
 priv fn open_groups(user: Option<User>) -> Vec<Group> needs { sql.Db } {
-    let out: Vec<Group> = []
-    for g in all_groups() {
-        let own = if user is .Some(u) { u.grp == g.name } else { false }
-        if g.selectable == "true" || own { out.push(g.clone()) }
-    }
+    let own = if user is .Some(u) { u.grp.clone() } else { "" }
+    let out = usable_groups(own)
+    for i in 0..out.len() { if special_factor(own, out[i].name) is .Some(x) { out[i].ratio = "$x" } }
     out
 }
 
@@ -131,11 +129,12 @@ pub fn price_list(user: Option<User>) -> http.Response needs { sql.Db, std.sys.C
         }
         for e in ends { if !formats.contains(e) { formats.push(e.clone()) } }
         listed.push(o.name.clone())
-        let p = price_in_force(o.name) ?? Price { per_call: -1.0, model: 37.5, completion: 1.0, cache: 1.0 }
+        let p = price_in_force(o.name) ?? Price { per_call: -1.0, model: 37.5, completion: 1.0, cache: 1.0, write: 1.25 }
         let kind: i64 = if p.per_call >= 0.0 { 1 } else { 0 }
         let line = "{\"model_name\":${jstr(o.name)},\"description\":${jstr(about)},\"icon\":${jstr(icon)},\"tags\":${jstr(tags)},\"vendor_id\":$maker,\"quota_type\":$kind,"
         line.push("\"model_ratio\":${jnum(p.model)},\"model_price\":${jnum(std.num.max(p.per_call, 0.0))},\"completion_ratio\":${jnum(p.completion)},")
         if p.cache != 1.0 { line.push("\"cache_ratio\":${jnum(p.cache)},") }
+        if p.write != CACHE_WRITE { line.push("\"create_cache_ratio\":${jnum(p.write)},") }
         line.push("\"owner_by\":\"\",\"enable_groups\":${names(o.groups)},\"supported_endpoint_types\":${names(ends)}}")
         items.push(line)
     }

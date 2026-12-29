@@ -136,14 +136,6 @@ priv fn ticks(top: f64) -> Vec<f64> {
     out
 }
 
-/// Two decimals, always shown, and never 0.00 for a small amount.
-pub fn money2(quota: f64) -> str {
-    let cents = std.f64.round(quota / QUOTA_PER_UNIT.to_f64() * 100.0).to_i64()
-    if cents == 0 && quota > 0.0 { cents = 1 }
-    let rest = cents % 100
-    "$$${cents / 100}.${if rest < 10 { "0" } else { "" }}$rest"
-}
-
 priv fn pct(x: f64) -> str { "${trim_decimal(x, 3)}%" }
 
 /// Middle of band `i` of `n`, from 0 to 100.
@@ -285,7 +277,7 @@ pub fn stacked_bars(s: State, plot: Plot, mut v: web.View<Msg>) {
                 let tall = one.values[i] / full * 100.0
                 if tall > 0.0 {
                     v.div { v =>
-                        v.attr("title", "${plot.times[i]}\n${one.name}: $$${trim_decimal(one.values[i], 4)}")
+                        v.attr("title", "${plot.times[i]}\n${one.name}: ${s.chart_quota(one.values[i] * QUOTA_PER_UNIT.to_f64())}")
                         v.attr("style", "position: absolute; left: ${pct(band_at(i, plot.times.len()) - wide / 2.0)}; width: ${pct(wide)}; bottom: ${pct(base)}; height: ${pct(tall)}; background: ${one.color};")
                     }
                 }
@@ -310,7 +302,7 @@ pub fn area_lines(s: State, plot: Plot, top_px: i64, money: bool, mut v: web.Vie
     if money {
         labels = []
         for m in marks {
-            labels.push(money2(m))
+            labels.push(s.chart_quota(m))
         }
     }
     chart_frame(s, labels, plot.times, top_px, label_gap(s, plot.times), mut v) { v =>
@@ -369,7 +361,7 @@ pub fn rank_bars(s: State, plot: Plot, mut v: web.View<Msg>) {
 }
 
 /// One bar per user lying on its side, with the amount at its end.
-pub fn user_bars(plot: Plot, mut v: web.View<Msg>) {
+pub fn user_bars(s: State, plot: Plot, mut v: web.View<Msg>) {
     let marks = ticks(if plot.series.is_empty() { 0.0 } else { plot.series[0].total })
     let full = marks[marks.len() - 1]
     let names: Vec<str> = []
@@ -386,7 +378,7 @@ pub fn user_bars(plot: Plot, mut v: web.View<Msg>) {
             let tall = 90.0 / (n + 0.6)
             let wide = pct(one.total / full * 100.0)
             v.div { v =>
-                v.attr("title", "${one.name}: ${money2(one.total)}")
+                v.attr("title", "${one.name}: ${s.chart_quota(one.total)}")
                 v.attr("style", "position: absolute; left: 0; width: $wide; top: ${pct(mid - tall / 2.0)}; height: ${pct(tall)}; background: ${one.color};")
             }
             v.div { v =>
@@ -395,7 +387,7 @@ pub fn user_bars(plot: Plot, mut v: web.View<Msg>) {
             }
             v.div { v =>
                 v.attr("style", "position: absolute; left: calc($wide + 6px); top: calc(${pct(mid)} - 8px); font-size: 11px; line-height: 16px; color: ${one.color}; white-space: nowrap;")
-                v.text(money2(one.total))
+                v.text(s.chart_quota(one.total))
             }
         }
     }
@@ -491,8 +483,6 @@ test "scales end on a round number" {
     assert plain_labels(ticks(2.0)).len() == 5
     let small = plain_labels(ticks(0.0007))
     assert small.len() == 8 && small[7] == "0.0007"
-    assert money2(381.0) == "$$0.01"
-    assert money2(1_250_000.0) == "$$2.50"
 }
 
 /// A small line over time with round marks, one per value, coloured by `inks`.

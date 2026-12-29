@@ -75,6 +75,7 @@ priv struct UserForm {
     @std.Json(rename: "group") grp: str = "",
     remark: str = "",
     language: str = "",
+    sidebar_modules: Option<str> = .None,
 }
 
 priv fn user_problem(name: str, shown: str, password: str) -> Option<str> {
@@ -114,7 +115,7 @@ pub fn update_user(me: User, req: http.Request) -> http.Response needs { sql.Db,
         if missing_proof(req, "admin.user.update", ProofContext { user_id: old.id })? is .Some(no) { return no }
         let hash = hash_password(f.password)?
         let _ = sql"UPDATE users SET password = $hash WHERE id = ${old.id}".exec()?
-        let _ = sql"DELETE FROM auth_sessions WHERE user_id = ${old.id} AND access_hash <> ${session_hash(req)}".exec()?
+        let _ = sql"DELETE FROM auth_sessions WHERE user_id = ${old.id} AND sid <> ${session_hash(req)}".exec()?
     }
     let group = if f.grp.is_empty() { old.grp.clone() } else { f.grp.clone() }
     let _ = sql"UPDATE users SET username = $name, display_name = ${f.display_name}, \"group\" = $group, remark = ${f.remark} WHERE id = ${old.id}".exec()?
@@ -172,12 +173,15 @@ priv fn adjust_quota(me: User, u: User, mode: str, value: i64) -> http.Response 
     let fixed = mode == "override"
     let changed = sql"UPDATE users SET quota = CASE WHEN $fixed THEN $change ELSE quota + $change END WHERE id = ${u.id} AND ($fixed OR abs(quota + $change) <= $MAX_WALLET)".exec()?
     if changed != 1 { return refuse("Quota value exceeds valid range") }
+    let to = match mode { "add" => u.quota + value, "subtract" => u.quota - value, _ => value }
     let what = match mode {
         "add" => "Increased user quota by $value",
         "subtract" => "Decreased user quota by $value",
-        _ => "Set user quota to $value",
+        _ => "Overrode user quota from ${u.quota} to $to",
     }
-    let other = "{\"admin_info\":{\"admin_id\":${me.id},\"admin_username\":${jstr(me.username)}}}"
+    let act = match mode { "add" => "add", "subtract" => "subtract", _ => "override" }
+    let op = "{\"action\":\"user.quota_$act\",\"params\":{\"from\":${u.quota},\"mode\":\"$act\",\"requested_quota\":$value,\"target_user_id\":${u.id},\"target_username\":${jstr(u.username)},\"to\":$to}}"
+    let other = "{\"op\":$op,\"admin_info\":{\"admin_id\":${me.id},\"admin_username\":${jstr(me.username)}}}"
     note(u, LOG_TOPUP, what, other)?
     ok_empty()
 }
@@ -195,6 +199,12 @@ pub fn delete_user(me: User, id: i64, req: http.Request) -> http.Response needs 
     let _ = sql.tx_write<i64>({ mut tx: sql.Tx =>
         let _ = tx.exec(sql"DELETE FROM auth_sessions WHERE user_id = $id")?
         let _ = tx.exec(sql"DELETE FROM tokens WHERE user_id = $id")?
+        let _ = tx.exec(sql"DELETE FROM two_step WHERE user_id = $id")?
+        let _ = tx.exec(sql"DELETE FROM backup_codes WHERE user_id = $id")?
+        let _ = tx.exec(sql"DELETE FROM two_step_setups WHERE user_id = $id")?
+        let _ = tx.exec(sql"DELETE FROM checkins WHERE user_id = $id")?
+        let _ = tx.exec(sql"DELETE FROM login_flows WHERE user_id = $id")?
+        let _ = tx.exec(sql"DELETE FROM notices WHERE user_id = $id")?
         let _ = tx.exec(sql"DELETE FROM users WHERE id = $id")?
         0
     })?
@@ -204,11 +214,16 @@ pub fn delete_user(me: User, id: i64, req: http.Request) -> http.Response needs 
 // ── Own account ──────────────────────────────────────────────────────────────
 
 /// `PUT /api/user/self`: the interface language, a new password or the display name, whichever is given.
-pub fn update_self(me: User, req: http.Request) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+pub fn update_self(me: User, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let f = std.json.decode_bytes<UserForm>(req.body_bytes()) ?? return refuse("Invalid parameters")
     if !f.language.is_empty() {
         if !" zh en fr ru ja vi zh-TW ".contains(" ${f.language} ") { return refuse("Invalid parameters") }
         let _ = sql"UPDATE users SET setting = json_set(CASE WHEN setting = '' THEN '{}' ELSE setting END, '$$.language', ${f.language}) WHERE id = ${me.id}".exec()?
+        return ok_empty()
+    }
+    if f.sidebar_modules is .Some(modules) {
+        if modules.len() > 4096 || (try std.json.decode<Map<str, Map<str, bool>>>(modules)).is_err() { return refuse("Invalid parameters") }
+        let _ = sql"UPDATE users SET setting = json_set(CASE WHEN setting = '' THEN '{}' ELSE setting END, '$$.sidebar_modules', $modules) WHERE id = ${me.id}".exec()?
         return ok_empty()
     }
     if user_problem(me.username, f.display_name, f.password) is .Some(why) { return refuse(why) }
@@ -217,23 +232,30 @@ pub fn update_self(me: User, req: http.Request) -> http.Response needs { sql.Db,
         let _ = sql"UPDATE users SET display_name = ${f.display_name.trim()} WHERE id = ${me.id}".exec()?
         return ok_empty()
     }
-    if !password_matches(f.original_password, me.password) { return refuse("Current password is incorrect") }
+    if me.password.is_empty() {
+        // Someone who has only signed in through another service proves it is them by having just done so.
+        let fresh = sql"SELECT count(*) FROM auth_sessions WHERE sid = ${session_hash(req)} AND created_at > ${now_s() - 600}".scalar<i64>()?
+        if fresh == 0 { return refuse("Sign in again, then set a password within ten minutes") }
+    } else if !password_matches(f.original_password, me.password) {
+        return refuse("Current password is incorrect")
+    }
     if f.password == f.original_password { return refuse("The new password must differ from the current one") }
     let hash = hash_password(f.password)?
     let _ = sql"UPDATE users SET password = $hash WHERE id = ${me.id}".exec()?
-    let _ = sql"DELETE FROM auth_sessions WHERE user_id = ${me.id} AND access_hash <> ${session_hash(req)}".exec()?
+    let _ = sql"DELETE FROM auth_sessions WHERE user_id = ${me.id} AND sid <> ${session_hash(req)}".exec()?
+    tell_owner(mail_lang(req), me.email, .Password)?
     ok_empty()
 }
 
 @derive(sql.Row)
-priv struct LoginRow { sid: str, access_hash: str, user_agent: str, created_at: i64, last_active_at: i64, expires_at: i64 }
+priv struct LoginRow { sid: str, login_method: str, user_agent: str, created_at: i64, last_active_at: i64, expires_at: i64 }
 
 pub fn list_sessions(me: User, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let mine = session_hash(req)
-    let rows = sql"SELECT sid, access_hash, user_agent, created_at, last_active_at, expires_at FROM auth_sessions WHERE user_id = ${me.id} AND expires_at > ${now_s()} ORDER BY access_hash = $mine DESC, last_active_at DESC".query_as<LoginRow>()?
+    let rows = sql"SELECT sid, login_method, user_agent, created_at, last_active_at, expires_at FROM auth_sessions WHERE user_id = ${me.id} AND expires_at > ${now_s()} ORDER BY sid = $mine DESC, last_active_at DESC".query_as<LoginRow>()?
     let items: Vec<str> = []
     for s in rows {
-        let out = "{\"sid\":${jstr(s.sid)},\"current\":${s.access_hash == mine},\"login_method\":\"password\",\"ip\":\"\","
+        let out = "{\"sid\":${jstr(s.sid)},\"current\":${s.sid == mine},\"login_method\":${jstr(s.login_method)},\"ip\":\"\","
         out.push("\"user_agent\":${jstr(s.user_agent)},\"created_at\":${s.created_at},\"last_active_at\":${s.last_active_at},\"expires_at\":${s.expires_at}}")
         items.push(out)
     }
@@ -246,7 +268,7 @@ pub fn end_session(me: User, sid: str) -> http.Response needs { sql.Db } fails {
 }
 
 pub fn end_other_sessions(me: User, req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
-    let n = sql"DELETE FROM auth_sessions WHERE user_id = ${me.id} AND access_hash <> ${session_hash(req)}".exec()?
+    let n = sql"DELETE FROM auth_sessions WHERE user_id = ${me.id} AND sid <> ${session_hash(req)}".exec()?
     ok_data("{\"revoked\":$n}")
 }
 

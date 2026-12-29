@@ -8,8 +8,11 @@ pub fn draw_keys(s: State, mut v: web.View<Msg>) {
         v.button { v =>
             v.class(BTN_SMALL)
             v.attr("type", "button")
+            v.attr("id", "menu-addresses")
             v.attr("data-slot", "popover-trigger")
-            v.on_click(.Unavailable)
+            v.attr("aria-haspopup", "dialog")
+            v.attr("aria-expanded", if s.menu == Menu.Addresses { "true" } else { "false" })
+            v.on_click(.OpenMenu(.Addresses))
             icon(mut v, "globe", "24", "")
             v.text("API Addresses")
             icon(mut v, "chevron-down", "24", "")
@@ -60,9 +63,12 @@ pub fn draw_keys(s: State, mut v: web.View<Msg>) {
                     v.button { v =>
                         v.class(VIEW_BUTTON)
                         v.attr("type", "button")
+                        v.attr("id", "menu-columns")
                         v.attr("data-slot", "dropdown-menu-trigger")
                         v.attr("aria-label", "View")
-                        v.on_click(.Unavailable)
+                        v.attr("aria-haspopup", "menu")
+                        v.attr("aria-expanded", if s.menu == Menu.Columns { "true" } else { "false" })
+                        v.on_click(.OpenMenu(.Columns))
                         v.text("View")
                     }
                 }
@@ -120,9 +126,9 @@ priv fn key_table(s: State, mut v: web.View<Msg>) {
     v.table { v =>
         v.class(TABLE)
         v.attr("data-slot", "table")
-        v.attr("style", "min-width: max(100%, 1800px); table-layout: auto; width: 100%;")
+        v.attr("style", s.table_style("key"))
         v.el("colgroup") { v =>
-            for w in ["2.22222%", "10%", "6.66667%", "14.4444%", "14.4444%", "12.2222%", "8.88889%", "8.88889%", "12.2222%", "10%", "1%"] {
+            for w in s.column_widths("key") {
                 v.el("col") { v =>
                     v.attr("style", "width: $w;")
                 }
@@ -146,11 +152,13 @@ priv fn key_table(s: State, mut v: web.View<Msg>) {
                         v.attr("data-unchecked", "")
                     }
                 }
-                for name in ["Name", "Status", "API Key", "Quota ($$)", "Group", "Models", "IP Restriction", "Time", "Expires"] {
-                    v.th { v =>
-                        v.class(TH)
-                        v.attr("data-slot", "table-head")
-                        leaf(mut v, "div", "", name)
+                for (name, _) in KEY_COLUMNS {
+                    if !s.hides_column("key", name) {
+                        v.th { v =>
+                            v.class(TH)
+                            v.attr("data-slot", "table-head")
+                            leaf(mut v, "div", "", s.column_label(name))
+                        }
                     }
                 }
                 v.th { v =>
@@ -187,75 +195,93 @@ priv fn key_row(s: State, k: KeyRow, mut v: web.View<Msg>) {
                 v.attr("data-unchecked", "")
             }
         }
-        v.td { v =>
-            v.class(TD)
-            v.attr("data-slot", "table-cell")
-            leaf(mut v, "span", "font-medium", k.name)
+        if !s.hides_column("key", "Name") {
+            v.td { v =>
+                v.class(TD)
+                v.attr("data-slot", "table-cell")
+                leaf(mut v, "span", "font-medium", k.name)
+            }
         }
-        v.td { v =>
-            v.class(TD)
-            v.attr("data-slot", "table-cell")
-            key_status_badge(k.status, BADGE_SUCCESS, mut v)
+        if !s.hides_column("key", "Status") {
+            v.td { v =>
+                v.class(TD)
+                v.attr("data-slot", "table-cell")
+                key_status_badge(k.status, BADGE_SUCCESS, mut v)
+            }
         }
-        v.td { v =>
-            v.class(TD)
-            v.attr("data-slot", "table-cell")
-            key_text(s, k, mut v)
+        if !s.hides_column("key", "API Key") {
+            v.td { v =>
+                v.class(TD)
+                v.attr("data-slot", "table-cell")
+                key_text(s, k, mut v)
+            }
         }
-        v.td { v =>
-            v.class(TD)
-            v.attr("data-slot", "table-cell")
-            let left = if k.unlimited_quota { "Unlimited" } else { dollars(k.remain_quota, 4) }
-            box(mut v, "w-full min-w-0 max-w-45 space-y-1.5") { v =>
+        if !s.hides_column("key", "Quota") {
+            v.td { v =>
+                v.class(TD)
+                v.attr("data-slot", "table-cell")
+                let left = if k.unlimited_quota { "Unlimited" } else { s.bare_quota(k.remain_quota) }
+                box(mut v, "w-full min-w-0 max-w-45 space-y-1.5") { v =>
+                    v.div { v =>
+                        v.class(QUOTA_BUTTON)
+                        v.attr("aria-label", "Remaining $left; Used ${s.bare_quota(k.used_quota)}")
+                        v.span { v =>
+                            v.class(QUOTA_VALUES)
+                            v.attr("data-slot", "api-key-quota-values")
+                            leaf(mut v, "span", "min-w-0 truncate text-left font-medium tabular-nums", left)
+                            leaf(mut v, "span", QUOTA_USED, s.bare_quota(k.used_quota))
+                        }
+                    }
+                    if !k.unlimited_quota {
+                        quota_bar(k, mut v)
+                    }
+                }
+            }
+        }
+        if !s.hides_column("key", "Group") {
+            v.td { v =>
+                v.class(TD)
+                v.attr("data-slot", "table-cell")
+                box(mut v, "block min-w-0 truncate max-w-50") { v =>
+                    box(mut v, "truncate") { v =>
+                        span(mut v, "inline-flex max-w-full min-w-0 items-center text-sm gap-3") { v =>
+                            key_group(s, k, mut v)
+                        }
+                    }
+                }
+            }
+        }
+        if !s.hides_column("key", "Models") {
+            v.td { v =>
+                v.class(TD)
+                v.attr("data-slot", "table-cell")
+                badge(BADGE_MUTED, key_models_text(k), mut v)
+            }
+        }
+        if !s.hides_column("key", "IP Restriction") {
+            v.td { v =>
+                v.class(TD)
+                v.attr("data-slot", "table-cell")
+                badge(BADGE_MUTED, key_ips_text(k), mut v)
+            }
+        }
+        if !s.hides_column("key", "Time") {
+            v.td { v =>
+                v.class(TD)
+                v.attr("data-slot", "table-cell")
                 v.div { v =>
-                    v.class(QUOTA_BUTTON)
-                    v.attr("aria-label", "Remaining $left; Used ${dollars(k.used_quota, 4)}")
-                    v.span { v =>
-                        v.class(QUOTA_VALUES)
-                        v.attr("data-slot", "api-key-quota-values")
-                        leaf(mut v, "span", "min-w-0 truncate text-left font-medium tabular-nums", left)
-                        leaf(mut v, "span", QUOTA_USED, dollars(k.used_quota, 4))
-                    }
-                }
-                if !k.unlimited_quota {
-                    quota_bar(k, mut v)
+                    v.class(TIMES)
+                    v.attr("data-table-text", "secondary")
+                    key_times(s, k, "block truncate text-muted-foreground", false, mut v)
                 }
             }
         }
-        v.td { v =>
-            v.class(TD)
-            v.attr("data-slot", "table-cell")
-            box(mut v, "block min-w-0 truncate max-w-50") { v =>
-                box(mut v, "truncate") { v =>
-                    span(mut v, "inline-flex max-w-full min-w-0 items-center text-sm gap-3") { v =>
-                        key_group(k, mut v)
-                    }
-                }
+        if !s.hides_column("key", "Expires") {
+            v.td { v =>
+                v.class(TD)
+                v.attr("data-slot", "table-cell")
+                key_expires(s, k, mut v)
             }
-        }
-        v.td { v =>
-            v.class(TD)
-            v.attr("data-slot", "table-cell")
-            badge(BADGE_MUTED, key_models_text(k), mut v)
-        }
-        v.td { v =>
-            v.class(TD)
-            v.attr("data-slot", "table-cell")
-            badge(BADGE_MUTED, key_ips_text(k), mut v)
-        }
-        v.td { v =>
-            v.class(TD)
-            v.attr("data-slot", "table-cell")
-            v.div { v =>
-                v.class(TIMES)
-                v.attr("data-table-text", "secondary")
-                key_times(s, k, "block truncate text-muted-foreground", mut v)
-            }
-        }
-        v.td { v =>
-            v.class(TD)
-            v.attr("data-slot", "table-cell")
-            key_expires(s, k, mut v)
         }
         v.td { v =>
             v.class(TD_ACTIONS)
@@ -336,30 +362,38 @@ priv fn quota_bar(k: KeyRow, mut v: web.View<Msg>) {
     }
 }
 
-priv fn key_group(k: KeyRow, mut v: web.View<Msg>) {
+priv fn key_group(s: State, k: KeyRow, mut v: web.View<Msg>) {
     span(mut v, "max-w-full min-w-0 overflow-hidden") { v =>
-        badge(GROUP_TEXT, if k.group.is_empty() { "User Group" } else { k.group.clone() }, mut v)
+        if k.group == "auto" {
+            badge(CARD_BADGE_INFO, "Cross-group", mut v)
+        } else {
+            badge(GROUP_TEXT, if k.group.is_empty() { "User Group" } else { k.group.clone() }, mut v)
+        }
     }
-    v.span { v =>
-        v.class(GROUP_RATIO)
-        v.attr("data-slot", "badge")
-        v.attr("data-variant", "outline")
-        leaf(mut v, "span", "", if k.group.is_empty() { "Inherited" } else { "1x" })
+    if k.group.is_empty() {
+        v.span { v =>
+            v.class(GROUP_RATIO)
+            v.attr("data-slot", "badge")
+            v.attr("data-variant", "outline")
+            leaf(mut v, "span", "", "Inherited")
+        }
+    } else {
+        ratio_badge((s.key_groups.get(k.group) ?? GroupChoice {}).ratio, mut v)
     }
 }
 
-priv fn key_times(s: State, k: KeyRow, class: str, mut v: web.View<Msg>) {
+priv fn key_times(s: State, k: KeyRow, class: str, long: bool, mut v: web.View<Msg>) {
     leaf(mut v, "span", "text-muted-foreground", "Created")
     v.el("time") { v =>
         v.class(class)
         v.attr("title", clock_text(s, k.created_time, "%Y-%m-%d %H:%M:%S"))
-        v.text(ago(s, k.created_time))
+        v.text(if long { long_ago(s.now - k.created_time) } else { ago(s, k.created_time) })
     }
     leaf(mut v, "span", "text-muted-foreground", "Last Used")
     v.el("time") { v =>
         v.class(class)
         v.attr("title", clock_text(s, k.accessed_time, "%Y-%m-%d %H:%M:%S"))
-        v.text(ago(s, k.accessed_time))
+        v.text(if long { long_ago(s.now - k.accessed_time) } else { ago(s, k.accessed_time) })
     }
 }
 
@@ -437,7 +471,7 @@ priv fn key_card(s: State, k: KeyRow, mut v: web.View<Msg>) {
                 box(mut v, "block max-w-full min-w-0 truncate w-full") { v =>
                     box(mut v, "truncate") { v =>
                         span(mut v, KEY_CARD_GROUP) { v =>
-                            key_group(k, mut v)
+                            key_group(s, k, mut v)
                         }
                     }
                 }
@@ -449,15 +483,15 @@ priv fn key_card(s: State, k: KeyRow, mut v: web.View<Msg>) {
                         v.attr("data-slot", "api-key-quota-values")
                         span(mut v, "text-muted-foreground") { v =>
                             v.text("Remaining")
-                            leaf(mut v, "span", "ml-1", "($$)")
+                            leaf(mut v, "span", "ml-1", "(${s.coin_mark()})")
                         }
                         if k.unlimited_quota {
                             leaf(mut v, "span", "min-w-0 truncate text-right text-sm leading-5 font-normal", "Unlimited")
                         } else {
-                            leaf(mut v, "span", KEY_CARD_LEFT, dollars(k.remain_quota, 4))
+                            leaf(mut v, "span", KEY_CARD_LEFT, s.bare_quota(k.remain_quota))
                         }
                         leaf(mut v, "span", "text-muted-foreground", "Used")
-                        leaf(mut v, "span", KEY_CARD_USED, dollars(k.used_quota, 4))
+                        leaf(mut v, "span", KEY_CARD_USED, s.bare_quota(k.used_quota))
                     }
                 }
                 if !k.unlimited_quota {
@@ -484,7 +518,7 @@ priv fn key_card(s: State, k: KeyRow, mut v: web.View<Msg>) {
                 v.div { v =>
                     v.class(KEY_CARD_TIMES)
                     v.attr("data-table-text", "secondary")
-                    key_times(s, k, "block truncate text-muted-foreground whitespace-normal", mut v)
+                    key_times(s, k, "block truncate text-muted-foreground whitespace-normal", true, mut v)
                 }
             }
             box(mut v, KEY_CARD_EXPIRES) { v =>
@@ -506,11 +540,27 @@ pub fn draw_key_menu(s: State, id: i64, mut v: web.View<Msg>) {
             v.attr("data-side", "bottom")
             v.attr("data-slot", "dropdown-menu-content")
             menu_item(.KeyCopy(id), "Copy Key", "copy", MENU_ITEM, mut v)
-            menu_item(.Unavailable, "Copy Connection Info", "link", MENU_ITEM, mut v)
+            menu_item(.KeyFor(id, .Info), "Copy Connection Info", "link", MENU_ITEM, mut v)
             menu_line(mut v)
-            menu_item(.Unavailable, "AstrLink", "external-link", MENU_ITEM, mut v)
-            menu_item(.Unavailable, "CC Switch", "arrow-right-left", MENU_ITEM, mut v)
-            menu_item(.Unavailable, "Chat", "caret-right", MENU_ITEM, mut v)
+            menu_item(.KeyFor(id, .Astr), "AstrLink", "external-link", MENU_ITEM, mut v)
+            menu_item(.KeyFor(id, .CcSwitch), "CC Switch", "arrow-right-left", MENU_ITEM, mut v)
+            if !s.site.chat_presets.is_empty() {
+                v.div { v =>
+                    v.class(MENU_ITEM)
+                    v.attr("role", "menuitem")
+                    v.attr("tabindex", "-1")
+                    v.attr("aria-haspopup", "menu")
+                    v.attr("aria-expanded", if s.key_chat { "true" } else { "false" })
+                    v.attr("data-slot", "dropdown-menu-sub-trigger")
+                    if s.key_chat { v.attr("data-open", "") }
+                    v.on_click(.ToggleKeyChat)
+                    v.text("Chat")
+                    icon(mut v, "caret-right", "24", "ml-auto")
+                }
+                if s.key_chat {
+                    draw_key_chats(s, id, mut v)
+                }
+            }
             menu_line(mut v)
             menu_item(.AskDelete(.DeleteKey(id)), "Delete", "trash2", MENU_DANGER, mut v)
         }
@@ -671,6 +721,252 @@ pub fn help_text(text: str, mut v: web.View<Msg>) {
     }
 }
 
+priv fn ratio_badge(ratio: str, mut v: web.View<Msg>) {
+    if ratio == "auto" {
+        v.span { v =>
+            v.class(RATIO_AUTO)
+            v.attr("data-slot", "badge")
+            v.attr("data-variant", "outline")
+            leaf(mut v, "span", "", "Auto")
+        }
+    } else if !ratio.is_empty() {
+        let x = std.num.parse_f64(ratio) ?? 1.0
+        v.span { v =>
+            v.class(if x < 1.0 { RATIO_LESS.clone() } else if x > 1.0 { RATIO_EVEN.replace("border-muted-foreground/30 bg-muted text-muted-foreground", "border-warning/30 bg-warning/10 text-warning") } else { RATIO_EVEN.clone() })
+            v.attr("data-slot", "badge")
+            v.attr("data-variant", "outline")
+            leaf(mut v, "span", "", "${ratio}x")
+        }
+    }
+}
+
+priv fn key_order(s: State, mut v: web.View<Msg>) {
+    let f = s.key_form
+    let g = s.key_groups
+    let full = f.order.len().to_i64() >= g.most
+    let none = KeyGroups { all: g.all.clone() }.offers(true, f.order).is_empty()
+    let stuck = full || none
+    v.div { v =>
+        v.class("grid gap-2")
+        v.attr("data-slot", "form-item")
+        v.label { v =>
+            v.class(LABEL)
+            v.attr("data-slot", "form-label")
+            v.text("Auto group order")
+        }
+        v.p { v =>
+            v.class("text-muted-foreground text-sm")
+            v.attr("data-slot", "form-description")
+            v.text("Choose and order the groups this API key will try.")
+        }
+        v.div { v =>
+            v.class("flex flex-col gap-3")
+            v.attr("data-slot", "form-control")
+            v.attr("role", "group")
+            v.attr("aria-label", "Auto group order")
+            v.attr("aria-invalid", if f.order_error.is_empty() { "false" } else { "true" })
+            box(mut v, "flex items-center justify-between gap-3") { v =>
+                v.p { v =>
+                    v.class("text-muted-foreground text-xs")
+                    v.attr("aria-live", "polite")
+                    v.text(if f.own_order { s.say("{{count}} / {{max}} groups selected", [("count", "${f.order.len()}"), ("max", "${g.most}")]) } else { s.say("Using the complete global Auto order ({{count}} groups)", [("count", "${g.auto.len()}")]) })
+                }
+                v.button { v =>
+                    v.class(BTN_SMALL)
+                    v.attr("type", "button")
+                    v.attr("data-slot", "button")
+                    v.disabled(!f.own_order)
+                    v.on_click(.KeyOwnOrder)
+                    v.text("Restore global Auto")
+                }
+            }
+            v.button { v =>
+                v.class(GROUP_PICKER)
+                v.attr("id", "menu-key-auto")
+                v.attr("type", "button")
+                v.attr("data-slot", "popover-trigger")
+                v.attr("role", "combobox")
+                v.attr("aria-label", "Add Auto group")
+                v.disabled(stuck)
+                v.on_click(.OpenMenu(.KeyAuto))
+                span(mut v, GROUP_PICKER_TEXT) { v =>
+                    span(mut v, "min-w-0") { v =>
+                        leaf(mut v, "span", "block truncate font-medium", if full { s.say("Maximum {{max}} groups selected", [("max", "${g.most}")]) } else { "Add Auto group" })
+                    }
+                }
+                icon(mut v, "chevrons-up-down", "24", "size-4 shrink-0 opacity-50")
+            }
+            if f.own_order && !f.order.is_empty() {
+                v.ul { v =>
+                    v.class("flex flex-col gap-2")
+                    v.attr("style", "overflow-anchor: none;")
+                    v.on_pointer_up(.Order(true, .LetGo))
+                    v.on_pointer_leave(.Order(true, .LetGo))
+                    for i in 0..f.order.len() {
+                        order_line(s, f.order[i], i, f.order.len(), true, mut v)
+                    }
+                }
+            } else if f.own_order {
+                order_none("Auto group order", "No valid custom Auto groups remain. Add a group or restore global Auto.", mut v)
+            } else if g.auto.is_empty() {
+                order_none("Inherit global Auto order", "No available groups in the global Auto order.", mut v)
+            } else {
+                v.ol { v =>
+                    v.class("flex max-h-24 flex-wrap content-start gap-1.5 overflow-y-auto")
+                    v.attr("data-slot", "global-auto-order")
+                    v.attr("aria-label", "Inherit global Auto order")
+                    for i in 0..g.auto.len() {
+                        let one = g.get(g.auto[i]) ?? GroupChoice {}
+                        v.li { v =>
+                            v.class("flex min-w-0 items-center gap-1")
+                            if i > 0 {
+                                icon(mut v, "chevron-right", "24", "text-muted-foreground size-3.5 shrink-0")
+                            }
+                            v.span { v =>
+                                v.class("bg-muted/30 flex min-w-0 items-center gap-1.5 rounded-md border px-2 py-1")
+                                v.attr("title", one.about)
+                                v.span { v =>
+                                    v.class(ORDER_CHIP)
+                                    v.attr("aria-hidden", "true")
+                                    v.text("${i + 1}")
+                                }
+                                v.span { v =>
+                                    v.class("max-w-40 truncate text-xs font-medium")
+                                    v.attr("translate", "no")
+                                    v.text(one.name)
+                                }
+                                ratio_badge(one.ratio, mut v)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        field_error(f.order_error, mut v)
+    }
+}
+
+priv fn order_none(title: str, text: str, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class(ORDER_NONE)
+        v.attr("data-slot", "empty")
+        v.div { v =>
+            v.class("flex max-w-sm flex-col items-center gap-2")
+            v.attr("data-slot", "empty-header")
+            v.div { v =>
+                v.class("text-sm font-medium tracking-tight")
+                v.attr("data-slot", "empty-title")
+                v.text(title)
+            }
+            v.div { v =>
+                v.class("text-muted-foreground [&>a:hover]:text-primary text-sm/relaxed [&>a]:underline [&>a]:underline-offset-4")
+                v.attr("data-slot", "empty-description")
+                v.text(text)
+            }
+        }
+    }
+}
+
+/// The lists of groups in the form of a key.
+pub fn draw_key_groups(s: State, mut v: web.View<Msg>) {
+    let for_auto = s.menu == Menu.KeyAuto
+    let all = s.key_groups.offers(for_auto, s.key_form.order)
+    v.div { v =>
+        v.class("isolate z-50")
+        v.attr("style", s.popup_style(false, false))
+        v.div { v =>
+            v.class(PICK_POPUP)
+            if true { v.attr("data-open", "") }
+            v.attr("data-side", "bottom")
+            v.attr("data-align", "center")
+            v.attr("role", "dialog")
+            v.attr("aria-label", "Group")
+            v.attr("data-slot", "popover-content")
+            v.div { v =>
+                v.class(COMMAND)
+                v.attr("data-slot", "command")
+                v.div { v =>
+                    v.class("p-1 pb-0")
+                    v.attr("data-slot", "command-input-wrapper")
+                    v.div { v =>
+                        v.class(COMMAND_BOX)
+                        v.attr("data-slot", "input-group")
+                        v.attr("role", "group")
+                        v.input { v =>
+                            v.class(COMMAND_INPUT)
+                            v.attr("id", "key-group-word")
+                            v.attr("type", "text")
+                            v.attr("autocomplete", "off")
+                            v.attr("placeholder", "Search...")
+                            v.attr("aria-label", "Search")
+                            v.attr("data-slot", "command-input")
+                            v.prop_str("value", s.key_groups.word)
+                            v.on_input(.Type(.KeyGroupWord))
+                        }
+                        v.div { v =>
+                            v.class(COMMAND_ICON)
+                            v.attr("role", "group")
+                            v.attr("data-slot", "input-group-addon")
+                            v.attr("data-align", "inline-start")
+                            icon(mut v, "find", "24", "size-4 shrink-0 opacity-50")
+                        }
+                    }
+                }
+                v.div { v =>
+                    v.class("no-scrollbar scroll-py-1 overflow-x-hidden overflow-y-auto outline-none max-h-[360px]")
+                    v.attr("role", "listbox")
+                    v.attr("aria-label", "Group")
+                    v.attr("data-slot", "command-list")
+                    if all.is_empty() {
+                        v.div { v =>
+                            v.class("py-6 text-center text-sm")
+                            v.attr("role", "presentation")
+                            v.attr("data-slot", "command-empty")
+                            v.text("No group found.")
+                        }
+                    } else {
+                        v.div { v =>
+                            v.class(COMMAND_GROUP)
+                            v.attr("role", "presentation")
+                            v.attr("data-slot", "command-group")
+                            for i in 0..all.len() {
+                                group_choice(all[i], !for_auto && all[i].name == s.key_form.group, i, mut v)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn group_choice(g: GroupChoice, on: bool, i: u64, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class(if g.ratio == "auto" { PICK_ROW_AUTO } else { PICK_ROW })
+        v.attr("role", "option")
+        v.attr("aria-selected", if on { "true" } else { "false" })
+        v.attr("data-slot", "command-item")
+        v.on_click(.KeyGroup(i))
+        icon(mut v, "check", "24", if on { "mt-0.5 size-4 opacity-100" } else { "mt-0.5 size-4 opacity-0" })
+        span(mut v, "min-w-0 flex-1") { v =>
+            if g.name.is_empty() {
+                leaf(mut v, "span", "block truncate font-medium", "Follow user group")
+            } else {
+                v.span { v =>
+                    v.class("block truncate font-medium")
+                    v.attr("translate", "no")
+                    v.text(g.name)
+                }
+                if !g.about.is_empty() {
+                    leaf(mut v, "span", "text-muted-foreground block truncate text-xs", g.about)
+                }
+            }
+        }
+        ratio_badge(g.ratio, mut v)
+        icon(mut v, "tick", "24", "ml-auto opacity-0")
+    }
+}
+
 pub fn draw_key_sheet(s: State, id: i64, mut v: web.View<Msg>) {
     let f = s.key_form
     v.div { v =>
@@ -719,18 +1015,65 @@ pub fn draw_key_sheet(s: State, id: i64, mut v: web.View<Msg>) {
                         v.attr("data-slot", "form-label")
                         v.text("Group")
                     }
+                    let auto = f.group == "auto"
+                    let about = (s.key_groups.get(f.group) ?? GroupChoice {}).about.clone()
                     v.button { v =>
-                        v.class(GROUP_PICKER)
+                        v.class(if auto { GROUP_PICKER_AUTO } else { GROUP_PICKER })
+                        v.attr("id", "menu-key-group")
                         v.attr("type", "button")
                         v.attr("data-slot", "popover-trigger")
                         v.attr("role", "combobox")
-                        v.on_click(.Unavailable)
+                        v.attr("aria-label", "Group")
+                        v.on_click(.OpenMenu(.KeyGroup))
                         span(mut v, GROUP_PICKER_TEXT) { v =>
                             span(mut v, "min-w-0") { v =>
-                                leaf(mut v, "span", "block truncate font-medium", if f.group.is_empty() { "Follow user group" } else { f.group.clone() })
+                                if f.group.is_empty() {
+                                    leaf(mut v, "span", "block truncate font-medium", "Follow user group")
+                                } else {
+                                    v.span { v =>
+                                        v.class("block truncate font-medium")
+                                        v.attr("translate", "no")
+                                        v.text(f.group)
+                                    }
+                                    if !about.is_empty() {
+                                        leaf(mut v, "span", "text-muted-foreground block truncate text-[11px] sm:text-xs", about)
+                                    }
+                                }
+                            }
+                            if !f.group.is_empty() {
+                                span(mut v, "hidden sm:block") { v =>
+                                    ratio_badge((s.key_groups.get(f.group) ?? GroupChoice {}).ratio, mut v)
+                                }
                             }
                         }
                         icon(mut v, "chevrons-up-down", "24", "size-4 shrink-0 opacity-50")
+                    }
+                }
+                if f.group == "auto" {
+                    key_order(s, mut v)
+                    v.div { v =>
+                        v.class(SWITCH_ROW)
+                        v.attr("data-slot", "form-item")
+                        box(mut v, "flex flex-col gap-0.5") { v =>
+                            v.label { v =>
+                                v.class(SWITCH_LABEL)
+                                v.attr("data-slot", "form-label")
+                                v.text("Cross-group retry")
+                            }
+                            v.p { v =>
+                                v.class("text-muted-foreground line-clamp-2 text-xs sm:line-clamp-none")
+                                v.attr("data-slot", "form-description")
+                                v.text("When enabled, if channels in the current group fail, it will try channels in the next group in order.")
+                                if s.user.role >= ROLE_ROOT {
+                                    v.a("/system-settings/request-policies/routing") { v =>
+                                        v.class("text-primary ml-1 underline underline-offset-4")
+                                        v.attr("target", "_blank")
+                                        v.text("Request policies")
+                                    }
+                                }
+                            }
+                        }
+                        switch(f.cross, "Cross-group retry", .KeyCross, mut v)
                     }
                 }
                 v.div { v =>
@@ -773,7 +1116,7 @@ pub fn draw_key_sheet(s: State, id: i64, mut v: web.View<Msg>) {
                 v.class(SECTION)
                 section_head(SECTION_ICON_OK, "wallet-cards", "Quota Settings", "Set quota amount and limits", mut v)
                 if !f.unlimited {
-                    input_field(s, .KeyQuota, "quota", "Quota (USD)", "Enter quota in USD", f.quota_error, "Enter the quota amount in USD", mut v)
+                    input_field(s, .KeyQuota, "quota", s.in_coin("Quota ({{currency}})"), s.quota_hint(), f.quota_error, s.quota_help(), mut v)
                 }
                 v.div { v =>
                     v.class(SWITCH_ROW)
@@ -906,5 +1249,85 @@ priv fn expiry_text(s: State) -> str {
         .Day => clock_text(s, s.now + 86_400, "%Y-%m-%d"),
         .Hour => clock_text(s, s.now + 3600, "%Y-%m-%d"),
         .Keep => clock_text(s, f.expires_at, "%Y-%m-%d"),
+    }
+}
+
+/// Where programs reach this server: the addresses of the overview, or else the site's own.
+pub fn draw_addresses(s: State, mut v: web.View<Msg>) {
+    let place = if s.narrow { "position: fixed; right: 5px; top: ${s.anchor.bottom + 4}px;" } else { s.popup_style(true, false) }
+    v.div { v =>
+        v.class("isolate z-50")
+        v.attr("style", place)
+        v.div { v =>
+            v.class(ADDRESS_POPUP)
+            if true { v.attr("data-open", "") }
+            v.attr("data-side", "bottom")
+            v.attr("data-align", "end")
+            v.attr("role", "dialog")
+            v.attr("aria-label", "API Addresses")
+            v.attr("data-slot", "popover-content")
+            v.attr("style", "--available-height: 28rem;")
+            v.h2 { v =>
+                v.class("font-medium")
+                v.attr("data-slot", "popover-title")
+                v.text("API Addresses")
+            }
+            v.div { v =>
+                v.class("group/item-group flex w-full flex-col gap-4 has-data-[size=sm]:gap-2.5 has-data-[size=xs]:gap-2")
+                v.attr("role", "list")
+                v.attr("data-slot", "item-group")
+                for i in 0..s.site.api_info.len() {
+                    address_row(s.site.api_info[i].route, s.site.api_info[i].url, s.site.api_info[i].description, i.to_u32(), mut v)
+                }
+                if s.site.api_info.is_empty() {
+                    let own = s.site.server_address.trim()
+                    address_row(if own.is_empty() { "Current domain" } else { "Default API address" }, if own.is_empty() { s.origin.clone() } else { own.clone() }, "", 0, mut v)
+                }
+            }
+        }
+    }
+}
+
+priv fn address_row(name: str, url: str, about: str, i: u32, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class(ADDRESS_ROW)
+        v.attr("data-slot", "item")
+        v.attr("data-variant", "muted")
+        v.attr("data-size", "xs")
+        v.attr("role", "listitem")
+        v.div { v =>
+            v.class("flex flex-1 flex-col group-data-[size=xs]/item:gap-0 [&+[data-slot=item-content]]:flex-none min-w-0 gap-1")
+            v.attr("data-slot", "item-content")
+            v.div { v =>
+                v.class("w-fit items-center gap-2 text-sm leading-snug font-medium underline-offset-4 line-clamp-none break-all")
+                v.attr("data-slot", "item-title")
+                v.text(name)
+            }
+            v.code { v =>
+                v.class("text-xs break-all select-text")
+                v.attr("translate", "no")
+                v.text(url)
+            }
+            if !about.is_empty() {
+                v.p { v =>
+                    v.class(ADDRESS_ABOUT)
+                    v.attr("data-slot", "item-description")
+                    v.text(about)
+                }
+            }
+        }
+        v.div { v =>
+            v.class("flex items-center gap-2")
+            v.attr("data-slot", "item-actions")
+            v.button { v =>
+                v.class(ADDRESS_COPY)
+                v.attr("type", "button")
+                v.attr("data-slot", "tooltip-trigger")
+                v.attr("title", "Copy API URL")
+                v.attr("aria-label", "Copy API URL: $url")
+                v.on_click(.CopyAddress(i))
+                icon(mut v, "copy", "24", "")
+            }
+        }
     }
 }

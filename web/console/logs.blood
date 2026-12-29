@@ -6,17 +6,26 @@ priv const LOG_KINDS: [str; 8] = ["All Types", "Top-up", "Consume", "Manage", "S
 
 pub fn log_kind(kind: i64) -> str { if kind < 0 || kind > 7 { "Unknown" } else { LOG_KINDS[kind.to_u64()].clone() } }
 
+/// Titles and widths of the columns; the time can't be hidden.
+pub const LOG_COLUMNS: [(str, i64); 10] = [
+    ("Time", 180), ("Channel", 150), ("User", 150), ("Token", 160), ("Model", 150), ("Stream", 150), ("Tokens", 150), ("Cost", 150), ("Timing", 150), ("Details", 180),
+]
+
+/// Whether the table has this column. Channels and users are for administrators.
+pub fn State.shows_log(s: State, name: str, admin: bool) -> bool {
+    !s.hides_column("log", name) && (admin || (name != "Channel" && name != "User"))
+}
+
+priv fn log_width(s: State, admin: bool) -> i64 {
+    let n = 0
+    for (name, w) in LOG_COLUMNS { if s.shows_log(name, admin) { n += w } }
+    n
+}
+
 /// Consume and Error lines carry timing.
 priv fn has_timing(l: LogRow) -> bool { l.kind == 2 || l.kind == 5 }
 
-priv fn kind_class(l: LogRow, class: str) -> str {
-    match l.kind {
-        5 => class.replace("text-success", "text-destructive"),
-        2 => class.clone(),
-        6 => class.replace("text-success", "text-info"),
-        _ => class.replace("text-success", "text-muted-foreground"),
-    }
-}
+priv fn kind_class(l: LogRow, class: str) -> str { class.replace("text-success", kind_text(l.kind)) }
 
 /// Text colour for a duration in seconds against two limits.
 priv fn speed_class(seconds: f64, good: f64, fair: f64) -> str {
@@ -25,22 +34,22 @@ priv fn speed_class(seconds: f64, good: f64, fair: f64) -> str {
     }
 }
 
-priv fn dot_class(l: LogRow) -> str {
-    match l.kind {
-        5 => "inline-block size-1.5 shrink-0 rounded-full bg-destructive",
-        2 => "inline-block size-1.5 shrink-0 rounded-full bg-success",
-        _ => "inline-block size-1.5 shrink-0 rounded-full bg-muted-foreground",
-    }
-}
-
-priv fn LogRow.extra(l: LogRow) -> LogExtra { std.json.decode<LogExtra>(l.other) ?? LogExtra {} }
+priv fn dot_class(l: LogRow) -> str { "inline-block size-1.5 shrink-0 rounded-full ${kind_text(l.kind).replace("text-", "bg-")}" }
 
 /// `Standard · $$2.5 / $$10/M`, the price of a million input and output tokens; or the log's own text.
-priv fn details_text(l: LogRow) -> str {
-    let x = l.extra()
-    if l.kind != 2 || x.model_ratio <= 0.0 { return l.content.clone() }
+priv fn details_text(s: State, l: LogRow) -> str {
+    let x = log_extra(l)
+    if l.kind == 2 && x.model_price > 0.0 { return "${s.tr("Per-call")} · ${s.billed(x.model_price, 4, 6)}" }
+    if l.kind != 2 || x.model_ratio <= 0.0 { return s.log_words(l) }
     let input = x.model_ratio * 2.0
-    "Standard · $$${trim_decimal(input, 4)} / $$${trim_decimal(input * x.completion_ratio, 4)}/M"
+    "${s.tr("Standard")} · ${s.billed(input, 4, 6)} / ${s.billed(input * x.completion_ratio, 4, 6)}/M"
+}
+
+/// Whether the details hold cache prices too, which the list counts as "+1".
+priv fn has_cache_prices(l: LogRow) -> bool {
+    if l.kind != 2 { return false }
+    let x = log_extra(l)
+    x.model_price <= 0.0 && x.model_ratio > 0.0 && x.cached() && (x.cache_ratio != 1.0 || x.cache_creation_ratio != 1.0 || x.cache_creation_ratio_1h != 0.0 || x.cache_creation_ratio_12h != 0.0)
 }
 
 /// Which provider mark to show beside a model name.
@@ -63,10 +72,16 @@ priv fn range_text(s: State) -> str {
 }
 
 priv fn range_short(s: State) -> str {
+    if clock_text(s, s.log.from, "%Y%m%d") != clock_text(s, s.log.until, "%Y%m%d") { return range_text(s) }
     "${clock_text(s, s.log.from, "%m/%d %H:%M:%S")}–${clock_text(s, s.log.until, "%H:%M:%S")}"
 }
 
 pub fn draw_logs(s: State, mut v: web.View<Msg>) {
+    v.span { v =>
+        v.attr("id", FILE_SAVER)
+        v.attr("hidden", "")
+        v.attr("data-bw-hook", "save")
+    }
     box(mut v, "shrink-0 px-3 pt-3 pb-2.5 sm:px-4 sm:pt-5 sm:pb-3") { v =>
         box(mut v, TITLE_ROW) { v =>
             box(mut v, "min-w-0 flex-1") { v =>
@@ -121,8 +136,8 @@ pub fn draw_logs(s: State, mut v: web.View<Msg>) {
                                 if s.logs.is_empty() {
                                     no_logs(s, mut v)
                                 }
-                                for l in s.logs {
-                                    log_card(s, l, mut v)
+                                for i in 0..s.logs.len() {
+                                    log_card(s, i, mut v)
                                 }
                             }
                         }
@@ -164,7 +179,7 @@ priv fn stat_chip(colour: str, label: str, text: str, mut v: web.View<Msg>) {
 
 priv fn log_stats(s: State, mut v: web.View<Msg>) {
     box(mut v, "flex flex-wrap items-center gap-2") { v =>
-        stat_chip("bg-sky-500/70", "Usage", if s.hide_names { "••••" } else { "$$${dollars(s.stat.quota, 6)}" }, mut v)
+        stat_chip("bg-sky-500/70", "Usage", if s.hide_names { "••••" } else { "${s.log_quota(s.stat.quota)}" }, mut v)
         stat_chip("bg-rose-500/65", "RPM", "${s.stat.rpm}", mut v)
         stat_chip("bg-slate-400/70", "TPM", "${s.stat.tpm}", mut v)
     }
@@ -174,10 +189,12 @@ priv fn date_button(s: State, mut v: web.View<Msg>) {
     box(mut v, DATE_CELL) { v =>
         v.button { v =>
             v.class(DATE_BUTTON)
+            v.attr("id", "menu-dates")
             v.attr("type", "button")
             v.attr("data-slot", "popover-trigger")
             v.attr("aria-label", range_text(s))
-            v.on_click(.Unavailable)
+            v.attr("aria-expanded", if s.menu == Menu.Dates { "true" } else { "false" })
+            v.on_click(.OpenMenu(.Dates))
             icon(mut v, "calendar-days", "24", "text-muted-foreground size-4 shrink-0")
             leaf(mut v, "span", "hidden truncate sm:block", range_text(s))
             leaf(mut v, "span", DATE_SHORT, range_short(s))
@@ -300,21 +317,16 @@ priv fn log_bar(s: State, mut v: web.View<Msg>) {
                     v.attr("data-slot", "button")
                     v.text("Search")
                 }
-                v.button { v =>
-                    v.class(BTN_OUTLINE)
-                    v.attr("type", "button")
-                    v.attr("data-slot", "dialog-trigger")
-                    v.on_click(.Unavailable)
-                    v.text("Export")
+                if s.is_admin() || s.site.log_export_enabled {
+                    v.button { v =>
+                        v.class(BTN_OUTLINE)
+                        v.attr("type", "button")
+                        v.attr("data-slot", "dialog-trigger")
+                        v.on_click(.OpenExport)
+                        v.text("Export")
+                    }
                 }
-                v.button { v =>
-                    v.class(VIEW_BUTTON)
-                    v.attr("type", "button")
-                    v.attr("data-slot", "dropdown-menu-trigger")
-                    v.attr("aria-label", "View")
-                    v.on_click(.Unavailable)
-                    v.text("View")
-                }
+                view_button(s, mut v)
             }
         }
     }
@@ -366,21 +378,16 @@ priv fn log_card_filters(s: State, mut v: web.View<Msg>) {
                     v.attr("data-slot", "button")
                     v.text("Search")
                 }
-                v.button { v =>
-                    v.class(BTN_OUTLINE)
-                    v.attr("type", "button")
-                    v.attr("data-slot", "dialog-trigger")
-                    v.on_click(.Unavailable)
-                    v.text("Export")
+                if s.is_admin() || s.site.log_export_enabled {
+                    v.button { v =>
+                        v.class(BTN_OUTLINE)
+                        v.attr("type", "button")
+                        v.attr("data-slot", "dialog-trigger")
+                        v.on_click(.OpenExport)
+                        v.text("Export")
+                    }
                 }
-                v.button { v =>
-                    v.class(VIEW_BUTTON)
-                    v.attr("type", "button")
-                    v.attr("data-slot", "dropdown-menu-trigger")
-                    v.attr("aria-label", "View")
-                    v.on_click(.Unavailable)
-                    v.text("View")
-                }
+                view_button(s, mut v)
             }
         }
     }
@@ -391,32 +398,25 @@ priv fn log_table(s: State, mut v: web.View<Msg>) {
     v.table { v =>
         v.class(TABLE)
         v.attr("data-slot", "table")
-        v.attr("style", "min-width: max(100%, 1570px); table-layout: auto; width: 100%;")
+        v.attr("style", "min-width: max(100%, ${log_width(s, admin)}px); table-layout: auto; width: 100%;")
         v.thead { v =>
             v.class(THEAD)
             v.attr("data-slot", "table-header")
             v.tr { v =>
                 v.class(HEAD_ROW)
                 v.attr("data-slot", "table-row")
-                log_th("Time", 180, mut v)
-                if admin {
-                    log_th("Channel", 150, mut v)
-                    log_th("User", 150, mut v)
+                for c in LOG_COLUMNS {
+                    if s.shows_log(c.0, admin) {
+                        log_th(c.0, c.1, mut v)
+                    }
                 }
-                log_th("Token", 160, mut v)
-                log_th("Model", 150, mut v)
-                log_th("Stream", 150, mut v)
-                log_th("Tokens", 150, mut v)
-                log_th("Cost", 150, mut v)
-                log_th("Timing", 150, mut v)
-                log_th("Details", 180, mut v)
             }
         }
         v.tbody { v =>
             v.class("[&>tr]:h-15 [&_tr:last-child]:border-0")
             v.attr("data-slot", "table-body")
-            for l in s.logs {
-                log_row(s, l, admin, mut v)
+            for i in 0..s.logs.len() {
+                log_row(s, i, admin, mut v)
             }
         }
     }
@@ -431,8 +431,9 @@ priv fn log_th(name: str, width: i64, mut v: web.View<Msg>) {
     }
 }
 
-priv fn log_row(s: State, l: LogRow, admin: bool, mut v: web.View<Msg>) {
-    let x = l.extra()
+priv fn log_row(s: State, i: u64, admin: bool, mut v: web.View<Msg>) {
+    let l = s.logs[i]
+    let x = log_extra(l)
     v.tr { v =>
         v.class(LOG_ROW)
         v.key("log-${l.id}")
@@ -445,7 +446,7 @@ priv fn log_row(s: State, l: LogRow, admin: bool, mut v: web.View<Msg>) {
                 badge(kind_class(l, LOG_KIND), log_kind(l.kind), mut v)
             }
         }
-        if admin {
+        if s.shows_log("Channel", admin) {
             v.td { v =>
                 v.class(LOG_TD)
                 v.attr("data-slot", "table-cell")
@@ -458,6 +459,8 @@ priv fn log_row(s: State, l: LogRow, admin: bool, mut v: web.View<Msg>) {
                     }
                 }
             }
+        }
+        if s.shows_log("User", admin) {
             v.td { v =>
                 v.class(LOG_TD)
                 v.attr("data-slot", "table-cell")
@@ -477,93 +480,122 @@ priv fn log_row(s: State, l: LogRow, admin: bool, mut v: web.View<Msg>) {
                 }
             }
         }
-        v.td { v =>
-            v.class(LOG_TD)
-            v.attr("data-slot", "table-cell")
-            if !l.token_name.is_empty() {
-                box(mut v, "flex max-w-[200px] flex-col gap-0.5") { v =>
-                    box(mut v, "max-w-full") { v =>
+        if s.shows_log("Token", admin) {
+            v.td { v =>
+                v.class(LOG_TD)
+                v.attr("data-slot", "table-cell")
+                if !l.token_name.is_empty() {
+                    box(mut v, "flex max-w-[200px] flex-col gap-0.5") { v =>
+                        box(mut v, "max-w-full") { v =>
+                            v.span { v =>
+                                v.class(LOG_TOKEN)
+                                v.attr("data-slot", "status-badge")
+                                v.attr("title", s.shown(l.token_name))
+                                icon(mut v, "key-round", "24", "size-3.5 shrink-0")
+                                leaf(mut v, "span", "min-w-0 truncate leading-normal", s.shown(l.token_name))
+                            }
+                        }
+                        if !l.group.is_empty() {
+                            span(mut v, "block max-w-full truncate text-xs leading-none") { v =>
+                                badge(LOG_GROUP, l.group, mut v)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if s.shows_log("Model", admin) {
+            v.td { v =>
+                v.class(LOG_TD)
+                v.attr("data-slot", "table-cell")
+                if !l.model_name.is_empty() {
+                    box(mut v, "flex w-fit flex-col gap-0.5") { v =>
                         v.span { v =>
-                            v.class(LOG_TOKEN)
+                            v.class(LOG_MODEL)
                             v.attr("data-slot", "status-badge")
-                            v.attr("title", s.shown(l.token_name))
-                            icon(mut v, "key-round", "24", "size-3.5 shrink-0")
-                            leaf(mut v, "span", "min-w-0 truncate leading-normal", s.shown(l.token_name))
-                        }
-                    }
-                    if !l.group.is_empty() {
-                        span(mut v, "block max-w-full truncate text-xs leading-none") { v =>
-                            badge(LOG_GROUP, l.group, mut v)
+                            v.attr("title", l.model_name)
+                            model_name(l.model_name, "flex items-center gap-1.5 max-w-none", "whitespace-nowrap", mut v)
                         }
                     }
                 }
             }
         }
-        v.td { v =>
-            v.class(LOG_TD)
-            v.attr("data-slot", "table-cell")
-            if !l.model_name.is_empty() {
-                box(mut v, "flex w-fit flex-col gap-0.5") { v =>
-                    v.span { v =>
-                        v.class(LOG_MODEL)
-                        v.attr("data-slot", "status-badge")
-                        v.attr("title", l.model_name)
-                        model_name(l.model_name, "flex items-center gap-1.5 max-w-none", "whitespace-nowrap", mut v)
+        if s.shows_log("Stream", admin) {
+            v.td { v =>
+                v.class(LOG_TD)
+                v.attr("data-slot", "table-cell")
+                if has_timing(l) {
+                    box(mut v, LOG_STREAM) { v =>
+                        stream_text(l, mut v)
+                        throughput(l, mut v)
                     }
                 }
             }
         }
-        v.td { v =>
-            v.class(LOG_TD)
-            v.attr("data-slot", "table-cell")
-            if has_timing(l) {
-                box(mut v, LOG_STREAM) { v =>
-                    stream_text(l, mut v)
-                    throughput(l, mut v)
-                }
-            }
-        }
-        v.td { v =>
-            v.class(LOG_TD)
-            v.attr("data-slot", "table-cell")
-            if l.prompt_tokens > 0 || l.completion_tokens > 0 {
-                box(mut v, "flex flex-col gap-0.5") { v =>
-                    leaf(mut v, "span", "font-mono text-xs font-medium tabular-nums", "${l.prompt_tokens} / ${l.completion_tokens}")
-                }
-            }
-        }
-        v.td { v =>
-            v.class(LOG_TD)
-            v.attr("data-slot", "table-cell")
-            log_cost(l, mut v)
-        }
-        v.td { v =>
-            v.class(LOG_TD)
-            v.attr("data-slot", "table-cell")
-            if has_timing(l) {
-                box(mut v, "flex items-stretch gap-2") { v =>
-                    v.span { v =>
-                        v.class(if l.use_time < 10 { TIMING_BAR.clone() } else if l.use_time < 30 { TIMING_BAR.replace("bg-success/90", "bg-warning/90") } else { TIMING_BAR.replace("bg-success/90", "bg-destructive/90") })
-                        v.attr("aria-hidden", "true")
-                    }
-                    box(mut v, TIMING) { v =>
-                        if l.is_stream && x.frt > 0.0 {
-                            timing_line("First token", x.frt / 1000.0, 5.0, 10.0, false, mut v)
+        if s.shows_log("Tokens", admin) {
+            v.td { v =>
+                v.class(LOG_TD)
+                v.attr("data-slot", "table-cell")
+                if l.prompt_tokens > 0 || l.completion_tokens > 0 {
+                    box(mut v, "flex flex-col gap-0.5") { v =>
+                        leaf(mut v, "span", "font-mono text-xs font-medium tabular-nums", "${grouped(l.prompt_tokens)} / ${grouped(l.completion_tokens)}")
+                        if x.cache_tokens + x.written() > 0 {
+                            box(mut v, "flex items-center gap-1 text-[11px]") { v =>
+                                if x.cache_tokens > 0 {
+                                    leaf(mut v, "span", "text-muted-foreground/60", "${s.tr("Cache")}↓ ${grouped(x.cache_tokens)}")
+                                }
+                                if x.written() > 0 {
+                                    leaf(mut v, "span", "text-muted-foreground/60", "↑ ${grouped(x.written())}")
+                                }
+                            }
                         }
-                        timing_line("Duration", l.use_time.to_f64(), 10.0, 30.0, false, mut v)
                     }
                 }
             }
         }
-        v.td { v =>
-            v.class(LOG_TD)
-            v.attr("data-slot", "table-cell")
-            v.button { v =>
-                v.class(DETAILS_BUTTON)
-                v.attr("type", "button")
-                v.attr("title", details_text(l))
-                v.on_click(.Unavailable)
-                leaf(mut v, "span", "truncate leading-snug text-foreground", details_text(l))
+        if s.shows_log("Cost", admin) {
+            v.td { v =>
+                v.class(LOG_TD)
+                v.attr("data-slot", "table-cell")
+                log_cost(s, l, mut v)
+            }
+        }
+        if s.shows_log("Timing", admin) {
+            v.td { v =>
+                v.class(LOG_TD)
+                v.attr("data-slot", "table-cell")
+                if has_timing(l) {
+                    box(mut v, "flex items-stretch gap-2") { v =>
+                        v.span { v =>
+                            v.class(if l.use_time < 10 { TIMING_BAR.clone() } else if l.use_time < 30 { TIMING_BAR.replace("bg-success/90", "bg-warning/90") } else { TIMING_BAR.replace("bg-success/90", "bg-destructive/90") })
+                            v.attr("aria-hidden", "true")
+                        }
+                        box(mut v, TIMING) { v =>
+                            if l.is_stream && x.frt > 0.0 {
+                                timing_line("First token", x.frt / 1000.0, 5.0, 10.0, false, mut v)
+                            }
+                            timing_line("Duration", l.use_time.to_f64(), 10.0, 30.0, false, mut v)
+                        }
+                    }
+                }
+            }
+        }
+        if s.shows_log("Details", admin) {
+            v.td { v =>
+                v.class(LOG_TD)
+                v.attr("data-slot", "table-cell")
+                v.button { v =>
+                    v.class(DETAILS_BUTTON)
+                    v.attr("type", "button")
+                    v.attr("title", "Click to view full details")
+                    v.on_click(.AskDelete(.LogDetails(i)))
+                    span(mut v, if l.kind == 4 || l.kind == 5 { "text-muted-foreground truncate group-hover:underline" } else { "truncate leading-snug group-hover:underline text-foreground" }) { v =>
+                        v.text(details_text(s, l))
+                        if has_cache_prices(l) {
+                            leaf(mut v, "span", "text-muted-foreground/40 ml-0.5", "+1")
+                        }
+                    }
+                }
             }
         }
     }
@@ -595,13 +627,32 @@ priv fn throughput(l: LogRow, mut v: web.View<Msg>) {
     }
 }
 
-priv fn log_cost(l: LogRow, mut v: web.View<Msg>) {
+priv fn log_cost(s: State, l: LogRow, mut v: web.View<Msg>) {
     if l.kind == 2 || l.kind == 6 {
+        let x = log_extra(l)
+        let by_plan = x.billing_source == "subscription"
         box(mut v, "inline-flex w-fit items-center gap-1.5") { v =>
             v.span { v =>
                 v.class(LOG_COST)
                 v.attr("data-slot", "status-badge")
-                leaf(mut v, "span", "whitespace-nowrap", "$$${dollars(l.quota, 6)}")
+                if by_plan {
+                    v.span { v =>
+                        v.class("inline-flex shrink-0 cursor-help items-center")
+                        v.attr("role", "img")
+                        v.attr("aria-label", "Subscription")
+                        v.attr("title", "Subscription")
+                        icon(mut v, "svg-1449", "24", "size-3.5")
+                    }
+                } else if x.billing_source == "wallet" && s.names_payer() {
+                    v.span { v =>
+                        v.class("inline-flex shrink-0 cursor-help items-center")
+                        v.attr("role", "img")
+                        v.attr("aria-label", "Wallet")
+                        v.attr("title", "Wallet")
+                        icon(mut v, "svg-204a", "24", "size-3.5")
+                    }
+                }
+                leaf(mut v, "span", "whitespace-nowrap", "${s.log_quota(if by_plan && x.subscription_consumed >= 0 { x.subscription_consumed } else { l.quota })}")
             }
         }
     }
@@ -609,37 +660,41 @@ priv fn log_cost(l: LogRow, mut v: web.View<Msg>) {
 
 /// Paging bar of the log cards on a phone.
 priv fn short_pager(s: State, mut v: web.View<Msg>) {
+    box(mut v, "bg-background shrink-0 border-t px-3 py-2.5 empty:hidden sm:px-4 sm:py-3") { v =>
+        page_nav(s, mut v)
+    }
+}
+
+pub fn page_nav(s: State, mut v: web.View<Msg>) {
     let p = s.paging
     let last = p.pages()
-    box(mut v, "bg-background shrink-0 border-t px-3 py-2.5 empty:hidden sm:px-4 sm:py-3") { v =>
-        v.nav { v =>
-            v.class("flex w-full min-w-0 flex-wrap items-center justify-between gap-2 text-sm")
-            v.attr("aria-label", "Page")
-            leaf(mut v, "span", "text-muted-foreground min-w-0 [overflow-wrap:anywhere]", "Total: ${p.total}")
-            box(mut v, "flex items-center gap-2") { v =>
-                v.button { v =>
-                    v.class(PAGE_TURN)
-                    v.attr("type", "button")
-                    v.attr("data-slot", "button")
-                    v.attr("aria-label", "Go to previous page")
-                    v.disabled(p.page <= 1)
-                    v.on_click(.PageGo(p.page - 1))
-                    icon(mut v, "chevron-left", "24", "")
-                }
-                v.span { v =>
-                    v.class("tabular-nums")
-                    v.attr("aria-live", "polite")
-                    v.text("${p.page} / $last")
-                }
-                v.button { v =>
-                    v.class(PAGE_TURN)
-                    v.attr("type", "button")
-                    v.attr("data-slot", "button")
-                    v.attr("aria-label", "Go to next page")
-                    v.disabled(p.page >= last)
-                    v.on_click(.PageGo(p.page + 1))
-                    icon(mut v, "chevron-right", "24", "")
-                }
+    v.nav { v =>
+        v.class("flex w-full min-w-0 flex-wrap items-center justify-between gap-2 text-sm")
+        v.attr("aria-label", "Page")
+        leaf(mut v, "span", "text-muted-foreground min-w-0 [overflow-wrap:anywhere]", "Total: ${p.total}")
+        box(mut v, "flex items-center gap-2") { v =>
+            v.button { v =>
+                v.class(PAGE_TURN)
+                v.attr("type", "button")
+                v.attr("data-slot", "button")
+                v.attr("aria-label", "Go to previous page")
+                v.disabled(p.page <= 1)
+                v.on_click(.PageGo(p.page - 1))
+                icon(mut v, "chevron-left", "24", "")
+            }
+            v.span { v =>
+                v.class("tabular-nums")
+                v.attr("aria-live", "polite")
+                v.text("${p.page} / $last")
+            }
+            v.button { v =>
+                v.class(PAGE_TURN)
+                v.attr("type", "button")
+                v.attr("data-slot", "button")
+                v.attr("aria-label", "Go to next page")
+                v.disabled(p.page >= last)
+                v.on_click(.PageGo(p.page + 1))
+                icon(mut v, "chevron-right", "24", "")
             }
         }
     }
@@ -667,8 +722,9 @@ priv fn card_field(label: str, text: str, mut v: web.View<Msg>) {
     }
 }
 
-priv fn log_card(s: State, l: LogRow, mut v: web.View<Msg>) {
-    let x = l.extra()
+priv fn log_card(s: State, i: u64, mut v: web.View<Msg>) {
+    let l = s.logs[i]
+    let x = log_extra(l)
     let admin = s.is_admin() && !s.log.mine
     v.div { v =>
         v.class("border-border/60 bg-card min-w-0 rounded-xl border p-3.5")
@@ -687,7 +743,7 @@ priv fn log_card(s: State, l: LogRow, mut v: web.View<Msg>) {
                     }
                 }
                 box(mut v, CARD_COST) { v =>
-                    log_cost(l, mut v)
+                    log_cost(s, l, mut v)
                 }
             }
             box(mut v, "grid min-w-0 grid-cols-2 items-stretch gap-x-3") { v =>
@@ -719,49 +775,55 @@ priv fn log_card(s: State, l: LogRow, mut v: web.View<Msg>) {
                     }
                 }
             }
-            box(mut v, "grid min-w-0 grid-cols-2 gap-x-4 gap-y-0.5") { v =>
-                if admin {
-                    box(mut v, "flex min-w-0 items-center gap-2") { v =>
-                        span(mut v, CARD_LABEL) { v =>
-                            v.span { v =>
-                                v.class(CARD_AVATAR)
-                                v.attr("data-slot", "avatar")
-                                v.attr("data-size", "default")
+            let fields = admin || (l.channel > 0 && s.shows_log("Channel", true)) || !l.group.is_empty() || (!l.token_name.is_empty() && s.shows_log("Token", true))
+            if fields {
+                box(mut v, "grid min-w-0 grid-cols-2 gap-x-4 gap-y-0.5") { v =>
+                    if admin {
+                        box(mut v, "flex min-w-0 items-center gap-2") { v =>
+                            span(mut v, CARD_LABEL) { v =>
                                 v.span { v =>
-                                    v.class(LOG_AVATAR_TEXT)
-                                    v.attr("data-slot", "avatar-fallback")
-                                    v.attr("style", avatar_style(l.username))
-                                    v.text(initial(l.username))
+                                    v.class(CARD_AVATAR)
+                                    v.attr("data-slot", "avatar")
+                                    v.attr("data-size", "default")
+                                    v.span { v =>
+                                        v.class(LOG_AVATAR_TEXT)
+                                        v.attr("data-slot", "avatar-fallback")
+                                        v.attr("style", avatar_style(l.username))
+                                        v.text(initial(l.username))
+                                    }
+                                }
+                            }
+                            span(mut v, CARD_VALUE) { v =>
+                                leaf(mut v, "span", "truncate", s.shown(l.username))
+                            }
+                        }
+                        if l.channel > 0 && s.shows_log("Channel", true) {
+                            card_field("Channel", "${s.shown(l.channel_name)} #${l.channel}", mut v)
+                        }
+                    }
+                    if !l.token_name.is_empty() && s.shows_log("Token", true) {
+                        box(mut v, "flex min-w-0 items-center gap-2") { v =>
+                            leaf(mut v, "span", CARD_LABEL, "Token")
+                            span(mut v, CARD_VALUE) { v =>
+                                v.span { v =>
+                                    v.class(CARD_TOKEN)
+                                    v.attr("data-slot", "status-badge")
+                                    icon(mut v, "key-round", "24", "size-3.5 shrink-0")
+                                    leaf(mut v, "span", "min-w-0 truncate leading-normal", s.shown(l.token_name))
                                 }
                             }
                         }
-                        span(mut v, CARD_VALUE) { v =>
-                            leaf(mut v, "span", "truncate", s.shown(l.username))
-                        }
                     }
-                    if l.channel > 0 {
-                        card_field("Channel", "${s.shown(l.channel_name)} #${l.channel}", mut v)
-                    }
-                }
-                if !l.token_name.is_empty() {
-                    box(mut v, "flex min-w-0 items-center gap-2") { v =>
-                        leaf(mut v, "span", CARD_LABEL, "Token")
-                        span(mut v, CARD_VALUE) { v =>
-                            v.span { v =>
-                                v.class(CARD_TOKEN)
-                                v.attr("data-slot", "status-badge")
-                                icon(mut v, "key-round", "24", "size-3.5 shrink-0")
-                                leaf(mut v, "span", "min-w-0 truncate leading-normal", s.shown(l.token_name))
+                    if !l.group.is_empty() {
+                        box(mut v, "flex min-w-0 items-center gap-2") { v =>
+                            leaf(mut v, "span", CARD_LABEL, "Group")
+                            span(mut v, CARD_VALUE) { v =>
+                                badge(CARD_GROUP, l.group, mut v)
                             }
                         }
                     }
-                }
-                if !l.group.is_empty() {
-                    box(mut v, "flex min-w-0 items-center gap-2") { v =>
-                        leaf(mut v, "span", CARD_LABEL, "Group")
-                        span(mut v, CARD_VALUE) { v =>
-                            badge(CARD_GROUP, l.group, mut v)
-                        }
+                    if l.kind == 2 && x.group_ratio != 1.0 && !l.token_name.is_empty() && s.shows_log("Token", true) {
+                        leaf(mut v, "div", "text-muted-foreground col-span-2 [overflow-wrap:anywhere]", "${s.tr("Group Ratio")}: ${trim_decimal(x.group_ratio, 6)}×")
                     }
                 }
             }
@@ -769,23 +831,36 @@ priv fn log_card(s: State, l: LogRow, mut v: web.View<Msg>) {
                 box(mut v, CARD_TOKENS) { v =>
                     span(mut v, "") { v =>
                         v.text("Input ")
-                        leaf(mut v, "span", "text-foreground tabular-nums", "${l.prompt_tokens}")
+                        leaf(mut v, "span", "text-foreground tabular-nums", "${grouped(l.prompt_tokens)}")
                     }
                     span(mut v, "") { v =>
                         v.text("Output ")
-                        leaf(mut v, "span", "text-foreground tabular-nums", "${l.completion_tokens}")
+                        leaf(mut v, "span", "text-foreground tabular-nums", "${grouped(l.completion_tokens)}")
+                    }
+                    if x.cache_tokens > 0 {
+                        leaf(mut v, "span", "", "${s.tr("Cache")} ↓ ${grouped(x.cache_tokens)}")
+                    }
+                    if x.written() > 0 {
+                        leaf(mut v, "span", "", "${s.tr("Cache")} ↑ ${grouped(x.written())}")
                     }
                 }
             }
-            box(mut v, CARD_DETAILS) { v =>
-                v.button { v =>
-                    v.class(DETAILS_BUTTON)
-                    v.attr("type", "button")
-                    v.attr("title", details_text(l))
-                    v.on_click(.Unavailable)
-                    leaf(mut v, "span", "truncate leading-snug text-foreground", details_text(l))
+            if s.shows_log("Details", true) {
+                box(mut v, CARD_DETAILS) { v =>
+                    v.button { v =>
+                        v.class(DETAILS_BUTTON)
+                        v.attr("type", "button")
+                        v.attr("title", "Click to view full details")
+                        v.on_click(.AskDelete(.LogDetails(i)))
+                        span(mut v, if l.kind == 4 || l.kind == 5 { "text-muted-foreground truncate group-hover:underline" } else { "truncate leading-snug group-hover:underline text-foreground" }) { v =>
+                            v.text(details_text(s, l))
+                            if has_cache_prices(l) {
+                                leaf(mut v, "span", "text-muted-foreground/40 ml-0.5", "+1")
+                            }
+                        }
+                    }
+                    icon(mut v, "chevron-right", "24", "text-primary pointer-events-none absolute top-4 right-0 size-4")
                 }
-                icon(mut v, "chevron-right", "24", "text-primary pointer-events-none absolute top-4 right-0 size-4")
             }
         }
     }

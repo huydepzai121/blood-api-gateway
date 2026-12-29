@@ -1,0 +1,166 @@
+/// What a request is paid with: the wallet or a subscription, as its owner prefers. The estimated price of the input is
+/// set aside before a channel is asked, so that many requests at once cannot spend the same balance.
+namespace server
+
+/// What was set aside for one request.
+pub struct Hold {
+    taken: i64 = 0,
+    /// The subscription that pays, or 0 for the wallet.
+    sub_id: i64 = 0,
+    total: i64 = 0,
+    used: i64 = 0,
+    plan_id: i64 = 0,
+    plan_title: str = "",
+    choice: str = "",
+}
+
+pub enum Funding { Ready(Hold), Short(str) }
+
+priv enum Reserved { Ready(Hold), Empty(str), KeyShort(str) }
+
+/// Sets `cost` aside for a request of `user` with the key `token`.
+pub fn set_aside(user: User, token: Token, cost: i64, free: bool, rid: str) -> Funding needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let choice = (std.json.decode<PayChoice>(user.setting) ?? PayChoice {}).billing_preference
+    if free { return .Ready(Hold { choice }) }
+    let first = known_choice(choice)
+    let from_wallet = first.starts_with("wallet")
+    let only = first.ends_with("_only")
+    if from_wallet {
+        match from_balance(user, token, cost, rid)? {
+            .Ready(h) => return .Ready(h.told(choice)),
+            .KeyShort(why) => return .Short(why),
+            .Empty(why) => if only { return .Short(why) },
+        }
+        return match from_subs(user, token, cost, rid)? { .Ready(h) => .Ready(h.told(choice)), .Empty(why) | .KeyShort(why) => .Short(why) }
+    }
+    let now = now_s()
+    let (running, strict): (i64, i64) = {
+        let c = sql"SELECT count(*) AS n, COALESCE(sum(NOT allow_wallet_overflow), 0) AS strict FROM user_subscriptions WHERE user_id = ${user.id} AND status = 'active' AND end_time > $now".query_one<Running>()?
+        (c.n, c.strict)
+    }
+    if only || running > 0 {
+        match from_subs(user, token, cost, rid)? {
+            .Ready(h) => return .Ready(h.told(choice)),
+            .KeyShort(why) => return .Short(why),
+            .Empty(why) => if only || strict > 0 { return .Short(why) },
+        }
+    }
+    match from_balance(user, token, cost, rid)? { .Ready(h) => .Ready(h.told(choice)), .Empty(why) | .KeyShort(why) => .Short(why) }
+}
+
+@derive(sql.Row)
+priv struct Running { n: i64, strict: i64 }
+
+priv fn Hold.told(move h: Hold, choice: str) -> Hold { h.choice = choice.clone(); h }
+
+/// Takes `cost` from what the key may spend; the text says why it can't. The playground has no key.
+priv fn key_reserve(mut tx: sql.Tx, token: Token, cost: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    if token.id == 0 || cost == 0 { return .None }
+    let n = tx.exec(sql"UPDATE tokens SET used_quota = used_quota + $cost, remain_quota = remain_quota - CASE WHEN unlimited_quota THEN 0 ELSE $cost END WHERE id = ${token.id} AND (unlimited_quota OR remain_quota >= $cost)")?
+    if n == 1 { .None } else { .Some("token quota is not enough, token remain quota: ${shown_quota(token.remain_quota)}, need quota: ${shown_quota(cost)}") }
+}
+
+priv fn write_hold(mut tx: sql.Tx, rid: str, user: User, token: Token, h: Hold, now: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"INSERT INTO holds(request_id, user_id, token_id, sub_id, amount, created_at) VALUES($rid, ${user.id}, ${token.id}, ${h.sub_id}, ${h.taken}, $now)")?
+}
+
+priv fn from_balance(user: User, token: Token, cost: i64, rid: str) -> Reserved needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if user.quota <= 0 { return .Empty("Insufficient user quota, remaining quota: ${shown_quota(user.quota)}") }
+    let short = "Not enough quota to pre-consume for this request: ${shown_quota(user.quota)} remaining, ${shown_quota(cost)} required"
+    if user.quota < cost { return .Empty(short) }
+    let trust = (std.num.parse_f64(setting("quota_setting.trust_quota_usd").trim()) ?? 0.0) * QUOTA_PER_UNIT.to_f64()
+    let trusted = trust > 0.0 && user.quota.to_f64() > trust && (token.unlimited_quota || token.remain_quota.to_f64() > trust)
+    if trusted || cost == 0 { return .Ready(Hold {}) }
+    let now = now_s()
+    sql.tx_write<Reserved>({ mut tx: sql.Tx =>
+        if tx.exec(sql"UPDATE users SET quota = quota - $cost WHERE id = ${user.id} AND quota >= $cost")? == 0 { .Empty(short) } else {
+            match key_reserve(mut tx, token, cost)? {
+                .Some(why) => {
+                    let _ = tx.exec(sql"UPDATE users SET quota = quota + $cost WHERE id = ${user.id}")?
+                    .KeyShort(why)
+                },
+                .None => {
+                    let h = Hold { taken: cost }
+                    write_hold(mut tx, rid, user, token, h, now)?
+                    .Ready(h)
+                },
+            }
+        }
+    })?
+}
+
+/// The subscription that ends first and has enough left pays.
+priv fn from_subs(user: User, token: Token, wanted: i64, rid: str) -> Reserved needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let cost = std.num.max(wanted, 1)
+    let now = now_s()
+    let say = "Subscription quota is insufficient or no subscription is configured:"
+    sql.tx_write<Reserved>({ mut tx: sql.Tx =>
+        let rows = tx.query_as<Sub>(sql"SELECT ${sql.unsafe_raw(SUB_COLUMNS)} FROM user_subscriptions WHERE user_id = ${user.id} AND status = 'active' AND end_time > $now ORDER BY end_time, id")?
+        let end: Reserved = .Empty(if rows.is_empty() { "$say no active subscription" } else { "$say subscription quota insufficient, need=$cost" })
+        for old in rows {
+            let s = refill_due(mut tx, old, now)?
+            if s.amount_total > 0 && s.amount_total - s.amount_used < cost { continue }
+            if key_reserve(mut tx, token, cost)? is .Some(why) { end = .KeyShort(why); break }
+            let _ = tx.exec(sql"UPDATE user_subscriptions SET amount_used = amount_used + $cost, updated_at = $now WHERE id = ${s.id}")?
+            let title = match tx.query_opt<TitleRow>(sql"SELECT title FROM subscription_plans WHERE id = ${s.plan_id}")? { .Some(t) => t.title, .None => "" }
+            let h = Hold { taken: cost, sub_id: s.id, total: s.amount_total, used: s.amount_used + cost, plan_id: s.plan_id, plan_title: title }
+            write_hold(mut tx, rid, user, token, h, now)?
+            end = .Ready(h)
+            break
+        }
+        end
+    })?
+}
+
+@derive(sql.Row)
+priv struct TitleRow { title: str }
+
+/// Replaces what was set aside by the real price, 0 for a request that failed. Returns by how much the subscription's use changed.
+pub fn Hold.settle(h: Hold, mut tx: sql.Tx, user_id: i64, token_id: i64, price: i64, rid: str, at: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let more = price - h.taken
+    let moved: i64 = 0
+    if h.sub_id > 0 && more != 0 {
+        let used = match tx.query_opt<UseRow>(sql"SELECT amount_total, amount_used FROM user_subscriptions WHERE id = ${h.sub_id}")? { .Some(u) => u, .None => UseRow { amount_total: 0, amount_used: 0 } }
+        // What goes beyond the plan's quota is not charged; the plan is then used up.
+        let most = if used.amount_total > 0 { std.num.max(used.amount_total, used.amount_used) } else { 9_000_000_000_000_000_000 }
+        let now = std.num.clamp(used.amount_used + more, 0, most)
+        moved = now - used.amount_used
+        let _ = tx.exec(sql"UPDATE user_subscriptions SET amount_used = $now, updated_at = $at WHERE id = ${h.sub_id}")?
+    } else if more != 0 {
+        let _ = tx.exec(sql"UPDATE users SET quota = quota - $more WHERE id = $user_id")?
+    }
+    if token_id > 0 {
+        let _ = tx.exec(sql"UPDATE tokens SET used_quota = used_quota + $more, remain_quota = remain_quota - CASE WHEN unlimited_quota THEN 0 ELSE $more END, accessed_time = $at WHERE id = $token_id")?
+    }
+    if h.taken > 0 { let _ = tx.exec(sql"DELETE FROM holds WHERE request_id = $rid")? }
+    moved
+}
+
+@derive(sql.Row)
+priv struct UseRow { amount_total: i64, amount_used: i64 }
+
+@derive(sql.Row)
+priv struct HoldRow { request_id: str, user_id: i64, token_id: i64, sub_id: i64, amount: i64 }
+
+/// Gives back what was set aside for requests that a stop of the server cut off. Runs before the server listens.
+pub fn return_holds() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let at = now_s()
+    for r in sql"SELECT request_id, user_id, token_id, sub_id, amount FROM holds".query_as<HoldRow>()? {
+        let h = Hold { taken: r.amount, sub_id: r.sub_id }
+        let _ = sql.tx_write<i64>({ mut tx: sql.Tx => h.settle(mut tx, r.user_id, r.token_id, 0, r.request_id, at)? })?
+    }
+}
+
+/// What the log says about who paid.
+pub fn Hold.about(h: Hold, moved: i64) -> str {
+    let told = if h.choice.is_empty() { "" } else { "\"billing_preference\":${jstr(h.choice)}," }
+    if h.sub_id == 0 { return "\"billing_source\":\"wallet\",$told" }
+    let out = "\"billing_source\":\"subscription\",$told\"subscription_id\":${h.sub_id},\"subscription_pre_consumed\":${h.taken},"
+    if moved != 0 { out.push("\"subscription_post_delta\":$moved,") }
+    out.push("\"subscription_plan_id\":${h.plan_id},\"subscription_plan_title\":${jstr(h.plan_title)},")
+    let used = std.num.max(h.used + moved, 0)
+    if h.total > 0 { out.push("\"subscription_total\":${h.total},\"subscription_used\":$used,\"subscription_remain\":${std.num.max(h.total - used, 0)},") }
+    if h.taken + moved > 0 { out.push("\"subscription_consumed\":${h.taken + moved},") }
+    out.push("\"wallet_quota_deducted\":0,")
+    out
+}

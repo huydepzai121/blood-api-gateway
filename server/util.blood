@@ -40,6 +40,12 @@ pub fn refuse(message: str) -> http.Response {
     json_reply(200, "{\"message\":$m,\"message_key\":$m,\"success\":false}")
 }
 
+/// A refusal with a status of its own.
+pub fn refuse_status(status: u16, message: str) -> http.Response {
+    let m = jstr(message)
+    json_reply(status, "{\"message\":$m,\"message_key\":$m,\"success\":false}")
+}
+
 pub fn json_reply(status: u16, body: str) -> http.Response {
     http.Response.text(status, body.clone())
         .with_content_type("application/json; charset=utf-8")
@@ -147,3 +153,10 @@ pub fn like_any(text: str) -> str {
 
 /// Shows an f64 without losing the plain integer form that Go's encoder prints.
 pub fn jnum(x: f64) -> str { std.json.encode<f64>(x) }
+
+/// Undoes %XX in a part of a path.
+pub fn percent_plain(text: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, text)
+    out
+}

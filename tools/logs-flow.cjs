@@ -1,0 +1,68 @@
+// Details and export of the usage logs. Usage: node logs-flow.cjs BASE ROOT_NAME ROOT_PASSWORD MODEL
+// Needs Playwright, a test server like the one of audit-flow.cjs, and a working channel that serves MODEL to the group "default".
+const { chromium } = require('playwright');
+const fs = require('fs');
+const [,, base, root, rootPassword, model] = process.argv;
+let bad = 0;
+const ok = (what, yes, more = '') => { if (!yes) bad++; console.log(yes ? 'ok  ' : 'FAIL', what, yes ? '' : JSON.stringify(more)); };
+const send = (method, path, body, token) => fetch(base + path, { method, headers: { 'content-type': 'application/json', ...(token && { Authorization: `Bearer ${token}` }) }, body: body && JSON.stringify(body) });
+const call = async (...a) => (await send(...a)).json();
+const lines = async (path, token) => (await (await send('GET', path, null, token)).text()).trim().split('\n').map((x) => JSON.parse(x));
+(async () => {
+  const boss = (await call('POST', '/api/user/login', { username: root, password: rootPassword })).data.access_token;
+  const name = 'log' + Date.now() % 1e8, pass = 'logs-pass-1';
+  await call('POST', '/api/user/', { username: name, password: pass, display_name: name, role: 1 }, boss);
+  const id = (await call('GET', '/api/user/search?keyword=' + name, null, boss)).data.items[0].id;
+  const me = (await call('POST', '/api/user/login', { username: name, password: pass })).data.access_token;
+  await call('POST', '/api/user/manage', { id, action: 'add_quota', mode: 'override', value: 5000000 }, boss);
+  await call('POST', '/api/token/', { name: '=1+1', expired_time: -1, unlimited_quota: true, group: 'default' }, me);
+  const key = (await call('GET', '/api/token/?p=1&page_size=10', null, me)).data.items[0];
+  const secret = (await call('POST', `/api/token/${key.id}/key`, null, me)).data.key;
+  const chat = await call('POST', '/v1/chat/completions', { model, messages: [{ role: 'user', content: 'hi' }] }, secret.startsWith('sk-') ? secret : 'sk-' + secret);
+  ok('a request goes through', !!chat.choices, chat);
+  await new Promise((r) => setTimeout(r, 500));
+
+  const all = await lines('/api/log/export?username=' + name, boss);
+  const end = all.pop();
+  ok('the last line counts the logs', end.success && end.data.count === all.length && all.length >= 2, end);
+  const used = all.find((l) => l.type === 2), other = JSON.parse(used.other);
+  ok('a use log names the path that billed it', other.admin_info.usage_billing_path === 'upstream' || other.admin_info.usage_billing_path === 'local', other);
+  const moved = all.find((l) => (l.other || '').includes('user.quota_override'));
+  ok('a balance change keeps both balances', JSON.parse(moved.other).op.params.to === 5000000, moved);
+  await call('PUT', '/api/option/', { key: 'log_setting.user_export_enabled', value: 'false' }, boss);
+  ok('people cannot export while it is off', (await lines('/api/log/self/export', me))[0].success === false);
+  const status = await (await send('GET', '/api/status')).text();
+  ok('the status names it once', status.split('"log_export_enabled"').length === 2);
+  ok('the page is told so', (await call('GET', '/api/status')).data.log_export_enabled === false);
+  await call('PUT', '/api/option/', { key: 'log_setting.user_export_enabled', value: 'true' }, boss);
+  const own = await lines('/api/log/self/export', me);
+  ok('and can once it is on', own.pop().data.count === own.length && own.every((l) => !(l.other || '').includes('admin_info')), own);
+  ok('the whole export is for administrators', (await lines('/api/log/export', me))[0].success === false);
+  ok('a range that is too long is refused', (await lines('/api/log/self/export?start_timestamp=1', me))[0].success === false);
+
+  const b = await chromium.launch();
+  const page = await (await b.newContext({ viewport: { width: 1440, height: 900 }, locale: 'en-US', acceptDownloads: true })).newPage();
+  page.setDefaultTimeout(6000);
+  const errors = []; page.on('pageerror', (e) => errors.push(e.message));
+  await page.goto(base + '/sign-in');
+  await page.fill('input[name=username]', name); await page.fill('input[name=password]', pass);
+  await page.keyboard.press('Enter'); await page.waitForTimeout(1500);
+  await page.goto(base + '/usage-logs/common'); await page.waitForTimeout(1500);
+  await page.locator('main button[title="Click to view full details"]').first().click();
+  const box = page.getByRole('dialog');
+  await box.waitFor();
+  const text = await box.innerText();
+  ok('details show tokens and cost', ['Input Tokens', 'Total Cost'].every((x) => text.includes(x)), text);
+  ok('and neither path nor channel, which are for administrators', !/Channel|completions/.test(text), text);
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: 'Export', exact: true }).click();
+  const [file] = await Promise.all([page.waitForEvent('download'), box.getByRole('button', { name: 'Export', exact: true }).click()]);
+  const csv = fs.readFileSync(await file.path(), 'utf8');
+  ok('the file is named after its days', /\d{8}-\d{8}\.csv$/.test(file.suggestedFilename()), file.suggestedFilename());
+  ok('a header and a line a log', csv.startsWith('\ufeff"Time","Type","Token"') && csv.trim().split('\r\n').length === own.length + 1, csv);
+  ok('formulas are defused', csv.includes('"\'=1+1"'), csv);
+  ok('no script errors', !errors.length, errors);
+  await b.close();
+  await call('DELETE', '/api/user/' + id, null, boss);
+  console.log(bad ? `${bad} failed` : 'all passed'); process.exit(bad ? 1 : 0);
+})();

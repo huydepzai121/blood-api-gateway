@@ -1,0 +1,276 @@
+/// Two-step sign-in: codes from an authenticator app (RFC 6238, SHA-1, six digits, thirty seconds) and backup codes.
+namespace server
+
+priv const STEP_SECONDS: i64 = 30
+/// After this many wrong codes in a row, codes are refused for a while.
+priv const CODE_TRIES_2FA: i64 = 5
+priv const CODE_LOCK_SECONDS: i64 = 300
+priv const SETUP_SECONDS: i64 = 300
+priv const BACKUP_CODES: u64 = 4
+priv const BASE32: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+priv const CAPITALS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+@derive(sql.Row)
+priv struct TwoStep { secret: str, tries: i64, locked_until: i64, last_step: i64 }
+
+priv fn TwoStep.of(user: i64) -> Option<TwoStep> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT secret, tries, locked_until, last_step FROM two_step WHERE user_id = $user".query_opt<TwoStep>()?
+}
+
+pub fn has_two_step(user: i64) -> bool needs { sql.Db } fails { sql.Error } { TwoStep.of(user)? is .Some(_) }
+
+/// Whether too many wrong codes were tried just now.
+pub fn two_step_locked(user: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    match TwoStep.of(user)? { .Some(t) => t.locked_until > now_s(), .None => false }
+}
+
+priv fn base32(bytes: [u8]) -> str {
+    let out = ""
+    let held: u32 = 0
+    let bits: u32 = 0
+    for b in bytes {
+        held = held % 128 * 256 + b.to_u32()
+        bits += 8
+        while bits >= 5 {
+            bits -= 5
+            let i = ((held >> bits) % 32).to_u64()
+            out.push(BASE32[i..i + 1])
+        }
+    }
+    out
+}
+
+/// The bytes of a secret without padding. A letter outside the alphabet ends it.
+priv fn from_base32(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let held: u32 = 0
+    let bits: u32 = 0
+    for i in 0..text.len() {
+        let at = (try BASE32.find(text[i..i + 1])).ok() ?? break
+        held = held % 256 * 32 + at.to_u32()
+        bits += 5
+        if bits >= 8 {
+            bits -= 8
+            out.push(((held >> bits) % 256).to_u8())
+        }
+    }
+    out
+}
+
+/// The six digits an app shows during thirty-second step `step`.
+priv fn totp(secret: str, step: i64) -> str {
+    let count: Vec<u8> = []
+    let left = step.to_u64()
+    for i in 0..8 { count.push((left >> ((7 - i) * 8) % 64 & 255).to_u8()) }
+    let tag = std.crypto.hmac_sha1(from_base32(secret), count)
+    let at = (tag[19] % 16).to_u64()
+    let number = (tag[at] % 128).to_i64()
+    for i in 1..4 { number = number * 256 + tag[at + i].to_i64() }
+    let digits = "${number % 1_000_000}"
+    while digits.len() < 6 { digits = "0$digits" }
+    digits
+}
+
+test "codes of an authenticator app" {
+    // The secret and the times of RFC 6238, appendix B, cut to six digits.
+    let secret = base32(std.bytes.of_str("12345678901234567890"))
+    assert secret == "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+    assert totp(secret, 59 / 30) == "287082"
+    assert totp(secret, 1111111109 / 30) == "081804"
+    assert totp(secret, 1234567890 / 30) == "005924"
+    assert totp(secret, 20000000000 / 30) == "353130"
+}
+
+/// Four codes like `7K2P-QX9A`, each good for one use.
+priv fn new_backup_codes() -> Vec<str> needs { std.sys.Random } {
+    let out: Vec<str> = []
+    while out.len() < BACKUP_CODES {
+        let code = ""
+        while code.len() < 9 {
+            if code.len() == 4 { code.push("-") }
+            // 252 is the largest multiple of 36 in a byte, so the remainder has no bias.
+            for b in secure_bytes(1) {
+                if b < 252 {
+                    let i = (b % 36).to_u64()
+                    code.push(CAPITALS[i..i + 1])
+                }
+            }
+        }
+        out.push(code)
+    }
+    out
+}
+
+/// A backup code as it is kept: with the secret of the account, so that equal codes of two people differ.
+priv fn backup_digest(secret: str, code: str) -> str { digest("$secret ${code.replace("-", "").upper()}") }
+
+priv fn is_digits(text: str) -> bool {
+    for b in std.bytes.of_str(text) { if b < 48 || b > 57 { return false } }
+    text.len() == 6
+}
+
+priv fn proof_failed() -> http.Response { flow_problem("SECURITY_VERIFICATION_FAILED", "Verification failed. Please try again.") }
+
+/// Checks a code of the app or a backup code, and uses it up. `Some` holds the refusal.
+pub fn wrong_code(user: i64, typed: str, app_only: bool) -> Option<http.Response> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(t) = TwoStep.of(user)? else { return .Some(flow_problem("TWOFA_NOT_ENABLED", "Two-factor authentication is not enabled.")) }
+    let now = now_s()
+    if t.locked_until > now { return .Some(flow_problem("SECURITY_VERIFICATION_LOCKED", "Two-factor authentication is temporarily locked.")) }
+    let code = typed.replace(" ", "")
+    let good = false
+    if is_digits(code) {
+        let step = now / STEP_SECONDS
+        if same_text(code, totp(t.secret, step)) {
+            // Each code works once: whoever watched it being typed can't use it again.
+            let fresh = sql"UPDATE two_step SET last_step = $step, tries = 0, locked_until = 0 WHERE user_id = $user AND last_step < $step".exec()?
+            return if fresh == 1 { .None } else { .Some(proof_failed()) }
+        }
+    } else if app_only {
+        return .Some(proof_failed())
+    } else {
+        good = sql"DELETE FROM backup_codes WHERE user_id = $user AND hash = ${backup_digest(t.secret, code)}".exec()? > 0
+    }
+    if good {
+        let _ = sql"UPDATE two_step SET tries = 0, locked_until = 0 WHERE user_id = $user".exec()?
+        return .None
+    }
+    let tries = (if t.locked_until > 0 { 0 } else { t.tries }) + 1
+    let until = if tries >= CODE_TRIES_2FA { now + CODE_LOCK_SECONDS } else { 0 }
+    let _ = sql"UPDATE two_step SET tries = $tries, locked_until = $until WHERE user_id = $user".exec()?
+    .Some(proof_failed())
+}
+
+/// `GET /api/user/2fa/status`.
+pub fn two_step_status(me: User) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(t) = TwoStep.of(me.id)? else { return ok_data("{\"enabled\":false,\"locked\":false}") }
+    let left = sql"SELECT count(*) FROM backup_codes WHERE user_id = ${me.id}".scalar<i64>()?
+    ok_data("{\"enabled\":true,\"locked\":${t.locked_until > now_s()},\"backup_codes_remaining\":$left}")
+}
+
+/// `POST /api/user/2fa/setup`: a new secret and backup codes, which count once a first code was entered.
+pub fn start_two_step(me: User, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if missing_proof(req, "2fa.setup", ProofContext {})? is .Some(no) { return no }
+    if has_two_step(me.id)? { return flow_problem("TWOFA_ALREADY_ENABLED", "Two-factor authentication is already enabled.") }
+    let secret = base32(secure_bytes(20))
+    let codes = new_backup_codes()
+    let flow = random_text(48)
+    let now = now_s()
+    let ends = now + SETUP_SECONDS
+    let _ = sql"DELETE FROM two_step_setups WHERE expires_at <= $now OR user_id = ${me.id}".exec()?
+    let _ = sql"INSERT INTO two_step_setups(hash, user_id, sid, secret, codes, expires_at) VALUES(${digest(flow)}, ${me.id}, ${session_hash(req)}, $secret, ${std.text.join(codes, " ")}, $ends)".exec()?
+    let site = setting("SystemName")
+    let link = "otpauth://totp/$site:${me.username} ($site)?secret=$secret&issuer=$site&digits=6&period=30"
+    ok_data("{\"secret\":${jstr(secret)},\"qr_code_data\":${jstr(link)},\"backup_codes\":${names(codes)},\"flow_token\":${jstr(flow)},\"expires_at\":$ends}")
+}
+
+@derive(std.Json)
+priv struct StepForm { code: str = "", flow_token: str = "", method: str = "" }
+
+@derive(sql.Row)
+priv struct Setup { secret: str, codes: str }
+
+/// `POST /api/user/2fa/enable`.
+pub fn finish_two_step(me: User, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let f = std.json.decode_bytes<StepForm>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    let gone = "The two-factor setup has expired or changed. Start setup again."
+    let hash = digest(f.flow_token)
+    let sid = session_hash(req)
+    let now = now_s()
+    let found = sql"SELECT secret, codes FROM two_step_setups WHERE hash = $hash AND user_id = ${me.id} AND sid = $sid AND expires_at > $now".query_opt<Setup>()?
+    let .Some(s) = found else { return flow_problem("TWOFA_SETUP_INVALID", gone) }
+    if has_two_step(me.id)? { return flow_problem("TWOFA_ALREADY_ENABLED", "Two-factor authentication is already enabled.") }
+    let step = now / STEP_SECONDS
+    if f.code.replace(" ", "") != totp(s.secret, step) {
+        return flow_problem("TWOFA_CODE_INVALID", "The authenticator code is incorrect.")
+    }
+    let _ = sql.tx_write<i64>({ mut tx: sql.Tx =>
+        let _ = tx.exec(sql"DELETE FROM two_step_setups WHERE user_id = ${me.id}")?
+        let _ = tx.exec(sql"DELETE FROM backup_codes WHERE user_id = ${me.id}")?
+        let _ = tx.exec(sql"INSERT INTO two_step(user_id, secret, tries, locked_until, last_step, created_at) VALUES(${me.id}, ${s.secret}, 0, 0, $step, $now)")?
+        for code in s.codes.split(" ") {
+            let _ = tx.exec(sql"INSERT INTO backup_codes(user_id, hash) VALUES(${me.id}, ${backup_digest(s.secret, code)})")?
+        }
+        end_other_ways_in(mut tx, me.id, sid)?
+        0
+    })?
+    ok_empty()
+}
+
+/// After a change to the second step, other devices and half-finished sign-ins have to start again.
+priv fn end_other_ways_in(mut tx: sql.Tx, user: i64, sid: str) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM auth_sessions WHERE user_id = $user AND sid <> $sid")?
+    let _ = tx.exec(sql"DELETE FROM login_flows WHERE user_id = $user")?
+}
+
+/// `POST /api/user/2fa/backup_codes`.
+pub fn renew_backup_codes(me: User, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if missing_proof(req, "2fa.backup_codes.regenerate", ProofContext {})? is .Some(no) { return no }
+    let .Some(t) = TwoStep.of(me.id)? else { return refuse("Failed to save backup codes") }
+    let codes = new_backup_codes()
+    let sid = session_hash(req)
+    let _ = sql.tx_write<i64>({ mut tx: sql.Tx =>
+        let _ = tx.exec(sql"DELETE FROM backup_codes WHERE user_id = ${me.id}")?
+        for code in codes { let _ = tx.exec(sql"INSERT INTO backup_codes(user_id, hash) VALUES(${me.id}, ${backup_digest(t.secret, code)})")? }
+        end_other_ways_in(mut tx, me.id, sid)?
+        0
+    })?
+    json_reply(200, "{\"data\":{\"backup_codes\":${names(codes)}},\"message\":\"Backup codes regenerated successfully\",\"success\":true}")
+}
+
+/// `POST /api/user/2fa/disable`.
+pub fn end_own_two_step(me: User, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if missing_proof(req, "2fa.disable", ProofContext {})? is .Some(no) { return no }
+    drop_two_step(me.id, session_hash(req))?
+    json_reply(200, "{\"data\":null,\"message\":\"Two-factor authentication disabled\",\"success\":true}")
+}
+
+priv fn drop_two_step(user: i64, sid: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.tx_write<i64>({ mut tx: sql.Tx =>
+        let _ = tx.exec(sql"DELETE FROM two_step WHERE user_id = $user")?
+        let _ = tx.exec(sql"DELETE FROM backup_codes WHERE user_id = $user")?
+        end_other_ways_in(mut tx, user, sid)?
+        0
+    })?
+}
+
+/// `DELETE /api/user/{id}/2fa`: an administrator helps someone who lost their phone.
+pub fn reset_two_step(me: User, id: i64, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(u) = User.find(id) else { return refuse("User does not exist") }
+    if me.role <= u.role && me.role != ROLE_ROOT { return refuse("No permission to change the 2FA settings of users at the same or higher level") }
+    if missing_proof(req, "admin.user.2fa.disable", ProofContext { user_id: id })? is .Some(no) { return no }
+    if !has_two_step(id)? { return refuse("Two-factor authentication is not enabled.") }
+    drop_two_step(id, "")?
+    json_reply(200, "{\"data\":null,\"message\":\"Two-factor authentication reset\",\"success\":true}")
+}
+
+// ── Signing in ───────────────────────────────────────────────────────────────
+
+/// Signs in someone who gave the right password or came from another service, or asks for their code first.
+pub fn let_in(user: User, method: str, agent: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let .Some(t) = TwoStep.of(user.id)? else { return open_session(user, method, agent)? }
+    let now = now_s()
+    if t.locked_until > now { return flow_problem("SECURITY_METHOD_UNAVAILABLE", "This verification method is currently unavailable.") }
+    let flow = random_text(48)
+    let ends = now + SETUP_SECONDS
+    let _ = sql"DELETE FROM login_flows WHERE expires_at <= $now".exec()?
+    let _ = sql"INSERT INTO login_flows(hash, user_id, method, expires_at) VALUES(${digest(flow)}, ${user.id}, $method, $ends)".exec()?
+    ok_data("{\"require_verification\":true,\"flow_token\":${jstr(flow)},\"expires_at\":$ends,\"methods\":[{\"method\":\"2fa\",\"available\":true}]}")
+}
+
+@derive(sql.Row)
+priv struct LoginFlow { user_id: i64, method: str }
+
+/// `POST /api/user/login/2fa`.
+pub fn finish_sign_in(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let f = std.json.decode_bytes<StepForm>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    if f.flow_token.is_empty() || f.code.is_empty() { return refuse("Invalid parameters") }
+    if !f.method.is_empty() && f.method != "2fa" { return flow_problem("SECURITY_PROOF_METHOD_MISMATCH", "This verification method is not allowed for this action.") }
+    let hash = digest(f.flow_token)
+    let found = sql"SELECT user_id, method FROM login_flows WHERE hash = $hash AND expires_at > ${now_s()}".query_opt<LoginFlow>()?
+    let .Some(flow) = found else { return flow_problem("AUTH_FLOW_INVALID", "Verification flow expired") }
+    let .Some(user) = User.find(flow.user_id) else { return flow_problem("AUTH_FLOW_INVALID", "Verification flow expired") }
+    if user.status != 1 { return refuse("User has been banned") }
+    if wrong_code(user.id, f.code, false)? is .Some(no) { return no }
+    if sql"DELETE FROM login_flows WHERE hash = $hash".exec()? != 1 { return flow_problem("AUTH_FLOW_INVALID", "Verification flow expired") }
+    open_session(user, flow.method, req.header("User-Agent") ?? "")?
+}

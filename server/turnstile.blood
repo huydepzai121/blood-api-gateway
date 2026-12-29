@@ -1,0 +1,55 @@
+/// Cloudflare Turnstile: signing in, signing up, asking for e-mails and checking in need a token from a person's browser.
+///
+/// The token has to be checked with Cloudflare first, so such a request goes out as an `Errand` and is answered after.
+namespace server
+
+/// Whether this request has to bring a token.
+pub fn is_guarded(method: http.Method, path: str) -> bool needs { sql.Db } {
+    let clean = if path.ends_with("/") { path[0..path.len() - 1].clone() } else { path.clone() }
+    let listed = match "${method.name()} $clean" {
+        "GET /api/verification" | "GET /api/reset_password" | "POST /api/user/login" | "POST /api/user/register" | "POST /api/user/checkin" => true,
+        _ => false,
+    }
+    listed && setting_on("TurnstileCheckEnabled")
+}
+
+priv const NOT_PROVEN: str = "Turnstile verification failed, please refresh and try again!"
+
+/// Holds the request back and asks Cloudflare about its token.
+pub fn plan_guarded(move req: http.Request, path: str, rid: str) -> Planned needs { sql.Db, std.sys.Clock } {
+    let token = query_value(std.text.from_utf8_lossy(req.query()), "turnstile").trim().clone()
+    if token.is_empty() { return .Refuse(refuse("Turnstile token is empty")) }
+    let secret = setting("TurnstileSecretKey").trim().clone()
+    if secret.is_empty() || token.len() > 2048 { return .Refuse(refuse(NOT_PROVEN)) }
+    let base = option_value("kept.turnstile_url", "")
+    let home = if base.is_empty() { "https://challenges.cloudflare.com" } else { base }
+    let call = form_call("$home/turnstile/v0/siteverify", form_text([("secret", secret), ("response", token)]), []) ?? return .Refuse(refuse(NOT_PROVEN))
+    .Send { flight: Flight.for_errand(Errand { step: .Person, slug: path.clone(), held: .Some(move req), rid: rid.clone() }, rid), upstream: call }
+}
+
+@derive(std.Json)
+priv struct Verdict { success: bool = false }
+
+/// Cloudflare has answered: carries out the request, or refuses it.
+pub fn person_step(mut e: Errand, status: u16, reply: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let proven = status == 200 && (std.json.decode<Verdict>(reply) ?? Verdict {}).success
+    let let_go = std.mem.replace(mut e.held, .None)
+    let .Some(req) = move let_go else { return refuse(NOT_PROVEN) }
+    if !proven { return refuse(NOT_PROVEN) }
+    let query = std.text.from_utf8_lossy(req.query())
+    let clean = if e.slug.ends_with("/") { e.slug[0..e.slug.len() - 1].clone() } else { e.slug.clone() }
+    let watch = Audit.of(req, e.slug)
+    let answered = match clean {
+        "/api/verification" => send_sign_up_code(req, query)?,
+        "/api/reset_password" => send_reset_link(req, query)?,
+        "/api/user/login" => sign_in(req)?,
+        "/api/user/register" => register(req)?,
+        "/api/user/checkin" => {
+            let .Some(user) = current_user(req) else { return unauthorized("Unauthorized, invalid access token") }
+            check_in(user)?
+        },
+        _ => refuse(NOT_PROVEN),
+    }
+    if move watch is .Some(a) { a.end(answered, e.rid)? }
+    answered
+}

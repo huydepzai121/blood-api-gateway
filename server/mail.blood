@@ -1,0 +1,634 @@
+/// E-mail: what is written, the codes in it, and sending it over SMTP or through Resend.
+///
+/// A request only puts a mail in the `mail_queue` table. The keeper takes it out within a second and a
+/// thread of its own sends it, so that a slow mail server holds nothing up and the time a request takes
+/// does not tell whether an address has an account.
+namespace server
+
+pub struct Mail {
+    to: str,
+    subject: str,
+    html: str,
+    /// The settings at the time of sending.
+    way: MailWay,
+}
+
+pub enum MailWay {
+    Smtp { server: str, port: u16, from: str, name: str, user: str, pass: str, tls: bool, upgrade: bool, login: bool }
+    Resend { key: str, from: str, name: str }
+}
+
+pub fn lower_address(text: str) -> str { text.trim().lower() }
+
+/// A plain check: one `@`, a dot in the domain, and nothing that could end a mail header.
+pub fn is_address(text: str) -> bool {
+    let parts = text.split("@")
+    if text.len() > 254 || parts.len() != 2 || parts[0].is_empty() || parts[0].len() > 64 { return false }
+    for b in std.bytes.of_str(text) { if b <= 32 || b >= 127 || "<>,;:\"()[]\\".contains(std.text.from_utf8_lossy([b])) { return false } }
+    let host = parts[1]
+    host.contains(".") && !host.starts_with(".") && !host.ends_with(".") && !host.contains("..")
+}
+
+/// Why an account can't have this address, or "".
+pub fn address_problem(address: str) -> str needs { sql.Db } {
+    if !is_address(address) || address.len() > 50 { return "Invalid email address" }
+    let parts = address.split("@")
+    if setting_on("EmailDomainRestrictionEnabled") {
+        let known = false
+        for d in setting("EmailDomainWhitelist").replace(",", "\n").split("\n") { if d.trim().lower() == parts[1] { known = true } }
+        if !known { return "This email domain or address format is not allowed" }
+    }
+    if setting_on("EmailAliasRestrictionEnabled") && (parts[0].contains("+") || parts[0].contains(".")) { return "This email domain or address format is not allowed" }
+    ""
+}
+
+// ── What is written ──────────────────────────────────────────────────────────
+
+pub fn html_text(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&#34;").replace("'", "&#39;")
+}
+
+/// The caller's language for a mail: one of the three the original writes in.
+pub fn mail_lang(req: http.Request) -> str {
+    let wants = (req.header("Accept-Language") ?? "").lower()
+    if wants.starts_with("zh-tw") || wants.starts_with("zh-hk") || wants.starts_with("zh-hant") { return "zh-TW" }
+    if wants.starts_with("zh") { "zh" } else { "en" }
+}
+
+pub fn in_lang(lang: str, en: str, zh: str, tw: str) -> str {
+    match lang {
+        "zh" => zh.clone(),
+        "zh-TW" => tw.clone(),
+        _ => en.clone(),
+    }
+}
+
+priv const MINUTES: i64 = 10
+
+priv fn wrapped(lines: [str]) -> str {
+    let out = ""
+    for l in lines { out.push("<p>$l</p>") }
+    out
+}
+
+priv fn verification_mail(lang: str, system: str, code: str) -> (str, str) {
+    let name = html_text(system)
+    (in_lang(lang, "$system email verification", "${system}邮箱验证邮件", "${system}電子郵件驗證"), wrapped([
+        in_lang(lang, "Hello, you are verifying your email address for $name.", "您好，你正在进行${name}邮箱验证。", "您好，您正在進行${name}電子郵件驗證。"),
+        in_lang(lang, "Your verification code is: <strong>$code</strong>", "您的验证码为: <strong>$code</strong>", "您的驗證碼為: <strong>$code</strong>"),
+        in_lang(lang, "The verification code is valid for $MINUTES minutes. If you did not request it, please ignore this email.", "验证码 $MINUTES 分钟内有效，如果不是本人操作，请忽略。", "驗證碼 $MINUTES 分鐘內有效，如果不是本人操作，請忽略。"),
+    ]))
+}
+
+priv fn reset_mail(lang: str, system: str, link: str) -> (str, str) {
+    let name = html_text(system)
+    let to = html_text(link)
+    (in_lang(lang, "$system password reset", "${system}密码重置", "${system}密碼重設"), wrapped([
+        in_lang(lang, "Hello, you are resetting your password for $name.", "您好，你正在进行${name}密码重置。", "您好，您正在進行${name}密碼重設。"),
+        in_lang(lang, "Click <a href='$to'>here</a> to reset your password.", "点击 <a href='$to'>此处</a> 进行密码重置。", "點擊 <a href='$to'>此處</a> 進行密碼重設。"),
+        in_lang(lang, "If the link does not open, copy the link below into your browser:<br> $to", "如果链接无法点击，请尝试点击下面的链接或将其复制到浏览器中打开：<br> $to", "如果連結無法點擊，請嘗試點擊下面的連結或將其複製到瀏覽器中開啟：<br> $to"),
+        in_lang(lang, "The reset link is valid for $MINUTES minutes. If you did not request it, please ignore this email.", "重置链接 $MINUTES 分钟内有效，如果不是本人操作，请忽略。", "重設連結 $MINUTES 分鐘內有效，如果不是本人操作，請忽略。"),
+    ]))
+}
+
+priv fn binding_mail(lang: str, system: str, code: str, is_new: bool) -> (str, str) {
+    let intro = if is_new {
+        in_lang(lang, "Confirm linking this email address to your account.", "请确认将此邮箱地址绑定到您的账户。", "請確認將此電子郵件地址綁定到您的帳戶。")
+    } else {
+        in_lang(lang, "A change to your account email address was requested. Confirm replacing your current address.", "您的账户正在申请更换邮箱地址，请确认替换当前邮箱。", "您的帳戶正在申請更換電子郵件地址，請確認替換目前的電子郵件。")
+    }
+    let end = if is_new {
+        in_lang(lang, "This code expires in $MINUTES minutes. If you did not request this change, do not share this code.", "验证码 $MINUTES 分钟内有效。如果不是您本人操作，请勿把验证码告诉任何人。", "驗證碼 $MINUTES 分鐘內有效。如果不是您本人操作，請勿將驗證碼告訴任何人。")
+    } else {
+        in_lang(lang, "This code expires in $MINUTES minutes. If you did not request this change, do not share this code and contact your administrator.", "验证码 $MINUTES 分钟内有效。如果不是您本人操作，请勿把验证码告诉任何人，并联系管理员。", "驗證碼 $MINUTES 分鐘內有效。如果不是您本人操作，請勿將驗證碼告訴任何人，並聯絡管理員。")
+    }
+    (in_lang(lang, "$system — Confirm your email address", "${system}邮箱绑定确认", "${system}電子郵件綁定確認"),
+        wrapped([ intro, in_lang(lang, "Verification code: <strong>$code</strong>", "验证码：<strong>$code</strong>", "驗證碼：<strong>$code</strong>"), end ]))
+}
+
+/// A change to the ways into an account, as its owner is told about it.
+pub enum SecurityNews {
+    Password
+    EmailChanged
+    EmailConfirmed
+    Linked(str)
+}
+
+/// Tells an account's owner that its security settings changed. Accounts without an address hear nothing.
+pub fn tell_owner(lang: str, to: str, news: SecurityNews) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if to.is_empty() || !mail_is_set() { return }
+    let event = match news {
+        .Password => in_lang(lang, "Password updated", "密码已修改", "密碼已修改"),
+        .EmailChanged => in_lang(lang, "Email address changed", "邮箱地址已更换", "電子郵件地址已更換"),
+        .EmailConfirmed => in_lang(lang, "Email address confirmed", "邮箱地址已确认", "電子郵件地址已確認"),
+        .Linked(p) => in_lang(lang, "Login account linked: $p", "已绑定登录账号 $p", "已綁定登入帳號 $p"),
+    }
+    let system = setting("SystemName")
+    let e = html_text(event)
+    put_mail(to, in_lang(lang, "$system — Account security notification", "${system}账户安全提醒", "${system}帳戶安全提醒"), wrapped([
+        in_lang(lang, "Your account security settings have changed: $e.", "您的账户安全设置有变动：$e。", "您的帳戶安全設定有變動：$e。"),
+        in_lang(lang, "If you did not make this change, open your account security settings, revoke other login sessions, and contact your administrator.", "如果不是您本人操作，请打开账户安全设置，退出其他会话，并联系管理员。", "如果不是您本人操作，請開啟帳戶安全設定，登出其他工作階段，並聯絡管理員。"),
+    ]))?
+}
+
+/// `text` for a query string.
+pub fn percent(text: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(text) {
+        let plain = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 46 || b == 95 || b == 126
+        out.push(if plain { std.text.from_utf8_lossy([b]) } else { "%${std.enc.hex_str([b]).upper()}" })
+    }
+    out
+}
+
+// ── The queue ────────────────────────────────────────────────────────────────
+
+pub fn put_mail(to: str, subject: str, html: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = sql"INSERT INTO mail_queue(address, subject, html, at) VALUES($to, $subject, $html, ${now_s()})".exec()?
+}
+
+@derive(sql.Row)
+priv struct QueuedMail { id: i64, address: str, subject: str, html: str }
+
+/// Takes the waiting mails out of the queue.
+pub fn take_mails() -> Vec<Mail> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Mail> = []
+    for q in sql"SELECT id, address, subject, html FROM mail_queue ORDER BY id LIMIT 50".query_as<QueuedMail>()? {
+        let _ = sql"DELETE FROM mail_queue WHERE id = ${q.id}".exec()?
+        if mail_way() is .Some(way) { out.push(Mail { to: q.address, subject: q.subject, html: q.html, way }) }
+    }
+    out
+}
+
+pub fn mail_is_set() -> bool needs { sql.Db } { mail_way() is .Some(_) }
+
+priv fn mail_way() -> Option<MailWay> needs { sql.Db } {
+    let name = setting("SystemName")
+    if setting("EmailProvider") == "resend" {
+        let key = setting("ResendApiKey").trim().clone()
+        let from = setting("ResendFrom").trim().clone()
+        let own = setting("ResendSenderName").trim().clone()
+        if !own.is_empty() { name = own }
+        return if key.is_empty() || from.is_empty() { .None } else { .Some(.Resend { key, from, name }) }
+    }
+    let server = setting("SMTPServer").trim().clone()
+    let user = setting("SMTPAccount").trim().clone()
+    let from = setting("SMTPFrom").trim().clone()
+    if from.is_empty() { from = user.clone() }
+    // The sender may be written as `Name <address>`.
+    if (try from.find("<")).ok() is .Some(at) {
+        let shown = from[0..at].trim().replace("\"", "")
+        if !shown.trim().is_empty() { name = shown.trim().clone() }
+        let rest = from.clone()[at + 1..from.len()].clone().replace(">", "")
+        from = rest.trim().clone()
+    }
+    if server.is_empty() || !is_address(from) { return .None }
+    let port = setting_int("SMTPPort")
+    let kind = setting("SMTPSecurity")
+    let upgrade = kind == "starttls"
+    let tls = kind == "ssl_tls" || (port == 465 && !upgrade)
+    .Some(.Smtp { server, port: std.num.clamp(port, 1, 65_535).to_u16(), from, name, user, pass: setting("SMTPToken"), tls, upgrade, login: setting_on("SMTPForceAuthLogin") })
+}
+
+/// The mails and notices waiting for the threads that send them.
+pub struct Outbox {
+    mails: Vec<Mail> = [],
+    posts: Vec<Post> = [],
+    /// Whose low-balance reminder could not be delivered.
+    missed: Vec<i64> = [],
+}
+
+/// Sends the mails one after another until the server stops. `resend` is the address of the Resend service.
+pub fn run_mail(box: std.sync.Shared<std.sync.Mutex<Outbox>>, resend: str)
+    needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks }
+{
+    try {
+        while true {
+            let next = std.sync.Shared.with_mutex(box, { mut b => (try b.mails.remove(0)).ok() })
+            let .Some(mail) = move next else {
+                std.tasks.sleep(std.time.millis(300))?
+                continue
+            }
+            let why = send_mail(mail, resend)
+            // The address stays out of the log.
+            if !why.is_empty() { std.sys.Stdio.eprintln("a mail was not sent: $why") }
+        }
+    } catch { std.tasks.Cancelled => {} }
+}
+
+/// Sends one mail. Returns what went wrong, or "".
+priv fn send_mail(m: Mail, resend: str) -> str needs { std.tasks.Tasks, http.Client, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    match m.way {
+        .Resend { key, from, name } => send_resend(m, resend, key, from, name),
+        .Smtp { .. } => try {
+            smtp_send(m)?
+            ""
+        } catch {
+            MailFault { why } => why.clone(),
+            std.sys.IoError { kind, .. } => "the connection failed: $kind",
+            _ => "no secure connection could be made (TLS 1.3 and a trusted certificate are needed), or the server does not speak SMTP",
+        },
+    }
+}
+
+// ── Resend ───────────────────────────────────────────────────────────────────
+
+priv fn send_resend(m: Mail, at: str, key: str, from: str, name: str) -> str needs { http.Client } {
+    let sender = if from.contains("<") { from.clone() } else { "${quoted_name(name)} <$from>" }
+    let body = "{\"from\":${jstr(sender)},\"to\":[${jstr(m.to)}],\"subject\":${jstr(m.subject)},\"html\":${jstr(m.html)}}"
+    let ready = (try http.ClientRequest.post(at).with_json_body(body).with_bearer(key)).ok() ?? return "the Resend key is not valid"
+    match (try http.Client.execute(ready)) {
+        .Ok(r) => if r.status >= 200 && r.status < 300 { "" } else { "Resend answered with status ${r.status}" },
+        .Err(e) => "Resend could not be reached: $e",
+    }
+}
+
+/// A display name for a mail header, quoted, without line breaks.
+priv fn quoted_name(name: str) -> str {
+    let plain = true
+    for b in std.bytes.of_str(name) { if b < 32 || b > 126 { plain = false } }
+    if plain { "\"${name.replace("\\", "\\\\").replace("\"", "\\\"")}\"" } else { encoded_word(name) }
+}
+
+priv fn encoded_word(text: str) -> str { "=?UTF-8?B?${std.enc.base64_str(std.bytes.of_str(text), .Standard)}?=" }
+
+// ── SMTP ─────────────────────────────────────────────────────────────────────
+
+priv struct MailFault { why: str }
+
+priv const SMTP_MS: u64 = 20_000
+
+/// Says `line` and returns the reply, failing unless it starts with `want`.
+priv fn say(mut s: http.Socket, line: str, want: str, until: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { MailFault } {
+    let all = ""
+    try {
+        if !line.is_empty() {
+            s.write_all(std.bytes.of_str("$line\r\n"), until)?
+            s.flush(until)?
+        }
+        while true {
+            let .Some(one) = s.read_line_str(4096, until)? else { fail MailFault { why: "the mail server hung up" } }
+            all.push("$one\n")
+            // A dash after the number means that more lines follow.
+            if one.len() < 4 || one[3..4] != "-" {
+                if !one.starts_with(want) { fail MailFault { why: "the mail server refused: ${one.trim()}" } }
+                break
+            }
+        }
+    } catch {
+        MailFault { why } => fail MailFault { why: why.clone() },
+        std.sys.IoError { kind, .. } => fail MailFault { why: "the connection failed: $kind" },
+        _ => fail MailFault { why: "the mail server does not speak SMTP" },
+    }
+    all
+}
+
+/// The same on a bare connection, before STARTTLS.
+priv fn say_bare(fd: std.os.Fd, line: str, want: str, until: u64)
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+    fails { MailFault }
+{
+    if !line.is_empty() && (try std.sys.Net.send(fd, std.bytes.of_str("$line\r\n"))).is_err() { fail MailFault { why: "the connection failed" } }
+    let held = std.bytes.Bytes.new()
+    while true {
+        if std.sys.Clock.now() > until || held.len() > 16_384 { fail MailFault { why: "the mail server did not answer in time" } }
+        let waiting = (try std.sys.Net.readable(fd)).ok() ?? fail MailFault { why: "the connection failed" }
+        if waiting == 0 {
+            if (try std.tasks.sleep(std.time.millis(20))).is_err() { fail MailFault { why: "the server is stopping" } }
+            continue
+        }
+        if (try std.sys.Net.recv_upto(fd, mut held, 4096)).is_err() { fail MailFault { why: "the connection failed" } }
+        let text = std.text.from_utf8_lossy(held.view_of())
+        if !text.ends_with("\n") { continue }
+        let lines = text.trim().split("\n")
+        let last = lines[lines.len() - 1].clone()
+        if last.len() >= 4 && last[3..4] == "-" { continue }
+        if !last.starts_with(want) { fail MailFault { why: "the mail server refused: ${last.trim()}" } }
+        return
+    }
+}
+
+priv fn mail_dial(server: str, port: u16) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { MailFault } {
+    let hosts: Vec<str> = if (try std.sys.Ipv4Addr.parse(server)).is_ok() { [server.clone()] } else { (try std.sys.Dns.resolve(server)).ok() ?? [] }
+    for a in std.sys.SocketAddr.from_dns(hosts, port) ?? [] {
+        let got = try std.sys.Net.connect(a, .Some(std.os.Timespec { sec: 10, nsec: 0 }))
+        if move got is .Ok(fd) { return fd }
+    }
+    fail MailFault { why: "the mail server could not be reached" }
+}
+
+priv fn mail_tls(move fd: std.os.Fd, server: str, until: u64) -> http.Socket
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { std.sys.IoError, tls.Error, MailFault }
+{
+    let bytes = secure_bytes(32)
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..32 { seed[i] = bytes[i] }
+    let name = (try tls.ServerName.parse(server)).ok()
+    let roots = (try tls.TrustStore.system()).ok()
+    let ready = (try std.sys.Net.set_nonblocking(fd, true)).is_ok()
+    let .Some(server_name) = move name else {
+        std.sys.Net.close_quiet(move fd)
+        fail MailFault { why: "the name of the mail server is not valid" }
+    }
+    let .Some(trusted) = move roots else {
+        std.sys.Net.close_quiet(move fd)
+        fail MailFault { why: "this machine has no list of trusted certificates" }
+    }
+    if !ready {
+        std.sys.Net.close_quiet(move fd)
+        fail MailFault { why: "the connection failed" }
+    }
+    let config = tls.ClientConfig { server_name, roots: trusted }
+    http.Socket.handshake(tls.io.Handshake.client_manual(move config, move fd, seed, std.sys.Clock.wall()), until)?
+}
+
+priv fn smtp_send(m: Mail)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed, MailFault }
+{
+    let .Smtp { server, port, tls, upgrade, .. } = m.way else { return }
+    let until = std.sys.Clock.now() + SMTP_MS * 1_000_000
+    let fd = mail_dial(server, port)?
+    if upgrade && !tls {
+        let steps = [("", "220"), ("EHLO localhost", "250"), ("STARTTLS", "220")]
+        for (line, want) in steps {
+            if (try say_bare(fd, line, want, until)) is .Err(f) {
+                std.sys.Net.close_quiet(move fd)
+                fail f
+            }
+        }
+    }
+    let s = if tls || upgrade { mail_tls(move fd, server, until)? } else { http.Socket.from_fd(move fd)? }
+    let done = try converse(mut s, m, upgrade && !tls, tls || upgrade, until)
+    s.close()
+    if done is .Err(f) { fail f }
+}
+
+/// The talk itself, from the greeting to the goodbye. `greeted`: the greeting came before STARTTLS.
+priv fn converse(mut s: http.Socket, m: Mail, greeted: bool, safe: bool, until: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { MailFault }
+{
+    let .Smtp { server, from, name, user, pass, login, .. } = m.way else { return }
+    if !greeted { let _ = say(mut s, "", "220", until)? }
+    let offers = say(mut s, "EHLO localhost", "250", until)?.upper()
+    if !user.is_empty() && !pass.is_empty() {
+        if !safe && server != "localhost" && !server.starts_with("127.") {
+            fail MailFault { why: "the password is not sent over an unencrypted connection; choose SSL/TLS or STARTTLS" }
+        }
+        let has_plain = false
+        for l in offers.split("\n") { if l.contains("AUTH") && l.contains("PLAIN") { has_plain = true } }
+        let outlook = user.contains("outlook") || user.contains("onmicrosoft")
+        if login || outlook || (!has_plain && offers.contains("LOGIN")) {
+            let _ = say(mut s, "AUTH LOGIN", "334", until)?
+            let _ = say(mut s, std.enc.base64_str(std.bytes.of_str(user), .Standard), "334", until)?
+            let _ = say(mut s, std.enc.base64_str(std.bytes.of_str(pass), .Standard), "235", until)?
+        } else {
+            let _ = say(mut s, "AUTH PLAIN ${std.enc.base64_str(std.bytes.of_str("\0$user\0$pass"), .Standard)}", "235", until)?
+        }
+    }
+    let _ = say(mut s, "MAIL FROM:<$from>", "250", until)?
+    let _ = say(mut s, "RCPT TO:<${m.to}>", "25", until)?
+    let _ = say(mut s, "DATA", "354", until)?
+    let _ = say(mut s, "${mail_text(m, from, name, random_text(12), std.time.wall_ns())}\r\n.", "250", until)?
+    // The mail is accepted by now, so a failed goodbye is no failure.
+    let _ = try say(mut s, "QUIT", "221", until)
+}
+
+/// The mail with its headers. The body goes as base64, so no line can end the mail early.
+priv fn mail_text(m: Mail, from: str, name: str, tag: str, ns: i64) -> str {
+    let date = std.time.format_civil(std.time.utc(std.time.Timestamp { ns }), "%a, %d %b %Y %H:%M:%S +0000")
+    let host = from.split("@")[1].clone()
+    let out = "To: ${m.to}\r\nFrom: ${quoted_name(name)} <$from>\r\nSubject: ${encoded_word(m.subject)}\r\nDate: $date\r\nMessage-ID: <$ns.$tag@$host>\r\n"
+    out.push("MIME-Version: 1.0\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n")
+    let body = std.enc.base64_str(std.bytes.of_str(m.html), .Standard)
+    let at: u64 = 0
+    while at < body.len() {
+        let end = std.num.min(at + 76, body.len())
+        out.push("${body[at..end]}\r\n")
+        at = end
+    }
+    out
+}
+
+// ── Codes ────────────────────────────────────────────────────────────────────
+
+priv const CODE_SECONDS: i64 = 600
+priv const CODE_TRIES: i64 = 5
+
+/// Keeps a new code for `address`, replacing an earlier one for the same purpose.
+priv fn keep_code(purpose: str, address: str, code: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_s()
+    let _ = sql"DELETE FROM mail_codes WHERE expires_at <= $now".exec()?
+    let _ = sql"INSERT INTO mail_codes(purpose, address, hash, expires_at, tries) VALUES($purpose, $address, ${digest(code)}, ${now + CODE_SECONDS}, 0) ON CONFLICT(purpose, address) DO UPDATE SET hash = excluded.hash, expires_at = excluded.expires_at, tries = 0".exec()?
+}
+
+/// Whether `code` is right. A wrong guess counts, and after five the code is worthless.
+pub fn code_fits(purpose: str, address: str, code: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let good = sql"SELECT count(*) FROM mail_codes WHERE purpose = $purpose AND address = $address AND hash = ${digest(code)} AND expires_at > ${now_s()} AND tries < $CODE_TRIES".scalar<i64>()?
+    if good == 0 { let _ = sql"UPDATE mail_codes SET tries = tries + 1 WHERE purpose = $purpose AND address = $address".exec()? }
+    good > 0
+}
+
+/// Uses a right code up; false when it is not right or was used already.
+pub fn use_code(purpose: str, address: str, code: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if !code_fits(purpose, address, code)? { return false }
+    sql"DELETE FROM mail_codes WHERE purpose = $purpose AND address = $address AND hash = ${digest(code)}".exec()? == 1
+}
+
+/// Six random digits.
+priv fn digits() -> str needs { std.sys.Random } {
+    let n: u64 = 0
+    for b in secure_bytes(7) { n = n * 256 + b.to_u64() }
+    let text = "${n % 1_000_000}"
+    while text.len() < 6 { text = "0$text" }
+    text
+}
+
+/// Two mails in half a minute may be asked for, as in the original. The original counts by the caller's
+/// address, which a proxy in front hides here, so this counts for each receiver, and ten times as many
+/// for everyone together.
+priv fn too_soon(address: str) -> Option<http.Response> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_s()
+    let _ = sql"DELETE FROM mail_asks WHERE at <= ${now - 30}".exec()?
+    let mine = sql"SELECT count(*) FROM mail_asks WHERE address = $address".scalar<i64>()?
+    let all = sql"SELECT count(*) FROM mail_asks".scalar<i64>()?
+    if mine >= 2 || all >= 20 { return .Some(json_reply(429, "{\"message\":\"Please wait before requesting another verification code.\",\"message_key\":\"Please wait before requesting another verification code.\",\"success\":false}")) }
+    let _ = sql"INSERT INTO mail_asks(address, at) VALUES($address, $now)".exec()?
+    .None
+}
+
+pub fn address_in_use(address: str, but: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM users WHERE lower(email) = $address AND id <> $but".scalar<i64>()? > 0
+}
+
+/// `GET /api/verification?email=`: mails a code for a new account.
+pub fn send_sign_up_code(req: http.Request, query: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if !setting_on("RegisterEnabled") { return refuse("New user registration is turned off") }
+    if !setting_on("PasswordRegisterEnabled") { return refuse("Registration with a password is turned off") }
+    if !setting_on("EmailVerificationEnabled") { return refuse("Email verification for registration is disabled") }
+    let address = lower_address(query_value(query, "email"))
+    let why = address_problem(address)
+    if !why.is_empty() { return refuse(why) }
+    if too_soon(address)? is .Some(no) { return no }
+    // The answer is the same for an address that is taken.
+    if !address_in_use(address, 0)? {
+        let code = digits()
+        keep_code("sign-up", address, code)?
+        let (subject, html) = verification_mail(mail_lang(req), setting("SystemName"), code)
+        put_mail(address, subject, html)?
+    }
+    ok_empty()
+}
+
+/// `GET /api/reset_password?email=`: mails a link that sets a new password.
+pub fn send_reset_link(req: http.Request, query: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if !setting_on("PasswordLoginEnabled") { return refuse("Password login has been disabled by administrator") }
+    let address = lower_address(query_value(query, "email"))
+    if !is_address(address) { return refuse("Invalid parameters") }
+    if too_soon(address)? is .Some(no) { return no }
+    if sql"SELECT count(*) FROM users WHERE lower(email) = $address".scalar<i64>()? == 1 {
+        let code = random_text(32)
+        keep_code("reset", address, code)?
+        // The link leads to the address in the settings, never to one the request names.
+        let link = "${setting("ServerAddress").trim()}/user/reset?email=${percent(address)}&token=$code"
+        let (subject, html) = reset_mail(mail_lang(req), setting("SystemName"), link)
+        put_mail(address, subject, html)?
+    }
+    ok_empty()
+}
+
+@derive(std.Json)
+priv struct ResetForm { email: str = "", token: str = "" }
+
+/// `POST /api/user/reset`: trades the code of a reset link for a new password and ends all sessions.
+pub fn reset_password(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if !setting_on("PasswordLoginEnabled") { return refuse("Password login has been disabled by administrator") }
+    let f = std.json.decode_bytes<ResetForm>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    let address = lower_address(f.email)
+    if address.is_empty() || f.token.is_empty() { return refuse("Invalid parameters") }
+    let found = sql"SELECT id FROM users WHERE lower(email) = $address".query_as<IdRow>()?
+    if found.len() != 1 || !use_code("reset", address, f.token)? { return refuse("Password reset link is invalid or has expired") }
+    let password = random_text(12)
+    let _ = sql"UPDATE users SET password = ${hash_password(password)?} WHERE id = ${found[0].id}".exec()?
+    let _ = sql"DELETE FROM auth_sessions WHERE user_id = ${found[0].id}".exec()?
+    let _ = sql"DELETE FROM login_flows WHERE user_id = ${found[0].id}".exec()?
+    ok_data(jstr(password))
+}
+
+@derive(sql.Row)
+priv struct IdRow { id: i64 }
+
+// ── The address of an account ────────────────────────────────────────────────
+
+priv const RESEND_SECONDS: i64 = 60
+
+@derive(std.Json)
+priv struct BindForm { email: str = "", flow_token: str = "", new_code: str = "", old_code: str = "" }
+
+@derive(sql.Row)
+priv struct EmailFlow { hash: str, email: str, current: str, new_hash: str, old_hash: str, tries: i64, resend_at: i64, expires_at: i64 }
+
+priv fn flow_reply(token: str, f: EmailFlow) -> http.Response {
+    let shown = if f.current.contains("@") { "***@${f.current.split("@")[1]}" } else { "***masked***" }
+    ok_data("{\"flow_token\":${jstr(token)},\"email\":${jstr(f.email)},\"current_email\":${jstr(shown)},\"old_email_required\":${!f.old_hash.is_empty()},\"expires_at\":${f.expires_at},\"resend_at\":${f.resend_at}}")
+}
+
+priv fn flow_problem(code: str, why: str) -> http.Response {
+    json_reply(200, "{\"code\":${jstr(code)},\"message\":${jstr(why)},\"message_key\":${jstr(why)},\"success\":false}")
+}
+
+/// New codes for a change of address, mailed to the new address and, if there is one, the present one.
+priv fn send_binding_codes(lang: str, mut f: EmailFlow) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let system = setting("SystemName")
+    let code = digits()
+    f.new_hash = digest(code)
+    let (subject, html) = binding_mail(lang, system, code, true)
+    put_mail(f.email, subject, html)?
+    if !f.current.is_empty() {
+        let other = digits()
+        while other == code { other = digits() }
+        f.old_hash = digest(other)
+        let (title, text) = binding_mail(lang, system, other, false)
+        put_mail(f.current, title, text)?
+    }
+}
+
+/// `POST /api/oauth/email/bind/start`.
+pub fn start_binding(user: User, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let form = std.json.decode_bytes<BindForm>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    let address = lower_address(form.email)
+    let why = address_problem(address)
+    if !why.is_empty() { return refuse(why) }
+    if missing_proof(req, "account.binding.bind", ProofContext { provider: "email", email: address.clone() })? is .Some(no) { return no }
+    if !mail_is_set() { return flow_problem("EMAIL_BINDING_DELIVERY_FAILED", "Unable to send the verification email. Please try again later.") }
+    if too_soon(address)? is .Some(no) { return no }
+    if address_in_use(address, user.id)? { return refuse("Email address is already in use") }
+    let now = now_s()
+    let token = random_text(48)
+    let f = EmailFlow { hash: digest(token), email: address, current: lower_address(user.email), new_hash: "", old_hash: "", tries: 0, resend_at: now + RESEND_SECONDS, expires_at: now + CODE_SECONDS }
+    send_binding_codes(mail_lang(req), mut f)?
+    let _ = sql"DELETE FROM email_flows WHERE expires_at <= $now OR user_id = ${user.id}".exec()?
+    let _ = sql"INSERT INTO email_flows(hash, user_id, session_hash, email, current, new_hash, old_hash, tries, resend_at, expires_at) VALUES(${f.hash}, ${user.id}, ${session_hash(req)}, ${f.email}, ${f.current}, ${f.new_hash}, ${f.old_hash}, 0, ${f.resend_at}, ${f.expires_at})".exec()?
+    flow_reply(token, f)
+}
+
+priv fn email_flow(user: User, req: http.Request, token: str) -> Option<EmailFlow> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql"SELECT hash, email, current, new_hash, old_hash, tries, resend_at, expires_at FROM email_flows WHERE hash = ${digest(token)} AND user_id = ${user.id} AND session_hash = ${session_hash(req)} AND expires_at > ${now_s()}".query_opt<EmailFlow>()?
+}
+
+priv const FLOW_ENDED: str = "This request has expired or is invalid. Please start again."
+
+/// `POST /api/oauth/email/bind/resend`.
+pub fn resend_binding(user: User, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let form = std.json.decode_bytes<BindForm>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    let .Some(f) = email_flow(user, req, form.flow_token)? else { return flow_problem("AUTH_FLOW_INVALID", FLOW_ENDED) }
+    if f.resend_at > now_s() { return refuse("Please wait before requesting another verification code.") }
+    if f.tries >= CODE_TRIES { return flow_problem("EMAIL_BINDING_LOCKED", "Too many incorrect codes. Please start again.") }
+    send_binding_codes(mail_lang(req), mut f)?
+    f.resend_at = now_s() + RESEND_SECONDS
+    let _ = sql"UPDATE email_flows SET new_hash = ${f.new_hash}, old_hash = ${f.old_hash}, resend_at = ${f.resend_at} WHERE hash = ${f.hash}".exec()?
+    flow_reply(form.flow_token, f)
+}
+
+/// `POST /api/oauth/email/bind`: checks the codes and changes the address.
+pub fn finish_binding(user: User, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let form = std.json.decode_bytes<BindForm>(req.body_bytes()) ?? return refuse("Invalid parameters")
+    let .Some(f) = email_flow(user, req, form.flow_token)? else { return flow_problem("AUTH_FLOW_INVALID", FLOW_ENDED) }
+    if f.current != lower_address(user.email) { return flow_problem("ACCOUNT_SECURITY_STATE_CHANGED", FLOW_ENDED) }
+    if f.tries >= CODE_TRIES { return flow_problem("EMAIL_BINDING_LOCKED", "Too many incorrect codes. Please start again.") }
+    if digest(form.new_code.trim()) != f.new_hash || (!f.old_hash.is_empty() && digest(form.old_code.trim()) != f.old_hash) {
+        let _ = sql"UPDATE email_flows SET tries = tries + 1 WHERE hash = ${f.hash}".exec()?
+        return if f.tries + 1 >= CODE_TRIES { flow_problem("EMAIL_BINDING_LOCKED", "Too many incorrect codes. Please start again.") } else { refuse("Verification code is incorrect or has expired") }
+    }
+    let why = address_problem(f.email)
+    if !why.is_empty() { return refuse(why) }
+    if address_in_use(f.email, user.id)? { return refuse("Email address is already in use") }
+    if sql"DELETE FROM email_flows WHERE hash = ${f.hash}".exec()? != 1 { return flow_problem("AUTH_FLOW_INVALID", FLOW_ENDED) }
+    let _ = sql"UPDATE users SET email = ${f.email} WHERE id = ${user.id}".exec()?
+    let lang = mail_lang(req)
+    tell_owner(lang, f.current, .EmailChanged)?
+    tell_owner(lang, f.email, .EmailConfirmed)?
+    ok_data("{\"notification_warning\":false}")
+}
+
+test "addresses" {
+    assert is_address("a.b+c@mail.example.com")
+    assert !is_address("a@b")
+    assert !is_address("a@b.c\r\nBcc: x@y.z")
+    assert !is_address("a b@c.d")
+    assert !is_address("<a@b.c>")
+    assert !is_address("a@b@c.d")
+}
+
+test "a mail names its sender and keeps its text" {
+    let m = Mail { to: "a@b.c", subject: "Chào", html: "<p>.\r\n</p>", way: .Resend { key: "", from: "", name: "" } }
+    let text = mail_text(m, "x@y.z", "New \"API\"", "tag", 1_798_506_344_000_000_000)
+    assert text.contains("From: \"New \\\"API\\\"\" <x@y.z>\r\n")
+    assert text.contains("Subject: =?UTF-8?B?Q2jDoG8=?=\r\n")
+    assert text.contains("Message-ID: <1798506344000000000.tag@y.z>\r\n")
+    assert text.ends_with("\r\n\r\nPHA+Lg0KPC9wPg==\r\n")
+}
+
+test "characters that mean something in a link are escaped" { assert percent("a+b@c.d/é") == "a%2Bb%40c.d%2F%C3%A9" }

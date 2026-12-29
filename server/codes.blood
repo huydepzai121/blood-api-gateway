@@ -2,6 +2,7 @@
 namespace server
 
 pub const LOG_TOPUP: i64 = 1
+pub const LOG_MANAGE: i64 = 3
 
 priv const CODE_COLUMNS: str = "id, user_id, key, status, name, quota, created_time, redeemed_time, used_user_id, expired_time"
 priv const CODE_UNUSED: i64 = 1
@@ -169,6 +170,6 @@ pub fn redeem(me: User, req: http.Request) -> http.Response needs { sql.Db, std.
         }
     })?
     if id == 0 { return refuse("Redemption failed, please try again later") }
-    note(me, LOG_TOPUP, "Topped up ＄${six_places(quota * 2)} with a redemption code, code ID $id", "")?
+    note(me, LOG_TOPUP, "Topped up ${shown_quota(quota)} with a redemption code, code ID $id", "")?
     ok_data("$quota")
 }

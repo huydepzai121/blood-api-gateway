@@ -1,0 +1,595 @@
+/// How much a model should think: read from a request in any of the three formats or from the end of
+/// the model's name, and written in the words that the asked model accepts.
+namespace server
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Thinks { Unsaid, On, Adaptive, Off }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Effort { Unsaid, Off, Minimal, Low, Medium, High, XHigh, Max }
+
+@derive(Copy)
+pub struct Intent {
+    pub mode: Thinks = .Unsaid,
+    pub effort: Effort = .Unsaid,
+    /// Tokens the model may think: 0 for none, -1 to let it decide.
+    pub budget: Option<i64> = .None,
+    /// Whether the thoughts are to be shown.
+    pub show: Option<bool> = .None,
+    /// Whether the model's name asked for it, not the request.
+    pub named: bool = false,
+}
+
+pub fn Effort.word(e: Effort) -> str {
+    match e { .Unsaid => "", .Off => "none", .Minimal => "minimal", .Low => "low", .Medium => "medium", .High => "high", .XHigh => "xhigh", .Max => "max" }
+}
+
+/// An effort by its name, or `None` for a word that means nothing.
+pub fn effort_of(word: str) -> Option<Effort> {
+    match std.text.ascii_lower_str(word.trim()) {
+        "" => .Some(.Unsaid), "none" => .Some(.Off), "minimal" => .Some(.Minimal), "low" => .Some(.Low), "medium" => .Some(.Medium),
+        "high" => .Some(.High), "xhigh" => .Some(.XHigh), "max" => .Some(.Max), _ => .None,
+    }
+}
+
+priv fn effort_for(budget: i64) -> Effort {
+    if budget == 0 { .Off } else if budget < 0 { .High } else if budget <= 1024 { .Low } else if budget <= 8192 { .Medium } else { .High }
+}
+
+pub fn Intent.is_strong(i: Intent) -> bool { !(i.mode is .Unsaid) || !(i.effort is .Unsaid) || i.budget.is_some() }
+
+pub fn Intent.is_empty(i: Intent) -> bool { !i.is_strong() && i.show.is_none() }
+
+priv fn Intent.is_off(i: Intent) -> bool { i.mode is .Off || i.effort is .Off }
+
+/// Settles contradictions: a number of tokens beats a mode or an effort, and the effort `none` beats a mode.
+pub fn Intent.settled(i: Intent) -> Intent {
+    let out = i
+    if i.budget is .Some(asked) {
+        let budget = std.num.max(asked, -1)
+        out.budget = .Some(budget)
+        if budget == 0 {
+            out.mode = .Off
+            out.effort = .Off
+        } else if i.is_off() {
+            out.mode = .On
+            out.effort = .Unsaid
+        } else if i.mode is .Unsaid {
+            out.mode = .On
+        }
+    }
+    if out.effort is .Off { out.mode = .Off }
+    out
+}
+
+/// What the request says and what the model's name says, together. The name wins, but one that only
+/// switches thinking on leaves the strength to the request.
+pub fn Intent.with_name(said: Intent, name: Intent) -> Intent {
+    let a = said.settled()
+    let b = name.settled()
+    if !a.is_strong() {
+        if a.show.is_some() { b.show = a.show }
+        return b
+    }
+    if !b.is_strong() {
+        if a.show.is_none() { a.show = b.show }
+        return a
+    }
+    if a.show.is_some() { b.show = a.show }
+    if a.is_off() || b.is_off() { return b }
+    if b.mode is .On && a.mode is .Adaptive { b.mode = .Adaptive }
+    if b.effort is .Unsaid && b.budget.is_none() {
+        b.effort = a.effort
+        b.budget = a.budget
+    }
+    b
+}
+
+/// The one word that OpenAI has for it.
+pub fn Intent.as_effort(i: Intent) -> Effort {
+    let a = i.settled()
+    if a.mode is .Off { return .Off }
+    if !(a.effort is .Unsaid) { return a.effort }
+    if a.budget is .Some(n) { return effort_for(n) }
+    if a.mode is .Unsaid { .Unsaid } else { .High }
+}
+
+// ── Reading ──────────────────────────────────────────────────────────────────
+
+priv fn from_effort(e: Effort) -> Intent {
+    Intent { effort: e, mode: if e is .Unsaid { .Unsaid } else if e is .Off { .Off } else { .On } }
+}
+
+/// The effort in the field `name`; a word nobody knows goes into `problem`.
+priv fn effort_in(c: std.json.Cursor, name: str, mut problem: str) -> Effort fails { std.json.Bad } {
+    let word = c.str_or(name, "")?
+    if effort_of(word) is .Some(e) { return e }
+    problem = "unsupported reasoning effort: ${jstr(word)}"
+    .Unsaid
+}
+
+priv fn opt_whole(c: std.json.Cursor, name: str) -> Option<i64> fails { std.json.Bad } {
+    let .Some(x) = c.opt_field(name)? else { return .None }
+    if x.kind()? is .Null { .None } else { .Some(c.i64_or(name, 0)?) }
+}
+
+/// `reasoning_effort`, and OpenRouter's `reasoning` object.
+pub fn chat_intent(c: std.json.Cursor, mut problem: str) -> Intent fails { std.json.Bad } {
+    let first = from_effort(effort_in(c, "reasoning_effort", mut problem)?)
+    let .Some(r) = c.opt_field("reasoning")? else { return first }
+    if !(r.kind()? is .Object) { return first }
+    let more = from_effort(effort_in(r, "effort", mut problem)?)
+    more.budget = opt_whole(r, "max_tokens")?
+    if r.opt_field("enabled")? is .Some(x) {
+        if x.kind()? is .Bool {
+            let on = r.bool_or("enabled", false)?
+            if !on { more.effort = .Off }
+            if on && more.mode is .Unsaid { more.mode = .On }
+        }
+    }
+    if r.opt_field("exclude")? is .Some(x) { if x.kind()? is .Bool { more.show = .Some(!r.bool_or("exclude", false)?) } }
+    let a = first.settled()
+    let b = more.settled()
+    if !a.is_strong() { return b }
+    if a.show.is_none() { a.show = b.show }
+    if a.is_off() || b.is_off() { return a }
+    if a.budget.is_none() { a.budget = b.budget }
+    a.settled()
+}
+
+/// Claude's `thinking` and `output_config.effort`.
+pub fn claude_intent(c: std.json.Cursor, mut problem: str) -> Intent fails { std.json.Bad } {
+    let out = Intent {}
+    if c.opt_field("thinking")? is .Some(t) {
+        if t.kind()? is .Object {
+            out.mode = match t.str_or("type", "")? { "adaptive" => .Adaptive, "disabled" => .Off, _ => .On }
+            out.budget = opt_whole(t, "budget_tokens")?
+            match t.str_or("display", "")? {
+                "summarized" => out.show = .Some(true),
+                "omitted" => out.show = .Some(false),
+                _ => {},
+            }
+        }
+    }
+    if c.opt_field("output_config")? is .Some(o) {
+        if o.kind()? is .Object && !(out.mode is .Off) { out.effort = effort_in(o, "effort", mut problem)? }
+    }
+    out.settled()
+}
+
+/// Gemini's `thinkingConfig`, given its `generationConfig`.
+pub fn gemini_intent(g: std.json.Cursor, mut problem: str) -> Intent fails { std.json.Bad } {
+    let .Some(t) = either(g, "thinkingConfig", "thinking_config")? else { return Intent {} }
+    if !(t.kind()? is .Object) { return Intent {} }
+    let level = if t.opt_field("thinkingLevel")?.is_some() { "thinkingLevel" } else { "thinking_level" }
+    let out = from_effort(effort_in(t, level, mut problem)?)
+    let budget = opt_whole(t, "thinkingBudget")?
+    out.budget = if budget.is_some() { budget } else { opt_whole(t, "thinking_budget")? }
+    for name in ["includeThoughts", "include_thoughts"] {
+        if t.opt_field(name)? is .Some(x) { if x.kind()? is .Bool { out.show = .Some(t.bool_or(name, false)?) } }
+    }
+    out.settled()
+}
+
+// ── Names ────────────────────────────────────────────────────────────────────
+
+priv fn last_part(name: str) -> str {
+    let at = (try name.rfind("/")).ok() ?? return name.clone()
+    name[at + 1..name.len()].clone()
+}
+
+priv fn cut_effort(name: str) -> Option<(str, Effort)> {
+    for word in ["max", "xhigh", "high", "medium", "low", "minimal", "none"] {
+        if name.ends_with("-$word") { return .Some((name[0..name.len() - word.len() - 1].clone(), effort_of(word) ?? .Unsaid)) }
+    }
+    .None
+}
+
+/// Splits what a name such as `gpt-5-high`, `claude-opus-4-6-thinking` or `gemini-2.5-pro-thinking-1024`
+/// asks for from the model it is about. `None` when the name asks for nothing.
+pub fn split_name(name: str, claude_on: bool, gemini_on: bool) -> Option<(str, Intent)> {
+    let bare = last_part(name)
+    let ours = bare.starts_with("claude-") || bare.starts_with("gemini-")
+    if !ours {
+        let gpt = bare.starts_with("gpt-") || (bare.len() > 1 && bare.starts_with("o") && bare[1..2] >= "1" && bare[1..2] <= "9")
+        // This one is a model's own name.
+        if !gpt || bare == "gpt-5.1-codex-max" { return .None }
+        let .Some((base, effort)) = cut_effort(name) else { return .None }
+        let left = last_part(base)
+        if left == "gpt" || left.len() < 2 { return .None }
+        let out = from_effort(effort)
+        out.named = true
+        return .Some((base, out))
+    }
+    if if bare.starts_with("claude-") { !claude_on } else { !gemini_on } { return .None }
+    if (try name.rfind("-thinking-")).ok() is .Some(at) {
+        let budget = std.num.parse_i64(name[at + 10..name.len()]) ?? return .None
+        return .Some((name[0..at].clone(), Intent { budget: .Some(budget), show: .Some(true), named: true }))
+    }
+    if name.ends_with("-nothinking") { return .Some((name[0..name.len() - 11].clone(), Intent { mode: .Off, effort: .Off, named: true })) }
+    if name.ends_with("-thinking") { return .Some((name[0..name.len() - 9].clone(), Intent { mode: .On, show: .Some(true), named: true })) }
+    let .Some((base, effort)) = cut_effort(name) else { return .None }
+    let left = last_part(base)
+    if left == "claude" || left == "gemini" { return .None }
+    let out = from_effort(effort)
+    out.named = true
+    if !(effort is .Off) { out.show = .Some(true) }
+    .Some((base, out))
+}
+
+// ── Claude ───────────────────────────────────────────────────────────────────
+
+/// What a Claude model accepts.
+@derive(Copy)
+priv struct ClaudeCan {
+    adaptive: bool = false,
+    /// Takes a number of tokens to think.
+    manual: bool = true,
+    /// Thinks when nothing is said.
+    by_itself: bool = false,
+    can_stop: bool = true,
+    /// Says "off" as `between_tools`.
+    between: bool = false,
+    effort: bool = false,
+    xhigh: bool = false,
+    max: bool = false,
+    /// Refuses temperature, top_p and top_k.
+    strict: bool = false,
+    /// Takes no more than `high` while it does not think.
+    calm_when_off: bool = false,
+    usual: Effort = .High,
+}
+
+priv fn starts_any(name: str, list: [str]) -> bool {
+    for p in list { if name.starts_with(p) { return true } }
+    false
+}
+
+priv fn claude_can(model: str) -> ClaudeCan {
+    let m = last_part(std.text.ascii_lower_str(model))
+    let new = ClaudeCan { adaptive: true, manual: false, effort: true, xhigh: true, max: true, strict: true }
+    if starts_any(m, ["claude-fable-5", "claude-mythos-5"]) {
+        new.by_itself = true
+        new.can_stop = false
+        return new
+    }
+    if m.starts_with("claude-mythos-preview") { return ClaudeCan { adaptive: true, by_itself: true, can_stop: false, effort: true, max: true, strict: true } }
+    if starts_any(m, ["claude-opus-5-5", "claude-sonnet-5-5", "claude-opus-5-6", "claude-sonnet-5-6"]) {
+        new.by_itself = true
+        new.can_stop = false
+        new.between = m.starts_with("claude-sonnet-5-5")
+        new.calm_when_off = new.between
+        if !new.between { new.usual = .Medium }
+        return new
+    }
+    if starts_any(m, ["claude-opus-5", "claude-sonnet-5", "claude-haiku-5"]) {
+        new.by_itself = true
+        new.calm_when_off = !m.starts_with("claude-sonnet-5")
+        if m.starts_with("claude-haiku-5") { new.usual = .Medium }
+        return new
+    }
+    if starts_any(m, ["claude-opus-4-8", "claude-opus-4-7"]) { return new }
+    if starts_any(m, ["claude-opus-4-6", "claude-sonnet-4-6"]) { return ClaudeCan { adaptive: true, effort: true, max: true } }
+    ClaudeCan { effort: m.starts_with("claude-opus-4-5") }
+}
+
+/// Whether the rules above were written with this model in mind.
+priv fn claude_known(model: str) -> bool {
+    starts_any(last_part(std.text.ascii_lower_str(model)), ["claude-fable-5", "claude-mythos-5", "claude-mythos-preview", "claude-opus-5", "claude-sonnet-5", "claude-haiku-5", "claude-haiku-4-5", "claude-opus-4-", "claude-sonnet-4-", "claude-3-7-sonnet"])
+}
+
+priv fn ClaudeCan.fit(can: ClaudeCan, e: Effort) -> Effort {
+    if !can.effort || e is .Off { return .Unsaid }
+    match e {
+        .Minimal => .Low,
+        .XHigh => if can.xhigh { .XHigh } else if can.max { .Max } else { .High },
+        .Max => if can.max { .Max } else { .High },
+        _ => e,
+    }
+}
+
+/// The part of a Claude request that is about thinking.
+pub struct ClaudeThought {
+    /// The `thinking` object, or "" to leave it out.
+    pub thinking: str = "",
+    pub effort: Effort = .Unsaid,
+    /// The reply's limit, raised when the thinking needs room.
+    pub most: i64,
+    /// No temperature, top_p or top_k at all.
+    pub strict: bool = false,
+    /// Only a top_p from 0.95 to 1.
+    pub narrow: bool = false,
+}
+
+priv fn claude_object(kind: str, budget: Option<i64>, show: Option<bool>) -> str {
+    let out = "{\"type\":\"$kind\""
+    if budget is .Some(n) { out.push(",\"budget_tokens\":$n") }
+    if show is .Some(yes) { out.push(if yes { ",\"display\":\"summarized\"" } else { ",\"display\":\"omitted\"" }) }
+    out.push("}")
+    out
+}
+
+/// `most` is the reply's limit, `chosen` says whether the caller set it, and `share` is the part of it to
+/// think with when only "think" was said.
+pub fn claude_thought(model: str, asked: Intent, most: i64, chosen: bool, share: f64) -> ClaudeThought {
+    let i = asked.settled()
+    let can = claude_can(model)
+    let out = ClaudeThought { most, strict: can.strict }
+    if !i.is_strong() {
+        if i.show.is_some() && can.adaptive && can.by_itself { out.thinking = claude_object("adaptive", .None, i.show) }
+        return out
+    }
+    if i.mode is .Adaptive && !claude_known(model) {
+        i.mode = .On
+        if i.effort is .Unsaid { i.effort = .High }
+    }
+    if i.is_off() {
+        if can.between {
+            out.thinking = "{\"type\":\"between_tools\"}"
+        } else if can.can_stop {
+            out.thinking = "{\"type\":\"disabled\"}"
+        } else {
+            out.thinking = claude_object("adaptive", .None, i.show)
+            out.effort = .Low
+        }
+        return out
+    }
+    let by_number = can.manual && i.budget.is_some() && !(i.mode is .Adaptive)
+    if can.adaptive && !by_number {
+        let e = i.effort
+        if e is .Unsaid { if i.budget is .Some(n) { e = effort_for(n) } }
+        if e is .Unsaid && i.mode is .On { e = can.usual }
+        out.effort = can.fit(e)
+        if !(i.mode is .Unsaid) {
+            out.thinking = claude_object("adaptive", .None, i.show)
+            out.narrow = !can.strict
+        }
+        return out
+    }
+    if i.mode is .Adaptive && i.effort is .Unsaid { i.effort = can.usual }
+    out.effort = can.fit(i.effort)
+    if i.mode is .Unsaid { return out }
+    let wanted = std.num.min(i.budget ?? -1, 1_000_000_000)
+    if out.most <= 1024 { out.most = std.num.max(1280, wanted + 1) } else if !chosen { out.most = std.num.max(out.most, wanted + 1) }
+    let budget = if wanted >= 0 {
+        std.num.max(wanted, 1024)
+    } else {
+        let whole = (share * 100.0 + 0.5).to_i64()
+        let percent: i64 = match i.effort {
+            .Minimal => 5, .Low => 20, .Medium => 50, .High => 80, .XHigh | .Max => 95,
+            _ => if whole <= 0 { 80 } else { std.num.min(whole, 99) },
+        }
+        std.num.max(out.most * percent / 100, 1024)
+    }
+    out.thinking = claude_object("enabled", .Some(std.num.min(budget, out.most - 1)), i.show)
+    out.narrow = true
+    out
+}
+
+/// What a Claude model does when a request says little, for a model of another maker to follow.
+pub fn like_claude(model: str, i: Intent) -> Intent {
+    let can = claude_can(model)
+    let out = i
+    if !i.is_strong() {
+        if !can.by_itself { return i }
+        out.mode = .Adaptive
+        out.effort = can.usual
+    } else if i.effort is .Unsaid && i.budget.is_none() {
+        out.effort = can.usual
+    }
+    out
+}
+
+// ── Gemini ───────────────────────────────────────────────────────────────────
+
+/// How a Gemini model is told to think.
+@derive(Copy)
+priv enum GeminiCan {
+    Unknown
+    /// Not at all; the flag tells whether its thoughts can be shown.
+    Fixed(bool)
+    Budget { least: i64, most: i64, can_stop: bool }
+    Level
+}
+
+priv fn gemini_can(model: str) -> GeminiCan {
+    let m = last_part(std.text.ascii_lower_str(model))
+    if starts_any(m, ["gemini-2.5-flash-native-audio", "gemini-live-2.5-flash-preview-native-audio"]) { return .Budget { least: 0, most: 24576, can_stop: true } }
+    if m.starts_with("gemini-2.5-flash-image") || m.contains("-tts") || m.contains("-native-audio") || m.contains("-live") { return .Fixed(false) }
+    if starts_any(m, ["gemini-3-pro-image", "nano-banana-pro"]) { return .Fixed(true) }
+    if m == "gemini-flash-latest" || m == "gemini-flash-lite-latest" || m == "gemini-pro-latest" { return .Level }
+    if m.starts_with("gemini-2.5-pro") { return .Budget { least: 128, most: 32768, can_stop: false } }
+    if m.starts_with("gemini-2.5-flash-lite") { return .Budget { least: 512, most: 24576, can_stop: true } }
+    if m.starts_with("gemini-2.5-") { return .Budget { least: 0, most: 24576, can_stop: true } }
+    if starts_any(m, ["gemini-3", "gemini-4-", "gemini-helium"]) { return .Level }
+    .Unknown
+}
+
+priv fn gemini_usual(model: str) -> Effort {
+    let m = last_part(std.text.ascii_lower_str(model))
+    if m.starts_with("gemini-4-argon-cyber-permissive") { return .High }
+    if m == "gemini-flash-lite-latest" || starts_any(m, ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]) { return .Minimal }
+    if m == "gemini-flash-latest" || starts_any(m, ["gemini-4-argon", "gemini-3.5-flash", "gemini-3.6-flash"]) { return .Medium }
+    if m == "gemini-pro-latest" || starts_any(m, ["gemini-3.1-pro", "gemini-3-pro", "gemini-3-flash"]) { return .High }
+    .Unsaid
+}
+
+/// The `thinkingLevel` nearest to an effort.
+priv fn gemini_level(model: str, e: Effort) -> str {
+    let m = last_part(std.text.ascii_lower_str(model))
+    let least = e is .Minimal || e is .Off
+    let most = e is .XHigh || e is .Max
+    if starts_any(m, ["gemini-3.1-flash-image", "gemini-3.1-flash-lite-image"]) { return if least || e is .Low { "minimal" } else { "high" } }
+    if m.starts_with("gemini-3-pro") { return if least || e is .Low { "low" } else { "high" } }
+    if most && starts_any(m, ["gemini-4-neon", "gemini-4-hydrogen", "gemini-helium"]) { return "xhigh" }
+    if least && (starts_any(m, ["gemini-4-", "gemini-3.1-pro"]) || m == "gemini-pro-latest") { return "low" }
+    if most { "high" } else if least { "minimal" } else { e.word() }
+}
+
+priv fn within(n: i64, least: i64, most: i64) -> i64 { std.num.min(std.num.max(n, least), most) }
+
+/// The `thinkingConfig` of a Gemini request, or "" to leave it out. `most` is the reply's limit, or 0.
+pub fn gemini_thought(model: str, asked: Intent, most: i64, share: f64) -> str {
+    let i = asked.settled()
+    if i.is_empty() { return "" }
+    let parts: Vec<str> = []
+    match gemini_can(model) {
+        .Unknown => {},
+        .Fixed(shows) => if !shows { return "" },
+        .Level => {
+            let e = i.effort
+            if e is .Unsaid { if i.budget is .Some(n) { e = effort_for(n) } }
+            if i.is_off() { e = .Off }
+            if e is .Unsaid && i.mode is .On { e = gemini_usual(model) }
+            if !(e is .Unsaid) { parts.push("\"thinkingLevel\":\"${gemini_level(model, e)}\"") }
+        },
+        .Budget { least, most: top, can_stop } => {
+            let part = if share <= 0.0 { 0.6 } else { std.num.min(share, 1.0) }
+            let budget: Option<i64> = if i.is_off() {
+                .Some(if can_stop { 0 } else { least })
+            } else if i.budget is .Some(n) {
+                .Some(if n == -1 { -1 } else { within(n, least, top) })
+            } else {
+                match i.effort {
+                    .Minimal | .Low => .Some(1024),
+                    .Medium => .Some(8192),
+                    .High => .Some(24576),
+                    .XHigh | .Max => .Some(top),
+                    _ => if i.mode is .Unsaid { .None } else if most > 0 && (i.named || i.mode is .Adaptive) { .Some(within((most.to_f64() * part + 0.5).to_i64(), least, top)) } else if i.mode is .On { .Some(-1) } else { .None },
+                }
+            }
+            if budget is .Some(n) { parts.push("\"thinkingBudget\":$n") }
+        },
+    }
+    if i.show is .Some(yes) { parts.push("\"includeThoughts\":$yes") }
+    if parts.is_empty() { "" } else { "{${std.text.join(parts, ",")}}" }
+}
+
+/// What a Gemini model does when a request says little, for a model of another maker to follow.
+pub fn like_gemini(model: str, i: Intent) -> Intent {
+    if i.is_strong() { return i }
+    let out = i
+    match gemini_can(model) {
+        .Budget { .. } => {
+            if last_part(model).starts_with("gemini-2.5-flash-lite") {
+                out.mode = .Off
+                out.effort = .Off
+            } else {
+                out.mode = .On
+                out.budget = .Some(-1)
+            }
+        },
+        .Level => {
+            out.effort = gemini_usual(model)
+            if !(out.effort is .Unsaid) { out.mode = .On }
+        },
+        _ => {},
+    }
+    out
+}
+
+// ── OpenRouter ───────────────────────────────────────────────────────────────
+
+/// OpenRouter's `reasoning` object, or "" when nothing was said.
+pub fn router_thought(asked: Intent) -> str {
+    let i = asked.settled()
+    if i.is_empty() { return "" }
+    let parts: Vec<str> = []
+    if i.is_strong() { parts.push("\"enabled\":${!i.is_off()}") }
+    if !i.is_off() {
+        if i.budget is .Some(n) { parts.push("\"max_tokens\":$n") } else if !(i.effort is .Unsaid) { parts.push("\"effort\":\"${i.effort.word()}\"") }
+    }
+    if i.show is .Some(yes) { parts.push("\"exclude\":${!yes}") }
+    "{${std.text.join(parts, ",")}}"
+}
+
+// ── OpenAI ───────────────────────────────────────────────────────────────────
+
+/// What an OpenAI model accepts in a chat request.
+@derive(Copy)
+pub struct ChatCan {
+    /// Knows the reply's limit as `max_completion_tokens`.
+    pub new_limit: bool = false,
+    /// Calls the system message "developer".
+    pub developer: bool = false,
+    pub temperature: bool = true,
+    pub top_p: bool = true,
+}
+
+/// Whether `name` is `base` or one of its dated versions, such as `gpt-5.1-2025-11-13`.
+priv fn is_version(name: str, base: str) -> bool {
+    if name == base { return true }
+    if name.len() != base.len() + 11 || !name.starts_with("$base-") { return false }
+    let date = name[base.len() + 1..name.len()]
+    for i in 0..date.len() {
+        let c = std.bytes.of_str(date)[i]
+        if (i == 4 || i == 7) != (c == '-') || (c != '-' && (c < '0' || c > '9')) { return false }
+    }
+    true
+}
+
+priv fn any_version(name: str, list: [str]) -> bool {
+    for base in list { if is_version(name, base) { return true } }
+    false
+}
+
+pub fn chat_can(model: str, effort: Effort) -> ChatCan {
+    if starts_any(model, ["o1", "o3", "o4"]) { return ChatCan { new_limit: true, developer: !starts_any(model, ["o1-mini", "o1-preview"]), temperature: false } }
+    let five = model == "gpt-5" || starts_any(model, ["gpt-5-", "gpt-5."])
+    let light = any_version(model, ["gpt-6-sol", "gpt-6-luna"])
+    let terra = is_version(model, "gpt-6.1-terra")
+    if !five && !light && !terra && !any_version(model, ["gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra"]) { return ChatCan {} }
+    let samples = match effort {
+        .Unsaid => light || any_version(model, ["gpt-5.1", "gpt-5.2", "gpt-5.4"]),
+        .Off => light || terra || any_version(model, ["gpt-5.1", "gpt-5.2", "gpt-5.4"]),
+        _ => false,
+    }
+    ChatCan { new_limit: true, developer: true, temperature: samples, top_p: samples }
+}
+
+test "newer OpenAI models get the fields they know" {
+    assert chat_can("gpt-4o", .Unsaid).temperature
+    assert chat_can("gpt-5.1-2025-11-13", .Unsaid).temperature
+    assert !chat_can("gpt-5.1", .High).temperature
+    assert !chat_can("gpt-5-mini", .Unsaid).top_p
+    assert chat_can("o3-mini", .Unsaid).new_limit
+}
+
+priv fn told(name: str) -> str { match split_name(name, true, true) { .Some((base, i)) => "$base ${i.as_effort().word()}", .None => "" } }
+
+test "names tell how much to think" {
+    assert told("gpt-5-high") == "gpt-5 high"
+    assert told("o3-low") == "o3 low"
+    assert told("openai/gpt-5.1-none") == "openai/gpt-5.1 none"
+    assert told("claude-opus-4-6-thinking") == "claude-opus-4-6 high"
+    assert told("gemini-2.5-pro-thinking-1024") == "gemini-2.5-pro low"
+    assert told("gemini-2.5-flash-nothinking") == "gemini-2.5-flash none"
+    assert told("gpt-5") == ""
+    assert told("qwen-max") == ""
+    assert told("claude-x-thinking-more") == ""
+    assert split_name("claude-opus-4-6-thinking", false, true).is_none()
+}
+
+test "Claude models are asked in the words they accept" {
+    let high = from_effort(.High)
+    assert claude_thought("claude-opus-4-6", high, 8192, true, 0.8).thinking == "{\"type\":\"adaptive\"}"
+    assert claude_thought("claude-opus-4-6", from_effort(.XHigh), 8192, true, 0.8).effort == Effort.Max
+    assert claude_thought("claude-sonnet-4-5", high, 10000, true, 0.8).thinking == "{\"type\":\"enabled\",\"budget_tokens\":8000}"
+    let small = claude_thought("claude-sonnet-4-5", high, 100, true, 0.8)
+    assert small.most == 1280
+    assert small.thinking == "{\"type\":\"enabled\",\"budget_tokens\":1024}"
+    assert claude_thought("claude-sonnet-4-5", Intent { budget: .Some(20000) }, 8192, false, 0.8).most == 20001
+    assert claude_thought("claude-opus-5", from_effort(.Off), 8192, true, 0.8).thinking == "{\"type\":\"disabled\"}"
+    assert claude_thought("claude-fable-5", from_effort(.Off), 8192, true, 0.8).effort == Effort.Low
+    assert claude_thought("claude-sonnet-4-5", Intent {}, 8192, true, 0.8).thinking == ""
+}
+
+test "Gemini models get a budget or a level" {
+    assert gemini_thought("gemini-2.5-pro", from_effort(.Medium), 0, 0.6) == "{\"thinkingBudget\":8192}"
+    assert gemini_thought("gemini-2.5-pro", from_effort(.Off), 0, 0.6) == "{\"thinkingBudget\":128}"
+    assert gemini_thought("gemini-2.5-flash", Intent { mode: .On, show: .Some(true), named: true }, 1000, 0.6) == "{\"thinkingBudget\":600,\"includeThoughts\":true}"
+    assert gemini_thought("gemini-3-pro", from_effort(.Medium), 0, 0.6) == "{\"thinkingLevel\":\"high\"}"
+    assert gemini_thought("gemini-3.5-flash", from_effort(.Off), 0, 0.6) == "{\"thinkingLevel\":\"minimal\"}"
+    assert gemini_thought("gemini-2.5-flash-image", from_effort(.High), 0, 0.6) == ""
+    assert like_gemini("gemini-2.5-pro", Intent {}).as_effort() == Effort.High
+}

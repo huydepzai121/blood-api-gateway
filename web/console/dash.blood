@@ -73,8 +73,8 @@ pub fn draw_overview(s: State, mut v: web.View<Msg>) {
                             }
                         }
                         box(mut v, "grid grid-cols-3 gap-1.5 sm:gap-3") { v =>
-                            stat_card(1, "flame", "Last 24h usage", "$$${dollars(recent, 4)}", "Consumed in the last 24 hours (USD)", sparkline(s, false), mut v)
-                            stat_card(2, "trending-up", "Historical Usage", "$$${dollars(s.user.used_quota, 4)}", "Total consumed (USD)", sparkline(s, false), mut v)
+                            stat_card(1, "flame", "Last 24h usage", "${s.quota(recent)}", "${s.tr("Consumed in the last 24 hours")} (${s.coin_name()})", sparkline(s, false), mut v)
+                            stat_card(2, "trending-up", "Historical Usage", "${s.quota(s.user.used_quota)}", "${s.tr("Total consumed")} (${s.coin_name()})", sparkline(s, false), mut v)
                             stat_card(3, "activity", "Request Count", commas(s.user.request_count.to_f64()), "Total requests made", sparkline(s, true), mut v)
                         }
                     }
@@ -206,14 +206,14 @@ priv fn credit_box(s: State, recent: i64, mut v: web.View<Msg>) {
                     leaf(mut v, "span", "text-muted-foreground text-[11px] font-medium", health)
                 }
             }
-            leaf(mut v, "div", "font-mono text-xl font-semibold tracking-tight sm:text-2xl", "$$${dollars(quota, 4)}")
+            leaf(mut v, "div", "font-mono text-xl font-semibold tracking-tight sm:text-2xl", "${s.quota(quota)}")
             box(mut v, "grid grid-cols-2 gap-2") { v =>
                 box(mut v, "bg-background/60 rounded-lg px-2.5 py-2") { v =>
                     box(mut v, "text-muted-foreground flex items-center gap-1 text-[11px] leading-none font-medium") { v =>
                         icon(mut v, "flame", "24", "size-3 shrink-0")
                         leaf(mut v, "span", "truncate", "Last 24h usage")
                     }
-                    leaf(mut v, "div", "text-foreground mt-1.5 truncate text-xs font-semibold tabular-nums", "$$${dollars(recent, 4)}")
+                    leaf(mut v, "div", "text-foreground mt-1.5 truncate text-xs font-semibold tabular-nums", "${s.quota(recent)}")
                 }
                 box(mut v, "bg-background/60 rounded-lg px-2.5 py-2") { v =>
                     box(mut v, "text-muted-foreground flex items-center gap-1 text-[11px] leading-none font-medium") { v =>
@@ -400,7 +400,7 @@ priv fn number_row(s: State, mut v: web.View<Msg>) {
     box(mut v, "overflow-hidden rounded-lg border") { v =>
         box(mut v, "divide-border/60 grid min-w-0 grid-cols-2 divide-x sm:grid-cols-3 lg:grid-cols-7") { v =>
             number_cell(NUM_ICON_INFO, "hash", "Total Count", short_number(count), commas(count), "Statistical count", false, mut v)
-            let quota = "$$${dollars(sum_of(s.usage, { r => r.quota }), 4)}"
+            let quota = "${s.quota(sum_of(s.usage, { r => r.quota }))}"
             number_cell(NUM_ICON_GREEN, "coins", "Total Quota", quota, quota, "Statistical quota", false, mut v)
             number_cell(NUM_ICON_4, "layers", "Total Tokens", short_number(tokens), commas(tokens), "Statistical tokens", false, mut v)
             let read = sum_of(s.usage, { r => r.cache_read_tokens }).to_f64()
@@ -461,7 +461,7 @@ priv fn quota_chart(s: State, mut v: web.View<Msg>) {
                     icon(mut v, "wallet-cards", "24", "")
                 }
                 leaf(mut v, "div", "text-sm font-semibold", "Quota Distribution")
-                leaf(mut v, "span", "text-muted-foreground text-xs", "Total: ${money2(total)}")
+                leaf(mut v, "span", "text-muted-foreground text-xs", "Total: ${s.chart_quota(total)}")
             }
             box(mut v, "bg-muted/60 inline-flex h-7 w-full overflow-x-auto rounded-lg border p-0.5 sm:h-8 sm:w-auto") { v =>
                 v.button { v =>
@@ -545,7 +545,7 @@ pub fn draw_dash_users(s: State, mut v: web.View<Msg>) {
     for one in plot.series {
         total += one.total
     }
-    let sub = if plot.series.is_empty() { "No data available" } else { "Total: ${money2(total)}" }
+    let sub = if plot.series.is_empty() { "No data available" } else { "Total: ${s.chart_quota(total)}" }
     page_title("User Analytics", mut v) { v =>
         let _ = v
     }
@@ -577,7 +577,7 @@ pub fn draw_dash_users(s: State, mut v: web.View<Msg>) {
                     user_chart("User Consumption Ranking", mut v) { v =>
                         chart_title("User Consumption Ranking", sub, mut v)
                         if !plot.series.is_empty() {
-                            user_bars(plot, mut v)
+                            user_bars(s, plot, mut v)
                         }
                     }
                     user_chart("User Consumption Trend", mut v) { v =>
@@ -998,23 +998,101 @@ priv fn api_panel(s: State, mut v: web.View<Msg>) {
 priv fn news_panel(s: State, mut v: web.View<Msg>) {
     box(mut v, "overflow-hidden rounded-2xl border bg-card shadow-xs") { v =>
         panel_head(TILE_ICON_AMBER, "megaphone", "Announcements", "Latest platform updates and notices", mut v)
-        box(mut v, "p-4 sm:p-5") { v =>
-            box(mut v, "h-72 overflow-y-auto") { v =>
-                for i in 0..s.site.announcements.len() {
-                    let a = s.site.announcements[i]
-                    v.div { v =>
-                        v.class("group hover:bg-muted/40 w-full px-3 py-3 text-left transition-colors sm:px-5 sm:py-3.5")
-                        v.key("news-$i")
-                        box(mut v, "flex items-start gap-2.5") { v =>
-                            leaf(mut v, "span", "mt-1.5 inline-block size-2 shrink-0 rounded-full ${kind_colour(a.kind)}", "")
-                            box(mut v, "flex min-w-0 flex-1 flex-col gap-1") { v =>
-                                leaf(mut v, "p", "text-sm font-medium", a.content)
-                                leaf(mut v, "span", "text-muted-foreground/60 text-xs", when_text(a.when))
+        box(mut v, "h-72 overflow-y-auto") { v =>
+            let last = s.site.announcements.len()
+            for i in 0..last {
+                let a = s.site.announcements[i]
+                v.button { v =>
+                    v.class("group hover:bg-muted/40 w-full px-3 py-3 text-left transition-colors sm:px-5 sm:py-3.5${if i + 1 < last { " border-border/60 border-b" } else { "" }}")
+                    v.attr("type", "button")
+                    v.key("news-$i")
+                    v.on_click(.AskDelete(.News(i)))
+                    box(mut v, "flex items-start gap-2.5") { v =>
+                        leaf(mut v, "span", "mt-1.5 inline-block size-2 shrink-0 rounded-full ${kind_colour(a.kind)}", "")
+                        box(mut v, "flex min-w-0 flex-1 flex-col gap-1") { v =>
+                            v.p { v =>
+                                v.class("line-clamp-1 text-sm font-medium")
+                                v.attr("translate", "no")
+                                v.text(preview(a.content))
+                            }
+                            box(mut v, "flex items-center justify-between") { v =>
+                                if !a.when.is_empty() {
+                                    leaf(mut v, "time", "text-muted-foreground/60 text-xs", s.when_text(a.when))
+                                }
+                                leaf(mut v, "span", "text-muted-foreground/40 text-xs opacity-0 transition-opacity group-hover:opacity-100", "Click for details")
                             }
                         }
                     }
                 }
             }
+        }
+    }
+}
+
+pub fn draw_news(s: State, i: u64, mut v: web.View<Msg>) {
+    if i < s.site.announcements.len() {
+        let a = s.site.announcements[i]
+        v.div { v =>
+            v.class(OVERLAY_DIALOG)
+            if true { v.attr("data-open", "") }
+            v.attr("role", "presentation")
+            v.attr("data-slot", "dialog-overlay")
+            v.on_click(.CloseDialog)
+        }
+        v.div { v =>
+            v.class(DIALOG_STEPS)
+            if true { v.attr("data-open", "") }
+            v.attr("role", "dialog")
+            v.attr("aria-modal", "true")
+            v.attr("aria-label", "Announcement Details")
+            v.attr("tabindex", "-1")
+            v.attr("data-slot", "dialog-content")
+            v.attr("style", "--dialog-content-height: auto;")
+            v.div { v =>
+                v.class("flex flex-col gap-2 flex-shrink-0 text-start")
+                v.attr("data-slot", "dialog-header")
+                v.h2 { v =>
+                    v.class("text-base leading-none font-medium")
+                    v.attr("data-slot", "dialog-title")
+                    v.text("Announcement Details")
+                }
+                if !a.when.is_empty() {
+                    v.p { v =>
+                        v.class("text-muted-foreground *:[a]:hover:text-foreground text-sm *:[a]:underline *:[a]:underline-offset-3")
+                        v.attr("data-slot", "dialog-description")
+                        v.text("${s.tr("Published:")} ${s.when_text(a.when)}")
+                    }
+                }
+            }
+            box(mut v, "-mx-1 min-h-0 overflow-x-hidden overflow-y-auto overscroll-contain h-[var(--dialog-content-height)]") { v =>
+                box(mut v, DIALOG_BODY_WIDE) { v =>
+                    box(mut v, "relative max-h-[min(58vh,520px)] overflow-y-auto pr-4") { v =>
+                        box(mut v, "space-y-4 p-1") { v =>
+                            if !a.content.is_empty() {
+                                box(mut v, "") { v =>
+                                    leaf(mut v, "h4", "mb-2 font-medium", "Content")
+                                    v.div { v =>
+                                        v.class(PROSE)
+                                        v.attr("translate", "no")
+                                        draw_rich(a.content, true, mut v)
+                                    }
+                                }
+                            }
+                            if !a.extra.is_empty() {
+                                box(mut v, "") { v =>
+                                    leaf(mut v, "h4", "mb-2 font-medium", "Additional Information")
+                                    v.div { v =>
+                                        v.class("$PROSE text-muted-foreground")
+                                        v.attr("translate", "no")
+                                        draw_rich(a.extra, true, mut v)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            dialog_cross(.CloseDialog, mut v)
         }
     }
 }
@@ -1138,7 +1216,50 @@ priv fn faq_panel(s: State, mut v: web.View<Msg>) {
 }
 
 /// `2026-12-28 10:00:00` for a stored `2026-12-28T10:00:00Z`; other text stays as typed.
-pub fn when_text(text: str) -> str {
-    if text.len() < 19 || !text.ends_with("Z") { return text.clone() }
-    "${text[0..10]} ${text[11..19]}"
+pub fn State.when_text(s: State, text: str) -> str {
+    let at = s.iso_seconds(text)
+    if at == 0 { text.clone() } else { clock_text(s, at, "%Y-%m-%d %H:%M:%S") }
+}
+
+/// Seconds since 1970 of a time such as `2026-12-20T10:00:00.000Z`; 0 for anything else.
+fn State.iso_seconds(s: State, text: str) -> i64 {
+    let at = s.moment(text)
+    if at != 0 && text.ends_with("Z") { at + s.tz_min * 60 } else { at }
+}
+
+/// `1 week ago • 2026-12-20 10:00:00`; only the time when it lies ahead or two years back.
+pub fn State.news_time(s: State, text: str) -> str {
+    let at = s.iso_seconds(text)
+    if at == 0 { return text.clone() }
+    let gap = s.now - at
+    let days = gap / 86_400
+    let whole = s.when_text(text)
+    if gap < 0 || days >= 730 { return "$whole • $whole" }
+    let ago = if gap < 60 { s.tr("Just now") } else if gap < 3600 { s.gone(gap / 60, "minute") } else if days < 1 { s.gone(gap / 3600, "hour") }
+        else if days < 7 { s.gone(days, "day") } else if days < 28 { s.gone(days / 7, "week") } else if days < 360 { s.gone(std.num.max(days / 30, 1), "month") } else { s.tr("1 year ago") }
+    "$ago • $whole"
+}
+
+priv fn State.gone(s: State, n: i64, unit: str) -> str { if n == 1 { s.tr("1 $unit ago") } else { s.say("{{count}} ${unit}s ago", [("count", "$n")]) } }
+
+/// One line of an announcement without its Markdown marks, at most 60 characters.
+fn preview(text: str) -> str {
+    let out = ""
+    let count: i64 = 0
+    let tag = false
+    for c in text.chars() {
+        if c == '<' { tag = true }
+        if !tag && c != '#' && c != '*' && c != '_' {
+            if count == 60 { return "${out.trim()}..." }
+            std.text.push_char(mut out, c)
+            count += 1
+        }
+        if c == '>' { tag = false }
+    }
+    out.trim().clone()
+}
+
+test "an announcement is shortened" {
+    assert preview("# **Hi** <b>all</b>") == "Hi all"
+    assert preview("a".repeat(61)) == "${"a".repeat(60)}..."
 }

@@ -1,0 +1,71 @@
+// The page "System Info" and the background tasks behind it. Usage: node system-flow.cjs BASE ROOT_NAME ROOT_PASSWORD
+// Needs Playwright and a test server with at least one channel, no Turnstile and no legal texts. It empties the list of finished tasks.
+const { chromium } = require('playwright');
+const [,, base, root, rootPassword] = process.argv;
+let bad = 0;
+const ok = (what, yes, more = '') => { if (!yes) bad++; console.log(yes ? 'ok  ' : 'FAIL', what, yes ? '' : JSON.stringify(more)); };
+const send = (method, path, body, token) => fetch(base + path, { method, headers: { 'content-type': 'application/json', ...(token && { Authorization: `Bearer ${token}` }) }, body: body && JSON.stringify(body) });
+const call = async (...a) => (await send(...a)).json();
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+(async () => {
+  const boss = (await call('POST', '/api/user/login', { username: root, password: rootPassword })).data.access_token;
+  const get = (path) => call('GET', path, null, boss);
+  const until = async (id) => { for (let i = 0; i < 40; i++) { const t = (await get('/api/system-task/' + id)).data; if (t.status === 'succeeded' || t.status === 'failed') return t; await sleep(500); } return {}; };
+  const name = 'sys' + Date.now() % 1e8, pass = 'system-pass-1';
+  await call('POST', '/api/user/', { username: name, password: pass, display_name: name, role: 1 }, boss);
+  const id = (await get('/api/user/search?keyword=' + name)).data.items[0].id;
+  const user = (await call('POST', '/api/user/login', { username: name, password: pass })).data.access_token;
+  for (const path of ['/api/system-info/instances', '/api/system-task/list']) ok(path + ' is for the root user', !(await call('GET', path, null, user)).success);
+
+  const here = (await get('/api/system-info/instances')).data.find((n) => n.status === 'online');
+  const r = here.info.resources;
+  ok('the server reports itself', here.info.role.is_master && r.memory.usage_percent > 0 && r.memory.usage_percent < 100 && r.storage.total_bytes > r.storage.used_bytes && r.storage.used_bytes > 0, here);
+  ok('its settings hold everywhere', (await get('/api/system-info/sync')).data.nodes.find((n) => n.node_name === here.node_name).topics.options.synced);
+  ok('a server that is up cannot be deleted', !(await call('DELETE', '/api/system-info/instances/' + encodeURIComponent(here.node_name), null, boss)).success);
+
+  const first = await get('/api/channel/test');
+  ok('a test of all channels starts', first.success, first);
+  const again = await send('GET', '/api/channel/test', null, boss);
+  ok('but not twice at once', again.status === 409);
+  const test = await until(first.data.task_id);
+  ok('it ends with its counts', test.status === 'succeeded' && test.state.progress === 100 && test.result.tested === test.result.succeeded + test.result.failed && test.locked_by.startsWith(here.node_name), test);
+  const clean = await call('POST', '/api/system-task/log-cleanup?target_timestamp=1000', null, boss);
+  ok('a log cleanup starts and ends', (await until(clean.data.task_id)).result?.deleted_count === 0, clean);
+  ok('nothing is running then', (await get('/api/system-task/current?type=log_cleanup')).data === null);
+  const failed = await get('/api/system-task/list?scope=history&status=failed&type=log_cleanup');
+  ok('the list can be narrowed down', failed.success && failed.total === 0, failed);
+  ok('an unknown filter is refused', (await send('GET', '/api/system-task/list?scope=odd', null, boss)).status === 400);
+  ok('an unknown task is not found', (await send('GET', '/api/system-task/odd', null, boss)).status === 404);
+
+  const b = await chromium.launch();
+  const page = await (await b.newContext({ viewport: { width: 1440, height: 900 }, locale: 'en-US' })).newPage();
+  page.setDefaultTimeout(6000);
+  const errors = []; page.on('pageerror', (e) => errors.push(e.message));
+  await page.goto(base + '/sign-in');
+  await page.fill('input[name=username]', root); await page.fill('input[name=password]', rootPassword);
+  await page.keyboard.press('Enter'); await page.waitForTimeout(1500);
+  await page.goto(base + '/system-info');
+  await page.getByText('Batch channel test').last().waitFor();
+  await page.locator('#task-kind').selectOption('log_cleanup'); await page.waitForTimeout(500);
+  const rows = page.locator('main table').last().locator('tbody tr');
+  ok('the history follows its filter', (await rows.allInnerTexts()).every((t) => t.includes('log_cleanup')), await rows.allInnerTexts());
+  await page.click('#reset-tasks'); await page.waitForTimeout(500);
+  await get('/api/channel/test'); await page.click('#reload-tasks');
+  await page.getByText('Auto-refreshing every 8s').waitFor(); ok('a running task shows', true);
+  await page.waitForTimeout(9000);
+  ok('and moves to the history by itself', await page.getByText('No active system tasks.').isVisible());
+  await page.click('#clean-tasks'); await page.click('#confirm-delete');
+  await page.getByText('historical system tasks').waitFor();
+  await page.waitForTimeout(500);
+  const kinds = (await get('/api/system-task/list?scope=history&limit=100')).data.map((t) => t.type);
+  ok('cleaning keeps the last run of each kind', kinds.length === new Set(kinds).size && kinds.includes('channel_test'), kinds);
+  await page.goto(base + '/system-settings/operations/logs'); await page.waitForTimeout(1000);
+  await page.fill('#clean-day', '2001-02-03'); await page.click('#clean-logs');
+  await page.getByText('created before 2001-02-03').waitFor(); await page.click('#confirm-delete');
+  await page.getByText('Log cleanup progress').waitFor();
+  await page.getByText('No log entries matched the selected time.').waitFor(); ok('the settings page follows a cleanup', true);
+  ok('no script errors', !errors.length, errors);
+  await b.close();
+  await call('DELETE', '/api/user/' + id, null, boss);
+  console.log(bad ? `${bad} failed` : 'all passed'); process.exit(bad ? 1 : 0);
+})();

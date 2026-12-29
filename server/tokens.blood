@@ -1,7 +1,7 @@
 /// API keys that clients of the relay authenticate with.
 namespace server
 
-priv const TOKEN_COLUMNS: str = "id, user_id, key, status, name, created_time, accessed_time, expired_time, remain_quota, unlimited_quota, model_limits_enabled, model_limits, allow_ips, used_quota, \"group\" AS grp"
+priv const TOKEN_COLUMNS: str = "id, user_id, key, status, name, created_time, accessed_time, expired_time, remain_quota, unlimited_quota, model_limits_enabled, model_limits, allow_ips, used_quota, \"group\" AS grp, auto_groups, cross_group_retry"
 
 pub const TOKEN_ENABLED: i64 = 1
 pub const TOKEN_EXPIRED: i64 = 3
@@ -14,6 +14,9 @@ pub struct Token {
     pub id: i64 = 0, pub user_id: i64 = 0, pub key: str = "", pub status: i64 = 0, pub name: str = "", pub created_time: i64 = 0,
     pub accessed_time: i64 = 0, pub expired_time: i64 = 0, pub remain_quota: i64 = 0, pub unlimited_quota: bool = false,
     pub model_limits_enabled: bool = false, pub model_limits: str = "", pub allow_ips: str = "", pub used_quota: i64 = 0, pub grp: str = "",
+    /// For the group "auto": the groups to try, separated by commas, or "" for the order of the settings; and
+    /// whether a request goes on to the next one when a group fails.
+    pub auto_groups: str = "", pub cross_group_retry: bool = false,
 }
 
 @derive(std.Json)
@@ -28,6 +31,9 @@ priv struct TokenForm {
     model_limits: str = "",
     allow_ips: Option<str> = .None,
     @std.Json(rename: "group") grp: str = "",
+    /// An update without it keeps the groups; a new key without `cross_group_retry` does not go on.
+    auto_groups: Option<Vec<str>> = .None,
+    cross_group_retry: bool = false,
 }
 
 /// `4lZP**********fjV7`: enough to recognise a key, not enough to use it.
@@ -43,8 +49,38 @@ pub fn Token.json(t: Token) -> str {
     out.push("\"created_time\":${t.created_time},\"accessed_time\":${t.accessed_time},\"expired_time\":${t.expired_time},")
     out.push("\"remain_quota\":${t.remain_quota},\"unlimited_quota\":${t.unlimited_quota},\"model_limits_enabled\":${t.model_limits_enabled},")
     out.push("\"model_limits\":${jstr(t.model_limits)},\"allow_ips\":${jstr(t.allow_ips)},\"used_quota\":${t.used_quota},\"group\":${jstr(t.grp)},")
-    out.push("\"cross_group_retry\":false,\"DeletedAt\":null,\"allow_user_quota_query\":true,\"auto_groups\":null}")
+    let own: Vec<str> = []
+    for g in t.own_groups() { own.push(jstr(g)) }
+    out.push("\"cross_group_retry\":${t.cross_group_retry},\"DeletedAt\":null,\"allow_user_quota_query\":true,\"auto_groups\":${if own.is_empty() { "null" } else { jlist(own) }}}")
     out
+}
+
+/// The groups this key itself lists for "auto".
+pub fn Token.own_groups(t: Token) -> Vec<str> {
+    let out: Vec<str> = []
+    if t.grp == "auto" { for g in t.auto_groups.split(",") { if !g.is_empty() { out.push(g.clone()) } } }
+    out
+}
+
+/// Why these groups can't be the "auto" of a key, or `None`.
+priv fn auto_problem(user: User, groups: Vec<str>) -> Option<str> needs { sql.Db } {
+    let most = setting_int("MaxTokenAutoGroups")
+    if groups.len().to_i64() > most { return .Some("A token can select at most $most Auto groups") }
+    let open = usable_groups(user.grp)
+    for i in 0..groups.len() {
+        for j in 0..i { if groups[j] == groups[i] { return .Some("Auto group ${groups[i]} is duplicated") } }
+        let there = false
+        for g in open { if g.name == groups[i] && g.name != "auto" { there = true } }
+        if !there { return .Some("Auto group ${groups[i]} is unavailable or unauthorized") }
+    }
+    .None
+}
+
+/// `GET /api/token/auto-groups`: what "auto" tries for this person, and how many groups a key may list.
+pub fn token_auto_groups(user: User) -> http.Response needs { sql.Db } {
+    let out: Vec<str> = []
+    for g in auto_groups(user.grp) { out.push(jstr(g)) }
+    ok_data("{\"groups\":${jlist(out)},\"max_count\":${setting_int("MaxTokenAutoGroups")}}")
 }
 
 pub fn Token.owned(id: i64, user_id: i64) -> Option<Token> needs { sql.Db } {
@@ -91,9 +127,13 @@ pub fn add_token(user: User, req: http.Request) -> http.Response needs { sql.Db,
     let most = setting_int("token_setting.max_user_tokens")
     if count >= most { return refuse("Maximum number of tokens reached ($most)") }
     if !may_use_group(user, f.grp) { return refuse("You can't use the group ${f.grp}") }
+    let own: Vec<str> = if f.grp == "auto" { (f.auto_groups ?? []).clone() } else { [] }
+    if auto_problem(user, own) is .Some(why) { return refuse(why) }
+    let auto = std.text.join(own, ",")
+    let on = f.grp == "auto" && f.cross_group_retry
     let key = random_text(48)
     let now = now_s()
-    let _ = sql"INSERT INTO tokens(user_id, key, name, created_time, accessed_time, expired_time, remain_quota, unlimited_quota, model_limits_enabled, model_limits, allow_ips, \"group\") VALUES(${user.id}, $key, ${f.name}, $now, $now, ${f.expired_time}, ${f.remain_quota}, ${f.unlimited_quota}, ${f.model_limits_enabled}, ${f.model_limits}, ${f.allow_ips ?? ""}, ${f.grp})".exec()?
+    let _ = sql"INSERT INTO tokens(user_id, key, name, created_time, accessed_time, expired_time, remain_quota, unlimited_quota, model_limits_enabled, model_limits, allow_ips, \"group\", auto_groups, cross_group_retry) VALUES(${user.id}, $key, ${f.name}, $now, $now, ${f.expired_time}, ${f.remain_quota}, ${f.unlimited_quota}, ${f.model_limits_enabled}, ${f.model_limits}, ${f.allow_ips ?? ""}, ${f.grp}, $auto, $on)".exec()?
     ok_empty()
 }
 
@@ -116,7 +156,11 @@ pub fn update_token(user: User, req: http.Request, status_only: bool) -> http.Re
     } else {
         if token_problem(f) is .Some(why) { return refuse(why) }
         if f.grp != old.grp && !may_use_group(user, f.grp) { return refuse("You can't use the group ${f.grp}") }
-        let _ = sql"UPDATE tokens SET status = ${f.status}, name = ${f.name}, expired_time = $expires, remain_quota = $left, unlimited_quota = $unlimited, model_limits_enabled = ${f.model_limits_enabled}, model_limits = ${f.model_limits}, allow_ips = ${f.allow_ips ?? old.allow_ips}, \"group\" = ${f.grp} WHERE id = ${old.id}".exec()?
+        let own: Vec<str> = if f.grp != "auto" { [] } else if f.auto_groups is .Some(list) { list.clone() } else { old.own_groups() }
+        if f.auto_groups.is_some() { if auto_problem(user, own) is .Some(why) { return refuse(why) } }
+        let auto = std.text.join(own, ",")
+        let on = f.grp == "auto" && f.cross_group_retry
+        let _ = sql"UPDATE tokens SET status = ${f.status}, auto_groups = $auto, cross_group_retry = $on, name = ${f.name}, expired_time = $expires, remain_quota = $left, unlimited_quota = $unlimited, model_limits_enabled = ${f.model_limits_enabled}, model_limits = ${f.model_limits}, allow_ips = ${f.allow_ips ?? old.allow_ips}, \"group\" = ${f.grp} WHERE id = ${old.id}".exec()?
     }
     let .Some(now) = Token.owned(old.id, user.id) else { return refuse("Token not found") }
     ok_data(now.json())

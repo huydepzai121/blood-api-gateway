@@ -1,0 +1,484 @@
+/// The audit log: who signed in, and who changed what, from where. Requests are noted as they pass, so a new
+/// route under an administrator's prefix is in the log without a word here.
+///
+/// Values that people typed never go in, only names, numbers and which fields changed.
+namespace server
+
+/// What a request is about to do, looked up before it does it: afterwards the thing may be gone.
+pub struct Audit {
+    user: Option<User>,
+    kind: AuditKind,
+    action: str,
+    content: str,
+    params: Vec<(str, str)>,
+    method: str,
+    route: str,
+    agent: str,
+    ip: str,
+}
+
+pub enum AuditKind {
+    /// Someone signs in; the reply says who.
+    Entry
+    /// An API key: noted with its action also when it fails.
+    Key
+    /// A person's own account, noted once it worked.
+    Own
+    /// The same, but failures count too.
+    OwnTry
+    /// An administrator's change.
+    Office
+    /// An administrator's change with a lasting name: `action` stands also for failures.
+    Listed
+}
+
+@derive(std.Json)
+priv struct AuditBody {
+    id: i64 = 0,
+    name: str = "",
+    username: str = "",
+    action: str = "",
+    mode: str = "",
+    method: str = "",
+    scope: str = "",
+    key: str = "",
+    status: i64 = 0,
+    count: i64 = 0,
+    quota: i64 = 0,
+    role: i64 = 1,
+    password: str = "",
+    @std.Json(rename: "type") kind: i64 = 0,
+    channel: Option<AuditChannel> = .None,
+    ids: Option<Vec<i64>> = .None,
+}
+
+/// Apart from the rest, as the value of a setting is text.
+@derive(std.Json)
+priv struct AuditAmount { value: i64 = 0 }
+
+@derive(std.Json)
+priv struct AuditChannel { name: str = "", @std.Json(rename: "type") kind: i64 = 0 }
+
+/// The caller's address. Only a proxy in front of this server can tell it, by a header; without one the caller
+/// is on this computer, unless the server listens to everyone.
+pub fn caller_ip(req: http.Request) -> str needs { sql.Db } {
+    let list = req.header("X-Forwarded-For") ?? ""
+    let last = ""
+    for one in list.split(",") { last = one.trim().clone() }
+    if last.is_empty() { last = (req.header("X-Real-IP") ?? "").trim().clone() }
+    if last.is_empty() { return if option_value("kept.everywhere", "") == "1" { "" } else { "127.0.0.1" } }
+    if last.len() > 64 { last[0..64].clone() } else { last }
+}
+
+/// The route with `:id` in place of numbers, as the original writes it.
+priv fn route_name(path: str) -> str {
+    let out: Vec<str> = []
+    let before = ""
+    for one in path.split("/") {
+        let part = one.clone()
+        let shown = if !part.is_empty() && (try std.num.parse_u64(part)).ok().is_some() { ":id" } else if before == "sessions" && part != "revoke-others" && !part.is_empty() { ":session_id" } else { part.clone() }
+        before = part
+        out.push(shown)
+    }
+    std.text.join(out, "/")
+}
+
+/// Looks at a request before it is carried out. `None` for requests that change nothing worth noting.
+pub fn Audit.of(req: http.Request, path: str) -> Option<Audit> needs { sql.Db, std.sys.Clock } {
+    if !path.starts_with("/api/") || req.method() is .Get { return .None }
+    let clean = if path.ends_with("/") { path[0..path.len() - 1].clone() } else { path.clone() }
+    let route = route_name(clean)
+    let method = req.method().name()
+    let asked = "$method $route"
+    let b = std.json.decode_bytes<AuditBody>(req.body_bytes()) ?? AuditBody {}
+    let agent = req.header("User-Agent") ?? ""
+    let a = Audit {
+        user: .None, kind: .Own, action: "", content: "", params: [], method: method.clone(), route: route.clone(),
+        agent: if agent.len() > 512 { std.text.from_utf8_lossy(std.bytes.of_str(agent)[0..512]) } else { agent },
+        ip: caller_ip(req),
+    }
+    if asked == "POST /api/user/login" || asked == "POST /api/user/login/2fa" {
+        a.kind = .Entry
+        a.action = if asked.ends_with("2fa") { "2fa" } else { "password" }
+        return .Some(a)
+    }
+    let .Some(me) = current_user(req) else { return .None }
+    let id = b.id
+    for one in clean.split("/") { id = std.num.parse_i64(one) ?? id }
+    let owner = me.id
+    a.user = .Some(me)
+    match asked {
+        "POST /api/token" | "PUT /api/token" | "DELETE /api/token/:id" | "POST /api/token/:id/key" => {
+            a.kind = .Key
+            let short = std.text.from_utf8_lossy(req.query()).contains("status_only")
+            let named = match method {
+                "PUT" => if short { ("token.status_update", "API token status update") } else { ("token.update", "API token configuration update") },
+                "DELETE" => ("token.delete", "API token deletion"),
+                _ => if route.ends_with("/key") { ("token.key_view", "API token key access") } else { ("token.create", "API token creation") },
+            }
+            a.action = named.0.clone()
+            a.content = named.1.clone()
+            if id > 0 {
+                a.params.push(("id", "$id"))
+                if Token.owned(id, owner) is .Some(t) {
+                    a.params.push(("name", jstr(if b.name.is_empty() { t.name } else { b.name })))
+                    if short { a.params.push(("from", "${t.status}")); a.params.push(("to", "${b.status}")) }
+                    if a.action == "token.update" { a.params.push(("changed_fields", token_changes(t, req))) }
+                }
+            } else if !b.name.is_empty() { a.params.push(("name", jstr(b.name))) }
+            return .Some(a)
+        },
+        "POST /api/user/2fa/setup" => a.own("user.2fa_setup", "Started two-factor authentication setup"),
+        "POST /api/user/2fa/enable" => a.own("user.2fa_enable", "Enabled two-factor authentication"),
+        "POST /api/user/2fa/disable" => a.own("user.2fa_disable_self", "Disabled two-factor authentication"),
+        "POST /api/user/2fa/backup_codes" => a.own("user.2fa_backup_codes", "Regenerated two-factor backup codes"),
+        "POST /api/verify" => {
+            a.own("user.security_verify", "Completed security verification")
+            a.params.push(("method", jstr(b.method)))
+            a.params.push(("scope", jstr(b.scope)))
+        },
+        "PUT /api/user/self" => {
+            if b.password.is_empty() { return .None }
+            a.own("user.password_change", "Account password change")
+            a.kind = .OwnTry
+        },
+        "POST /api/oauth/email/bind/start" => { a.own("user.binding_start", "Account binding request"); a.kind = .OwnTry; a.params.push(("provider", "\"email\"")) },
+        "POST /api/oauth/email/bind/resend" => { a.own("user.email_binding_resend", "Email confirmation code resend"); a.kind = .OwnTry },
+        "POST /api/oauth/email/bind" => { a.own("user.binding_bind", "Account binding"); a.kind = .OwnTry; a.params.push(("provider", "\"email\"")) },
+        _ => {},
+    }
+    if !a.action.is_empty() { return .Some(a) }
+    let parts = clean.split("/")
+    let office = parts.len() >= 3 && match parts[2] {
+        "channel" | "log" | "redemption" | "option" | "models" | "vendors" => true,
+        "user" => asked == "POST /api/user" || asked == "PUT /api/user" || asked == "POST /api/user/manage" || asked == "POST /api/user/topup/complete" || route.starts_with("/api/user/:id"),
+        "subscription" => route.starts_with("/api/subscription/admin"),
+        "system-info" | "system-task" => true,
+        _ => false,
+    }
+    if !office { return .None }
+    a.kind = .Office
+    match asked {
+        "POST /api/user" => {
+            a.done("user.create", "Created user ${b.username} (role ${b.role})")
+            a.params.push(("username", jstr(b.username)))
+            a.params.push(("role", "${b.role}"))
+        },
+        "PUT /api/user" => a.person("user.update", "Updated", id),
+        "DELETE /api/user/:id" | "POST /api/user/:id/delete" => a.person("user.delete", "Deleted", id),
+        "DELETE /api/user/:id/2fa" | "POST /api/user/:id/2fa/disable" => {
+            a.done("user.2fa_disable", "Force-disabled two-factor authentication for the user")
+            a.params.push(("target_user_id", "$id"))
+        },
+        "POST /api/user/manage" => if b.action == "add_quota" { a.wallet(b, (std.json.decode_bytes<AuditAmount>(req.body_bytes()) ?? AuditAmount {}).value) } else {
+            a.person("user.manage", "Performed ${b.action} on", id)
+            a.params.push(("action", jstr(b.action)))
+        },
+        "PUT /api/option" => {
+            a.done("option.update", "Updated system setting ${b.key}")
+            a.params.push(("key", jstr(b.key)))
+        },
+        "PUT /api/option/batch" => {
+            let keys: Vec<str> = []
+            for o in std.json.decode_bytes<Vec<Setting>>(req.body_bytes()) ?? [] { keys.push(o.key.clone()) }
+            let all = std.text.join(keys, ", ")
+            a.done("option.update", "Updated system setting $all")
+            a.params.push(("key", jstr(all)))
+        },
+        "POST /api/channel" => {
+            let c = b.channel ?? AuditChannel { name: b.name.clone(), kind: b.kind }
+            a.done("channel.create", "Created channel ${c.name} (type ${c.kind}, count 1)")
+            a.params.push(("name", jstr(c.name)))
+            a.params.push(("type", "${c.kind}"))
+            a.params.push(("count", "1"))
+        },
+        "PUT /api/channel" | "DELETE /api/channel/:id" => {
+            let name = if Channel.find(id) is .Some(c) { c.name.clone() } else { "" }
+            let gone = method == "DELETE"
+            a.done(if gone { "channel.delete" } else { "channel.update" }, "${if gone { "Deleted" } else { "Updated" }} channel $name (ID: $id)")
+            a.params.push(("id", "$id"))
+            a.params.push(("name", jstr(name)))
+        },
+        "POST /api/channel/:id/status" => {
+            a.done("channel.status_update", "channel.status_update")
+            let was = if Channel.find(id) is .Some(c) { c.status } else { 0 }
+            a.params.push(("id", "$id"))
+            a.params.push(("status", "${b.status}"))
+            a.params.push(("changed", "${was != b.status}"))
+        },
+        "DELETE /api/channel/disabled" | "POST /api/channel/disabled/clear" => {
+            let n = sql"SELECT count(*) FROM channels WHERE status IN (2, 3)".scalar<i64>() ?? 0
+            a.done("channel.delete_disabled", "Deleted all disabled channels ($n)")
+            a.params.push(("count", "$n"))
+        },
+        "POST /api/channel/copy/:id" => {
+            let name = if Channel.find(id) is .Some(c) { "${c.name}${if req_suffix(req) is .Some(s) { s } else { "_copy" }}" } else { "" }
+            a.done("channel.copy", "Copied channel (source ID: $id) to $name")
+            a.params.push(("sourceId", "$id"))
+            a.params.push(("name", jstr(name)))
+        },
+        "POST /api/channel/batch" | "POST /api/channel/batch/tag" | "POST /api/channel/status/batch" => {
+            let ids = b.ids ?? []
+            let n: i64 = 0
+            for one in ids {
+                if Channel.find(one) is .Some(c) { if !asked.ends_with("status/batch") || c.status != b.status { n += 1 } }
+            }
+            if asked.ends_with("/tag") {
+                a.done("channel.tag_batch_set", "Batch set tag for ${ids.len()} channels")
+                a.params.push(("count", "${ids.len()}"))
+            } else if asked.ends_with("status/batch") {
+                a.done("channel.status_update_batch", "Batch updated channel status ($n/${ids.len()} changed)")
+                a.params.push(("count", "$n"))
+                a.params.push(("total", "${ids.len()}"))
+                a.params.push(("status", "${b.status}"))
+            } else {
+                a.done("channel.delete_batch", "Batch deleted $n channels")
+                a.params.push(("count", "$n"))
+            }
+        },
+        "POST /api/redemption" => {
+            let each = shown_quota(b.quota)
+            a.done("redemption.create", "Created ${b.count} redemption codes named ${b.name} ($each each)")
+            a.params.push(("name", jstr(b.name)))
+            a.params.push(("count", "${b.count}"))
+            a.params.push(("quota", jstr(each)))
+        },
+        "PUT /api/redemption" => a.listed("redemption.update"),
+        "DELETE /api/redemption/:id" | "POST /api/redemption/:id/delete" => a.listed("redemption.delete"),
+        "POST /api/redemption/batch" => a.listed("redemption.delete_batch"),
+        "DELETE /api/redemption/invalid" | "POST /api/redemption/invalid/clear" => a.listed("redemption.delete_invalid"),
+        "POST /api/user/topup/complete" => a.listed("user.topup_complete"),
+        "POST /api/option/payment_compliance" => a.listed("option.payment_compliance"),
+        "POST /api/models" => a.listed("model.create"),
+        "PUT /api/models" => a.listed("model.update"),
+        "DELETE /api/models/:id" | "POST /api/models/:id/delete" => a.listed("model.delete"),
+        "POST /api/vendors" => a.listed("vendor.create"),
+        "PUT /api/vendors" => a.listed("vendor.update"),
+        "DELETE /api/vendors/:id" | "POST /api/vendors/:id/delete" => a.listed("vendor.delete"),
+        "POST /api/subscription/admin/plans" => a.listed("subscription.plan_create"),
+        "PUT /api/subscription/admin/plans/:id" => a.listed("subscription.plan_update"),
+        "POST /api/subscription/admin/bind" => a.listed("subscription.bind"),
+        "DELETE /api/log" | "POST /api/system-task/log-cleanup" => a.listed("log.cleanup_start"),
+        _ => {},
+    }
+    .Some(a)
+}
+
+priv fn Audit.own(mut a: Audit, action: str, content: str) {
+    a.action = action.clone()
+    a.content = content.clone()
+}
+
+/// An administrator's change that is noted by name once it worked.
+priv fn Audit.done(mut a: Audit, action: str, content: str) { a.own(action, content) }
+
+priv fn Audit.listed(mut a: Audit, action: str) {
+    a.own(action, "${a.method} ${a.route}")
+    a.kind = .Listed
+}
+
+priv fn Audit.person(mut a: Audit, action: str, what: str, id: i64) needs { sql.Db } {
+    let name = if User.find(id) is .Some(u) { u.username.clone() } else { "" }
+    a.done(action, "$what user $name (ID: $id)")
+    a.params.push(("username", jstr(name)))
+    a.params.push(("id", "$id"))
+    a.params.push(("target_user_id", "$id"))
+}
+
+priv fn Audit.wallet(mut a: Audit, b: AuditBody, value: i64) needs { sql.Db } {
+    let (name, had): (str, i64) = if User.find(b.id) is .Some(u) { (u.username.clone(), u.quota) } else { ("", 0) }
+    let to = match b.mode { "subtract" => had - value, "override" => value, _ => had + value }
+    let content = match b.mode {
+        "subtract" => "Decreased user quota by $value",
+        "override" => "Overrode user quota from $had to $to",
+        _ => "Increased user quota by $value",
+    }
+    a.listed(match b.mode { "subtract" => "user.quota_subtract", "override" => "user.quota_override", _ => "user.quota_add" })
+    a.content = content
+    a.params.push(("mode", jstr(b.mode)))
+    a.params.push(("requested_quota", "$value"))
+    a.params.push(("target_user_id", "${b.id}"))
+    a.params.push(("target_username", jstr(name)))
+    a.params.push(("from", "$had"))
+    a.params.push(("to", "$to"))
+}
+
+/// Which fields of a key an update changes, as a JSON list.
+priv fn token_changes(t: Token, req: http.Request) -> str {
+    let f = std.json.decode_bytes<TokenForm>(req.body_bytes()) ?? return "[]"
+    let out: Vec<str> = []
+    if f.name != t.name { out.push("\"name\"") }
+    if f.expired_time != t.expired_time { out.push("\"expired_time\"") }
+    if f.remain_quota != t.remain_quota { out.push("\"remain_quota\"") }
+    if f.unlimited_quota != t.unlimited_quota { out.push("\"unlimited_quota\"") }
+    if f.model_limits_enabled != t.model_limits_enabled { out.push("\"model_limits_enabled\"") }
+    if f.model_limits != t.model_limits { out.push("\"model_limits\"") }
+    if (f.allow_ips ?? t.allow_ips) != t.allow_ips { out.push("\"allow_ips\"") }
+    if f.grp != t.grp { out.push("\"group\"") }
+    jlist(out)
+}
+
+@derive(std.Json)
+priv struct AuditVerdict { success: bool = true, data: Option<AuditReply> = .None }
+
+@derive(std.Json)
+priv struct AuditReply { access_token: str = "", id: i64 = 0, user: Option<AuditPerson> = .None }
+
+@derive(std.Json)
+priv struct AuditPerson { id: i64 = 0, username: str = "", role: i64 = 0 }
+
+priv struct AuditLine {
+    user_id: i64, username: str, role: i64, category: str, action: str, content: str, op: str, admin: str = "", request: str = "",
+    login: str = "", method: str, route: str, status: i64, success: bool, ip: str, agent: str,
+}
+
+/// Notes a request that has been answered.
+pub fn Audit.end(move a: Audit, reply: http.Response, rid: str) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let text = std.text.from_utf8_lossy(reply.body.as_bytes())
+    let status = reply.status.to_i64()
+    if a.kind is .Entry {
+        let got = (std.json.decode<AuditVerdict>(text) ?? AuditVerdict {}).data ?? return
+        let who = got.user ?? return
+        if got.access_token.is_empty() { return }
+        note_entry(who.id, who.username, who.role, a.action, a.route, a.method, a.ip, a.agent, rid)?
+        return
+    }
+    let success = status < 400 && (std.json.decode<AuditVerdict>(text) ?? AuditSuccess.of(text)).success
+    if !success && a.kind is .Own { return }
+    let .Some(me) = a.user else { return }
+    let office = a.kind is .Office || a.kind is .Listed
+    if a.kind is .Office && (!success || a.action.is_empty()) {
+        a.action = "generic"
+        a.content = "${a.method} ${a.route}"
+        a.params = [("method", jstr(a.method)), ("route", jstr(a.route))]
+        a.kind = .Listed
+    }
+    if a.kind is .OwnTry { a.params.push(("success", "$success")) }
+    if a.kind is .Key && a.action == "token.create" && success {
+        let made: Option<i64> = sql"SELECT max(id) FROM tokens WHERE user_id = ${me.id}".scalar_opt<i64>() ?? .None
+        a.params.push(("id", "${made ?? 0}"))
+    }
+    if a.action == "user.create" {
+        let made: Option<i64> = sql"SELECT max(id) FROM users".scalar_opt<i64>() ?? .None
+        a.params.push(("target_user_id", "${made ?? 0}"))
+    }
+    if a.action == "channel.copy" {
+        let made: Option<i64> = sql"SELECT max(id) FROM channels".scalar_opt<i64>() ?? .None
+        a.content = "${a.content} (new ID: ${made ?? 0})"
+        a.params.push(("id", "${made ?? 0}"))
+    }
+    if !success { a.params = keep_plain(a.params) }
+    let pairs: Vec<str> = []
+    a.params.sort_by_key({ p => p.0.clone() })
+    for (name, value) in a.params { pairs.push("${jstr(name)}:$value") }
+    let op = "{\"action\":${jstr(a.action)}${if pairs.is_empty() { "" } else { ",\"params\":{${std.text.join(pairs, ",")}}" }}}"
+    let shows = a.kind is .Listed || a.kind is .OwnTry
+    put_line(AuditLine {
+        user_id: me.id, username: me.username.clone(), role: me.role, category: if office { "operation" } else { "security" },
+        action: a.action.clone(), content: a.content.clone(), op,
+        admin: if office { "{\"admin_id\":${me.id},\"admin_username\":${jstr(me.username)},\"admin_role\":${me.role},\"auth_method\":\"session\"}" } else { "" },
+        request: if shows { "{\"method\":${jstr(a.method)},\"route\":${jstr(a.route)},\"path\":${jstr(a.route)},\"status\":$status,\"success\":$success}" } else { "" },
+        method: a.method.clone(), route: a.route.clone(), status, success, ip: a.ip.clone(), agent: a.agent.clone(),
+    }, rid)?
+}
+
+/// The name's ending a copied channel is asked to get.
+priv fn req_suffix(req: http.Request) -> Option<str> {
+    let query = std.text.from_utf8_lossy(req.query())
+    if query.contains("suffix=") { .Some(query_value(query, "suffix")) } else { .None }
+}
+
+/// What a balance would have become means nothing once the change was refused.
+priv fn keep_plain(params: [(str, str)]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (name, value) in params { if name != "from" && name != "to" { out.push((name.clone(), value.clone())) } }
+    out
+}
+
+@derive(std.Json)
+priv struct AuditSuccess { success: bool = true }
+
+/// Replies whose `data` is no object.
+priv fn AuditSuccess.of(text: str) -> AuditVerdict {
+    AuditVerdict { success: (std.json.decode<AuditSuccess>(text) ?? AuditSuccess {}).success }
+}
+
+/// Someone signed in.
+pub fn note_entry(id: i64, name: str, role: i64, way: str, route: str, method: str, ip: str, agent: str, rid: str) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    put_line(AuditLine {
+        user_id: id, username: name.clone(), role, category: "login", action: "login", content: "Logged in successfully via $way",
+        op: "{\"action\":\"login\",\"params\":{\"method\":${jstr(way)}}}", login: way.clone(), method: method.clone(), route: route.clone(),
+        status: 200, success: true, ip: ip.clone(), agent: agent.clone(),
+    }, rid)?
+}
+
+/// Someone linked an account of a sign-in service.
+pub fn note_link(user: User, provider: str, success: bool, ip: str, agent: str, rid: str) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    put_line(AuditLine {
+        user_id: user.id, username: user.username.clone(), role: user.role, category: "security", action: "user.binding_bind", content: "Account binding",
+        op: "{\"action\":\"user.binding_bind\",\"params\":{\"provider\":${jstr(provider)},\"success\":$success}}", method: "GET", route: "/api/oauth/:provider",
+        request: "{\"method\":\"GET\",\"route\":\"/api/oauth/:provider\",\"path\":\"/api/oauth/:provider\",\"status\":200,\"success\":$success}",
+        status: 200, success, ip: ip.clone(), agent: agent.clone(),
+    }, rid)?
+}
+
+priv fn put_line(l: AuditLine, rid: str) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let _ = sql"INSERT INTO audit_logs(event_id, user_id, username, actor_role, created_at, category, action, token_ref, auth_method, ip, user_agent, method, route, status, success, request_id, content, op, admin_info, audit_info, login_method) VALUES(${new_request_id()}, ${l.user_id}, ${l.username}, ${l.role}, ${now_s()}, ${l.category}, ${l.action}, '', 'session', ${l.ip}, ${l.agent}, ${l.method}, ${l.route}, ${l.status}, ${l.success}, $rid, ${l.content}, ${l.op}, ${l.admin}, ${l.request}, ${l.login})".exec()?
+}
+
+@derive(sql.Row)
+priv struct AuditRow {
+    id: i64, event_id: str, user_id: i64, username: str, actor_role: i64, created_at: i64, category: str, action: str, token_ref: str,
+    auth_method: str, ip: str, user_agent: str, method: str, route: str, status: i64, success: bool, request_id: str, content: str,
+    op: str, admin_info: str, audit_info: str, login_method: str,
+}
+
+priv fn AuditRow.json(r: AuditRow, whole: bool) -> str {
+    let other: Vec<str> = []
+    if !r.op.is_empty() { other.push("\"op\":${r.op}") }
+    if whole && !r.admin_info.is_empty() { other.push("\"admin_info\":${r.admin_info}") }
+    if whole && !r.audit_info.is_empty() { other.push("\"audit_info\":${r.audit_info}") }
+    if !r.login_method.is_empty() { other.push("\"login_method\":${jstr(r.login_method)},\"user_agent\":${jstr(r.user_agent)}") }
+    let out = "{\"id\":${r.id},\"event_id\":${jstr(r.event_id)},\"user_id\":${r.user_id},\"username\":${jstr(r.username)},\"actor_role\":${r.actor_role},\"created_at\":${r.created_at},"
+    out.push("\"category\":${jstr(r.category)},\"action\":${jstr(r.action)},\"token_ref\":${jstr(r.token_ref)},\"auth_method\":${jstr(r.auth_method)},\"ip\":${jstr(r.ip)},")
+    out.push("\"user_agent\":${jstr(r.user_agent)},\"method\":${jstr(r.method)},\"route\":${jstr(r.route)},\"status\":${r.status},\"success\":${r.success},")
+    out.push("\"request_id\":${jstr(r.request_id)},\"content\":${jstr(r.content)},\"other\":{${std.text.join(other, ",")}}}")
+    out
+}
+
+/// `GET /api/audit`, and `/api/audit/self` for one's own lines. Only the root account sees what root accounts did.
+pub fn list_audit(query: str, me: User, own: bool) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let page = Page.of(query)
+    let category = query_value(query, "category")
+    let token = query_value(query, "token_ref")
+    let success = query_value(query, "success")
+    if !" login security operation access_token ".contains(" $category ") && !category.is_empty() { return refuse("Invalid parameters") }
+    if !success.is_empty() && success != "true" && success != "false" { return refuse("Invalid parameters") }
+    let parts: Vec<sql.Query> = []
+    if me.role < ROLE_ROOT { parts.push(sql"actor_role IN (1, 10)") }
+    if own { parts.push(sql"user_id = ${me.id}") }
+    let name = query_value(query, "username").trim().clone()
+    if !own && !name.is_empty() { parts.push(sql"username = $name") }
+    if !category.is_empty() { parts.push(sql"category = $category") }
+    if !token.is_empty() { parts.push(sql"token_ref = $token") }
+    let request = query_value(query, "request_id").trim().clone()
+    if !request.is_empty() { parts.push(sql"request_id = $request") }
+    let from = query_int(query, "start_timestamp", 0)
+    if from > 0 { parts.push(sql"created_at >= $from") }
+    let until = query_int(query, "end_timestamp", 0)
+    if until > 0 { parts.push(sql"created_at <= $until") }
+    if !success.is_empty() { parts.push(sql"success = ${success == "true"}") }
+    let filter = sql.where_all(parts)
+    let total = sql"SELECT count(*) FROM audit_logs $filter".scalar<i64>()?
+    let rows = sql"SELECT id, event_id, user_id, username, actor_role, created_at, category, action, token_ref, auth_method, ip, user_agent, method, route, status, success, request_id, content, op, admin_info, audit_info, login_method FROM audit_logs $filter ORDER BY created_at DESC, event_id DESC LIMIT ${page.size} OFFSET ${page.offset()}".query_as<AuditRow>()?
+    let items: Vec<str> = []
+    for r in rows { items.push(r.json(!own)) }
+    ok_data(page.json(total, items, ""))
+}
+
+test "routes in the audit log" {
+    assert route_name("/api/channel/12/status") == "/api/channel/:id/status"
+    assert route_name("/api/user/sessions/ab12/revoke") == "/api/user/sessions/:session_id/revoke"
+    assert route_name("/api/user/sessions/revoke-others") == "/api/user/sessions/revoke-others"
+    assert route_name("/api/user") == "/api/user"
+}

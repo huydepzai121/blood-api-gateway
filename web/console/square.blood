@@ -102,9 +102,9 @@ pub fn draw_text_page(s: State, mut v: web.View<Msg>) {
                         leaf(mut v, "h1", "text-3xl font-semibold tracking-tight", title)
                     }
                     v.div { v =>
-                        v.class("legal-text $LEGAL_PROSE")
+                        v.class(LEGAL_PROSE)
                         v.attr("translate", "no")
-                        draw_markdown(s.page_text, 0, mut v)
+                        draw_rich(s.page_text, false, mut v)
                     }
                 }
             }
@@ -231,12 +231,12 @@ priv fn public_header(s: State, mut v: web.View<Msg>) {
                         v.attr("aria-label", "Notifications")
                         v.on_click(.OpenMenu(.Bell))
                         icon(mut v, "bell", "24", "size-[1.2rem]")
-                        if !s.news().is_empty() && s.news() != s.seen {
+                        if s.unread() > 0 {
                             v.span { v =>
                                 v.class(BELL_COUNT)
                                 v.attr("data-slot", "badge")
                                 v.attr("data-variant", "destructive")
-                                v.text("${s.site.announcements.len() + if s.notice.trim().is_empty() { 0 } else { 1 }}")
+                                v.text(if s.unread() > 99 { "99+" } else { "${s.unread()}" })
                             }
                         }
                     }
@@ -872,7 +872,7 @@ priv fn card_price(s: State, o: Offer, kind: u32, label: str, mut v: web.View<Ms
     box(mut v, "flex min-w-0 flex-col gap-1") { v =>
         leaf(mut v, "span", "text-muted-foreground text-xs", label)
         span(mut v, "font-mono text-sm font-semibold tabular-nums") { v =>
-            v.text("$$${s.price_shown(o, kind)}")
+            v.text("${s.price_shown(o, kind)}")
             leaf(mut v, "span", "text-muted-foreground text-xs font-normal", " / ${s.unit()}")
         }
     }
@@ -967,7 +967,7 @@ priv fn square_card(s: State, at: u64, mut v: web.View<Msg>) {
                     } else {
                         box(mut v, "col-span-full flex min-w-0 flex-col gap-1") { v =>
                             span(mut v, "font-mono text-sm font-semibold tabular-nums") { v =>
-                                v.text("$$${s.price_shown(o, 3)}")
+                                v.text("${s.price_shown(o, 3)}")
                                 span(mut v, "text-muted-foreground text-xs font-normal") { v =>
                                     v.text(" / ")
                                     v.text("request")
@@ -1203,7 +1203,7 @@ priv fn square_row(s: State, at: u64, mut v: web.View<Msg>) {
                         row_price(s, o, 3, "Per-request", mut v)
                     }
                 }
-                leaf(mut v, "span", "text-muted-foreground block text-xs font-normal break-words whitespace-normal sm:truncate", if o.by_token() { "USD / ${s.unit()} tokens" } else { "USD / request" })
+                leaf(mut v, "span", "text-muted-foreground block text-xs font-normal break-words whitespace-normal sm:truncate", if o.by_token() { "${s.price_coin()} / ${s.unit()} ${s.tr("tokens")}" } else { "${s.price_coin()} / ${s.tr("request")}" })
             }
         }
         v.td { v =>
@@ -1211,7 +1211,7 @@ priv fn square_row(s: State, at: u64, mut v: web.View<Msg>) {
             v.attr("data-slot", "table-cell")
             if o.by_token() && o.cache_ratio is .Some(_) {
                 box(mut v, "max-w-full min-w-0") { v =>
-                    leaf(mut v, "span", "font-mono text-sm tabular-nums", "$$${s.price_shown(o, 2)}")
+                    leaf(mut v, "span", "font-mono text-sm tabular-nums", "${s.price_shown(o, 2)}")
                     leaf(mut v, "div", "text-muted-foreground/50 text-[10px]", "/ ${s.unit()}")
                 }
             } else {
@@ -1424,7 +1424,7 @@ priv fn base_box(s: State, o: Offer, kind: u32, label: str, mut v: web.View<Msg>
     box(mut v, "bg-muted/20 rounded-lg border p-3") { v =>
         leaf(mut v, "div", "text-muted-foreground text-xs", label)
         box(mut v, "text-foreground mt-1 font-mono text-base font-semibold tabular-nums") { v =>
-            v.text("$$${s.price_at(o, kind, 1.0)}")
+            v.text("${s.price_at(o, kind, 1.0)}")
             unit_note(s, mut v)
         }
     }
@@ -1453,15 +1453,14 @@ priv fn model_overview(s: State, o: Offer, mut v: web.View<Msg>) {
                         base_box(s, o, 0, "Input", mut v)
                         base_box(s, o, 1, "Output", mut v)
                     }
-                    if o.cache_ratio is .Some(_) {
+                    if o.cache_ratio is .Some(_) || o.create_cache_ratio is .Some(_) {
                         box(mut v, "bg-muted/20 mt-3 rounded-lg border px-3 py-2.5") { v =>
                             box(mut v, "space-y-1.5") { v =>
-                                box(mut v, "flex items-baseline justify-between gap-4") { v =>
-                                    leaf(mut v, "span", "text-muted-foreground/70 text-sm", "Cached input")
-                                    span(mut v, "text-muted-foreground font-mono text-sm tabular-nums") { v =>
-                                        v.text("$$${s.price_at(o, 2, 1.0)}")
-                                        unit_note(s, mut v)
-                                    }
+                                if o.cache_ratio is .Some(_) {
+                                    cache_line(s, o, 2, "Cached input", mut v)
+                                }
+                                if o.create_cache_ratio is .Some(_) {
+                                    cache_line(s, o, 4, "Cache write", mut v)
                                 }
                             }
                         }
@@ -1469,7 +1468,7 @@ priv fn model_overview(s: State, o: Offer, mut v: web.View<Msg>) {
                 } else {
                     box(mut v, "flex items-baseline justify-between") { v =>
                         leaf(mut v, "span", "text-muted-foreground text-sm", "Per request")
-                        leaf(mut v, "span", "text-foreground font-mono text-sm font-semibold tabular-nums", "$$${s.price_at(o, 3, 1.0)}")
+                        leaf(mut v, "span", "text-foreground font-mono text-sm font-semibold tabular-nums", "${s.price_at(o, 3, 1.0)}")
                     }
                 }
             }
@@ -1519,6 +1518,16 @@ priv fn num_cell(class: str, text: str, mut v: web.View<Msg>) {
     }
 }
 
+priv fn cache_line(s: State, o: Offer, kind: u32, label: str, mut v: web.View<Msg>) {
+    box(mut v, "flex items-baseline justify-between gap-4") { v =>
+        leaf(mut v, "span", "text-muted-foreground/70 text-sm", label)
+        span(mut v, "text-muted-foreground font-mono text-sm tabular-nums") { v =>
+            v.text("${s.price_at(o, kind, 1.0)}")
+            unit_note(s, mut v)
+        }
+    }
+}
+
 priv fn group_prices(s: State, o: Offer, mut v: web.View<Msg>) {
     let q = s.square
     let chain: Vec<str> = []
@@ -1527,7 +1536,13 @@ priv fn group_prices(s: State, o: Offer, mut v: web.View<Msg>) {
             chain.push(g.clone())
         }
     }
-    let kinds: Vec<u32> = if !o.by_token() { [3u32] } else if o.cache_ratio is .Some(_) { [0u32, 1u32, 2u32] } else { [0u32, 1u32] }
+    let kinds: Vec<u32> = if o.by_token() { [0u32, 1u32] } else { [3u32] }
+    if o.by_token() && o.cache_ratio is .Some(_) {
+        kinds.push(2u32)
+    }
+    if o.by_token() && o.create_cache_ratio is .Some(_) {
+        kinds.push(4u32)
+    }
     v.section { v =>
         leaf(mut v, "h2", TITLE_SMALL, "Pricing by Group")
         if !chain.is_empty() {
@@ -1568,7 +1583,7 @@ priv fn group_prices(s: State, o: Offer, mut v: web.View<Msg>) {
                                 v.th { v =>
                                     v.class(PLAIN_TH_END)
                                     v.attr("data-slot", "table-head")
-                                    v.text(match k { 0 => "Input", 1 => "Output", 2 => "Cache", _ => "Price" })
+                                    v.text(match k { 0 => "Input", 1 => "Output", 2 => "Cache", 4 => "Cache Write", _ => "Price" })
                                 }
                             }
                         }
@@ -1587,7 +1602,7 @@ priv fn group_prices(s: State, o: Offer, mut v: web.View<Msg>) {
                                 }
                                 num_cell(PLAIN_TD_DIM, "${trim_decimal(q.ratio(g), 4)}x", mut v)
                                 for k in kinds {
-                                    num_cell(PLAIN_TD_END, "$$${s.price_at(o, k, q.ratio(g))}", mut v)
+                                    num_cell(PLAIN_TD_END, "${s.price_at(o, k, q.ratio(g))}", mut v)
                                 }
                             }
                         }

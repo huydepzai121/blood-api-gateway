@@ -4,7 +4,20 @@
 namespace server
 
 @derive(Copy)
-pub struct Usage { pub prompt: u64 = 0, pub completion: u64 = 0, pub cached: u64 = 0 }
+pub struct Usage {
+    /// All input, the cached and the written part included.
+    pub prompt: u64 = 0,
+    pub completion: u64 = 0,
+    /// Input read from the cache.
+    pub cached: u64 = 0,
+    /// Input written to the cache, and the part of it kept for an hour (Claude) or twelve (OpenAI).
+    pub written: u64 = 0,
+    pub written_long: u64 = 0,
+}
+
+/// What writing to the cache costs, relative to input, and how much more a long stay there costs.
+pub const CACHE_WRITE: f64 = 1.25
+pub const LONG_WRITE: f64 = 1.6
 
 @derive(Copy)
 pub struct Price {
@@ -13,6 +26,7 @@ pub struct Price {
     pub model: f64,
     pub completion: f64,
     pub cache: f64,
+    pub write: f64,
 }
 
 priv fn lookup(table: str, name: str) -> Option<f64> {
@@ -40,6 +54,7 @@ pub fn price_of(model: str) -> Option<Price> {
         model: ratio ?? 0.0,
         completion: completion_ratio(name),
         cache: lookup("\n$CACHE_RATIOS", name) ?? 1.0,
+        write: CACHE_WRITE,
     })
 }
 
@@ -85,7 +100,10 @@ pub fn quota_for(p: Price, u: Usage) -> i64 {
     if p.per_call >= 0.0 { return (p.per_call * QUOTA_PER_UNIT.to_f64() + 0.5).to_i64() }
     if u.prompt + u.completion == 0 { return 0 }
     let cached = std.num.min(u.cached, u.prompt)
-    let input = (u.prompt - cached).to_f64() + cached.to_f64() * p.cache
+    // An upstream may count the same tokens as read and as written, so the rest never goes below none.
+    let long = std.num.min(u.written_long, u.written)
+    let fresh = if u.prompt > cached + u.written { u.prompt - cached - u.written } else { 0 }
+    let input = fresh.to_f64() + cached.to_f64() * p.cache + ((u.written - long).to_f64() + long.to_f64() * LONG_WRITE) * p.write
     let cost = (input + u.completion.to_f64() * p.completion) * p.model
     if p.model == 0.0 { return 0 }
     std.num.max((cost + 0.5).to_i64(), 1)
@@ -105,4 +123,11 @@ test "cached input is cheaper and never exceeds the input" {
     assert quota_for(p, Usage { prompt: 1000, cached: 1000 }) == 625
     assert quota_for(p, Usage { prompt: 1000, cached: 5000 }) == 625
     assert quota_for(p, Usage {}) == 0
+}
+
+test "writing to the cache costs more, and more still for a long stay" {
+    let p = Price { per_call: -1.0, model: 1.0, completion: 5.0, cache: 0.1, write: CACHE_WRITE }
+    assert quota_for(p, Usage { prompt: 1000, written: 1000 }) == 1250
+    assert quota_for(p, Usage { prompt: 1000, written: 1000, written_long: 1000 }) == 2000
+    assert quota_for(p, Usage { prompt: 1000, cached: 600, written: 200 }) == 510
 }

@@ -11,10 +11,21 @@ pub const RANK_PERIODS: [(str, str); 4] = [("today", "Today"), ("week", "Week"),
 pub enum Route {
     Rankings
     Home
+    /// A chat preset, by its place in the list of presets.
+    Chat(u32)
+    /// Goes on to the first preset that is a web page.
+    ChatJump
     Playground
     Setup
     SignIn
     SignUp
+    Forgot
+    /// Asks for a code after the password.
+    Otp
+    /// Sets a new password with the link from an e-mail.
+    Reset
+    /// Where a sign-in service of `SERVICES` sends people back to.
+    Callback(u32)
     Overview
     Dash
     DashUsers
@@ -26,7 +37,10 @@ pub enum Route {
     Channels
     Keys
     Logs
+    Audit
+    System
     Users
+    Plans
     Codes
     Wallet
     Profile
@@ -51,9 +65,25 @@ pub enum Auth {
 }
 
 /// The one open menu. Row menus carry the row's id.
+/// What an API key is fetched for.
+@derive(Copy, Eq, Show)
+pub enum KeyUse {
+    Copy
+    Info
+    Astr
+    CcSwitch
+    /// A preset picked in the menu of a key.
+    Preset(u32)
+    /// A preset picked in the sidebar.
+    Side(u32)
+    /// The page of a preset.
+    Page
+}
+
 @derive(Copy, Eq, Show)
 pub enum Menu {
     None
+    Addresses
     ChatAttach
     ChatKnobs
     ChatModels
@@ -69,11 +99,31 @@ pub enum Menu {
     SquareHead
     PageSize
     KeyRow(i64)
+    /// The chat presets, below the sidebar's Chat button while the sidebar is narrow.
+    SideChat
+    /// The models offered for a line of the CC Switch dialog.
+    CcModel(u64)
     KeyStatus
+    /// In the form of a key: its group, and one more group for its own auto order.
+    KeyGroup
+    KeyAuto
     ChannelRow(i64)
     ChannelStatus
     ChannelSort
+    ChannelKind
+    ChannelGroup
+    ChannelMore
+    TestEnd
+    TestSize
     LogType
+    AuditResult
+    AuditCategory
+    /// How to name a server, by its place in the list.
+    NodeHint(u64)
+    /// The time range and the columns of a log page.
+    Dates
+    ExportDates
+    Columns
     UserRow(i64)
     UserStatus
     UserRole
@@ -84,6 +134,20 @@ pub enum Menu {
     FormGroup
     CodeRow(i64)
     CodeStatus
+    PlanSort(u32)
+    /// Choices in the form of a plan.
+    /// The menus of the Group Pricing page.
+    Group(GroupMenu)
+    PlanUp
+    PlanDown
+    PlanUnit
+    PlanCycle
+    /// The plan to give, and the menu of one subscription, in a person's drawer.
+    SubPlan
+    SubRow(i64)
+    /// In the wallet: what pays first, and the way to pay for a plan.
+    PayFirst
+    BuyWay
     DashStep
     PrefRange
     PrefStep
@@ -105,6 +169,7 @@ pub enum Menu {
 @derive(Copy, Eq, Show)
 pub enum Sheet {
     None
+    Look
     /// Key being edited, or 0 for a new one.
     Key(i64)
     PickProvider
@@ -114,10 +179,17 @@ pub enum Sheet {
     User(i64)
     /// Redemption code being edited, or 0 for new ones.
     Code(i64)
+    /// Plan being edited, or 0 for a new one.
+    Plan(i64)
+    /// The subscriptions of a person.
+    Subs(i64)
     /// The model in `State.model_form`.
     Model
     /// Vendor being edited, or 0 for a new one.
     Vendor(i64)
+    /// On the Group Pricing page: all about the group `GroupDesk.detail`, and the guide.
+    GroupDetail
+    GroupGuide
     SquareFilters
     /// The model named in `Square.open`.
     SquareModel
@@ -126,13 +198,32 @@ pub enum Sheet {
 @derive(Copy, Eq, Show)
 pub enum Dialog {
     None
+    /// The search over all pages.
+    Hunt
+    CcSwitch
     ClearChat
     LeaveEdit
     DeleteKey(i64)
     DeleteChannel(i64)
+    /// Removes every channel that is switched off.
+    DropOff
+    FixChannels
+    /// Tools about the channel in `ChannelDesk.of`.
+    Balance
+    CopyChannel
+    PickModels
+    TestModels
     DeleteUser(i64)
     DeleteCode(i64)
     ClearCodes
+    /// Offers a plan or takes it back, and gives everyone on it their quota back.
+    SwitchPlan(i64)
+    ResetPlan(i64)
+    /// Gives one person back the quota of this plan.
+    ResetSubs(i64)
+    EndSub(i64)
+    DropSub(i64)
+    BuyPlan(i64)
     AdjustQuota(i64)
     /// Asks for the password before the change in `State.proof`.
     Verify
@@ -144,8 +235,30 @@ pub enum Dialog {
     DashPrefs
     DeleteModel(i64)
     DeleteVendor(i64)
+    /// On the Group Pricing page: special ratios for one more group, and one special ratio.
+    RateSet
+    Rate
     CleanLogs
+    CleanTasks
+    DropNode(u64)
+    DropNodes
+    /// An entry of the audit log by its place on the page, and its filters on a phone.
+    AuditEntry(u64)
+    AuditFilters
+    LogDetails(u64)
+    /// An announcement on the overview, by its place.
+    News(u64)
+    ExportLogs
     PayConfirm
+    BindEmail
+    /// The identity check passed; the next click opens the service in a new window.
+    BindGo
+    /// The three pages of setting up two-step sign-in.
+    HumanCheck
+    StepSetup
+    StepCodes
+    StepOff
+    ResetStep(i64)
     /// Moves invitation rewards into the balance.
     Transfer
     Orders
@@ -179,8 +292,14 @@ pub fn Wallet.count(w: Wallet) -> i64 { std.num.parse_i64(w.amount.trim()) ?? 0 
 pub fn Wallet.least(w: Wallet, i: u64) -> i64 {
     if i >= w.info.pay_methods.len() { return w.info.min_topup }
     let own = w.info.pay_methods[i].get_cloned_str("min_topup") ?? ""
-    std.num.max(w.info.min_topup, std.num.parse_i64(own.trim()) ?? 0)
+    std.num.max(if w.by_card(i) { w.info.stripe_min_topup } else { w.info.min_topup }, std.num.parse_i64(own.trim()) ?? 0)
 }
+
+/// Whether way `i` is Stripe, which has its own price and its own calls.
+pub fn Wallet.by_card(w: Wallet, i: u64) -> bool { i < w.info.pay_methods.len() && w.way_part(i, "type") == "stripe" }
+
+/// Whether balance can be bought here at all.
+pub fn Wallet.sells(w: Wallet) -> bool { w.info.enable_online_topup || w.info.enable_stripe_topup }
 
 pub fn Wallet.way_part(w: Wallet, i: u64, name: str) -> str {
     if i >= w.info.pay_methods.len() { return "" }
@@ -218,12 +337,24 @@ pub enum Proof {
     DeleteUser(i64)
     SaveUser(i64)
     AddAdmin
+    /// Binds the address in `State.binding`.
+    BindEmail
+    /// Links an account of a service of `SERVICES`.
+    Bind(u32)
+    /// Finishes signing in.
+    Enter
+    /// Sets two-step sign-in up, makes new backup codes, and switches it off.
+    StepOn
+    StepCodes
+    StepOff
+    /// Switches it off for somebody else.
+    ResetStep(i64)
 }
 
 /// The account a change is about, or 0.
 pub fn Proof.user(p: Proof) -> i64 {
     match p {
-        .Manage(id, _) | .DeleteUser(id) | .SaveUser(id) => id,
+        .Manage(id, _) | .DeleteUser(id) | .SaveUser(id) | .ResetStep(id) => id,
         _ => 0,
     }
 }
@@ -231,6 +362,21 @@ pub fn Proof.user(p: Proof) -> i64 {
 /// Every text input, so one message handles typing anywhere.
 @derive(Copy, Eq, Show)
 pub enum Field {
+    NoticeEmail
+    NoticeWebhook
+    NoticeSecret
+    NoticeBark
+    NoticeGotify
+    NoticeToken
+    NoticePriority
+    NoticeLine
+    Email
+    MailCode
+    BindEmail
+    BindNew
+    BindOld
+    CcName
+    CcModel(u64)
     ChatDraft
     SquareWord
     ChatWord
@@ -244,6 +390,8 @@ pub enum Field {
     KeyQuota
     KeyCount
     KeyModels
+    KeyGroupWord
+    HuntWord
     KeyIps
     ChannelName
     ChannelOrg
@@ -261,23 +409,47 @@ pub enum Field {
     FilterKeyText
     FilterChannel
     FilterChannelModel
+    CopySuffix
+    PickWord
+    TestWord
     LogModel
     LogGroup
     LogToken
     LogUser
     LogChannel
     LogRequest
+    AuditToken
+    TaskKind
+    TaskStatus
+    CleanDay
+    CleanTime
+    DatesFrom
+    DatesUntil
+    AuditRequest
+    AuditUser
     FilterUser
     UserName
     UserShown
     UserPassword
     UserRemark
     ProofPassword
+    StepCode
     QuotaAmount
     FilterCode
     CodeName
     CodeQuota
     CodeCount
+    PlanTitle
+    PlanSubtitle
+    PlanPrice
+    PlanQuota
+    PlanLimit
+    PlanOrder
+    PlanLength
+    PlanSeconds
+    PlanCycleSeconds
+    PlanStripe
+    PlanCreem
     RedeemCode
     TopupAmount
     TransferAmount
@@ -297,6 +469,7 @@ pub enum Field {
     PriceInput
     PriceOutput
     PriceCache
+    PriceWrite
     PriceCall
     FilterVendor
     VendorName
@@ -304,6 +477,7 @@ pub enum Field {
     VendorIcon
     Option(u64)
     OptionCell(u64, u64)
+    Group(GroupField)
 }
 
 @derive(Copy, Eq, Show)
@@ -347,6 +521,17 @@ pub enum Msg {
     KeepCode(CodeRef)
     Go(Route)
     Unavailable
+    /// A part of the look (`D_…`) and the choice, or the usual one again. `UndressAll` puts everything back.
+    Dress(u32, u32)
+    Undress(u32)
+    UndressAll
+    /// Folds the sidebar to icons (0) or away (1), or out (2).
+    Fold(u32)
+    /// A line of the search: the pointer is on it, or it was chosen.
+    HuntOpen
+    CopyAddress(u32)
+    HuntAt(u64)
+    HuntGo(u64)
     /// Shows this example on the home page and stops the round.
     ShowDemo(u32)
     /// Another period of the rankings, by its place in `RANK_PERIODS`.
@@ -356,6 +541,14 @@ pub enum Msg {
     RankModel(RankSpot)
     ToggleSidebar
     TogglePublicNav
+    ToggleSideChat
+    ToggleKeyChat
+    /// Opens a preset of the sidebar in its program.
+    SideChat(u32)
+    KeyFor(i64, KeyUse)
+    CcApp(u32)
+    CcModel(u64, u64)
+    CcOpen
     /// Place of the theme in `THEMES`.
     UseTheme(u64)
     SquareClearWord
@@ -385,8 +578,38 @@ pub enum Msg {
     CloseToast
     Type(Field)
     ShowPassword
+    CheckIn
+    CheckinFold
+    /// A group of `SIDE_GROUPS`, or an entry of `SIDE_ITEMS`.
+    SideGroup(u64)
+    SideEntry(u64)
+    SideReset
+    SideSave
+    CheckinMonth(i64)
     SubmitSignIn
     SubmitSignUp
+    SendCode
+    SubmitForgot
+    SubmitReset
+    CopyNewPassword
+    /// Signs in with a service of `SERVICES`.
+    UseService(u32)
+    OpenBindEmail
+    /// Starts binding the typed address, or finishes with the typed codes.
+    SubmitBindEmail
+    ResendBindCodes
+    RestartBindEmail
+    /// Opens the service that was asked for in a new window.
+    BindGo
+    OptionTab(u32)
+    Groups(GroupStep)
+    /// A step in the auto order of the settings, or with `true` in that of the key in the form.
+    Order(bool, Shift)
+    KeyGroup(u64)
+    KeyOwnOrder
+    KeyCross
+    /// Copies the callback address (true) or the address of this site.
+    CopyGuide(bool)
     SignOut
     SetupNext
     SetupBack
@@ -422,6 +645,24 @@ pub enum Msg {
     CloseDialog
     ConfirmDelete
     LogMine(bool)
+    AuditMine(bool)
+    NodesReload
+    TasksReload
+    TasksReset
+    AuditExpand
+    AuditSearch
+    AuditReset
+    PickAuditResult(u64)
+    PickAuditCategory(u64)
+    /// Copies part of the open entry: the client, route, request id or key, then the lines of its story.
+    AuditCopy(u64)
+    OpenExport
+    ExportNow
+    DatesGo
+    /// One of `DATE_PRESETS`.
+    DatesPreset(u64)
+    /// Shows or hides a column by its place in `State.column_names`.
+    FlipColumn(u64)
     PickLogType(i64)
     LogExpand
     LogSearch
@@ -437,6 +678,11 @@ pub enum Msg {
     SaveUser
     AskProof(Proof)
     SubmitProof
+    StepPage(u32)
+    StepSure
+    SubmitStep
+    CopySecret
+    CopyBackup
     OpenQuota(i64)
     QuotaMode(u32)
     SubmitQuota
@@ -446,6 +692,16 @@ pub enum Msg {
     /// Days until new codes run out, or 0 for never.
     CodeExpiry(i64)
     SaveCode
+    SortPlans(u32, bool)
+    /// A line of the open choice menu about plans.
+    PlanPick(u64)
+    /// A switch: 0 offered, 1 can be bought with balance, 2 balance pays on, 3 the next refill moves too.
+    PlanFlip(u32)
+    SavePlan
+    GrantPlan
+    SubsReload
+    /// Buys the open plan: 0 with balance, 1 by card, 2 on the shop page.
+    BuyPlan(u32)
     Redeem
     TopupPreset(i64)
     /// Opens the confirmation for this way to pay.
@@ -502,11 +758,14 @@ pub enum Msg {
     PriceByCall(bool)
     PriceOutputOn
     PriceCacheOn
+    PriceWriteOn
     SavePrice
     ResetPrice
     VendorModels(i64)
     SaveVendor
     TestChannel(i64)
+    Desk(Tool)
+    Notice(NoticeStep)
     ToggleOption(u64)
     /// Line and place of the choice.
     PickOption(u64, u64)
@@ -519,6 +778,7 @@ pub enum Msg {
     SaveSettings
     ToggleGroup(u32)
     CleanDays(i64)
+    AskCleanLogs
     AgreeTerms
     ConfirmTerms
     BellTab(u32)
@@ -553,6 +813,12 @@ pub struct KeyForm {
     pub models: str = ""
     pub ips: str = ""
     pub group: str = ""
+    /// For the group "auto": whether the key has its own order, and that order.
+    pub own_order: bool = false
+    pub order: Vec<str> = []
+    pub order_error: str = ""
+    /// Whether a request goes on to the next group when one fails.
+    pub cross: bool = false
     pub unlimited: bool = true
     pub advanced: bool = false
     pub expiry: Expiry = .Never
@@ -678,6 +944,8 @@ pub struct PriceForm {
     pub output_on: bool = false
     pub cache: str = ""
     pub cache_on: bool = false
+    pub write: str = ""
+    pub write_on: bool = false
     pub problem: str = ""
 }
 
@@ -695,6 +963,8 @@ pub struct LogFilter {
     pub expanded: bool = false
     pub from: i64 = 0
     pub until: i64 = 0
+    /// The range was chosen, so searching again leaves it as it is.
+    pub chosen: bool = false
 }
 
 pub struct Toast {
@@ -702,9 +972,104 @@ pub struct Toast {
     pub id: u32 = 0
     pub ok: bool = true
     pub text: str = ""
+    /// A second line.
+    pub more: str = ""
+    /// Work is going on; it stays until the next toast.
+    pub going: bool = false
 }
 
+/// Sign-in services: the name in addresses, and the name people know.
+pub const SERVICES: [(str, str); 4] = [("github", "GitHub"), ("discord", "Discord"), ("oidc", "OIDC"), ("linuxdo", "LinuxDO")]
+
+/// The pages before signing in, beyond a name and a password.
+pub struct Door {
+    pub email: str = ""
+    pub code: str = ""
+    /// Seconds until another e-mail may be asked for, or the reset sent again.
+    pub wait: i64 = 0
+    pub sending: bool = false
+    /// What the address of the page brought: the token of a reset link, or the answer of a service.
+    pub token: str = ""
+    pub answer: str = ""
+    /// The page is a window that another page opened to link an account.
+    pub linking: bool = false
+    /// Names the sign-in that waits for a code.
+    pub flow: str = ""
+    pub new_password: str = ""
+    /// The service being opened, or 99.
+    pub leaving: u32 = 99
+}
+
+/// Binding an address, or an account of a service.
+pub struct Binding {
+    pub email: str = ""
+    pub new_code: str = ""
+    pub old_code: str = ""
+    pub flow: MailFlow = MailFlow {}
+    /// Seconds until the codes can be sent again, and until they stop working.
+    pub wait: i64 = 0
+    pub life: i64 = 0
+    pub ended: bool = false
+    /// Which box `problem` belongs to: 0 address, 1 new code, 2 old code.
+    pub part: u32 = 0
+    pub problem: str = ""
+    pub service: u32 = 0
+    pub state: str = ""
+}
+
+/// The proof from Turnstile that a person is here. Each token works once; a new `round` draws the box again.
+pub struct Guard {
+    pub token: str = ""
+    pub round: u32 = 0
+}
+
+/// The check-in calendar.
+pub struct Checkin {
+    pub ready: bool = false
+    /// Months since year 0.
+    pub month: i64 = 0
+    pub now: CheckinStats = CheckinStats {}
+    pub shut: bool = false
+    /// The first answer has decided whether the calendar starts open.
+    pub opened: bool = false
+    pub busy: bool = false
+}
+
+/// Two-step sign-in of the person signed in, and the form that sets it up.
+pub struct TwoStep {
+    pub ready: bool = false
+    pub now: StepStatus = StepStatus {}
+    pub setup: StepSetup = StepSetup {}
+    /// 0 the code to scan, 1 backup codes, 2 the first code.
+    pub page: u32 = 0
+    pub code: str = ""
+    pub problem: str = ""
+    pub sure: bool = false
+}
+
+/// How the person can prove who they are.
+@derive(Copy, Eq, Show)
+pub enum Way { Asking, Password, Code, Shut }
+
 pub struct State {
+    pub two: TwoStep = TwoStep {}
+    pub guard: Guard = Guard {}
+    pub checkin: Checkin = Checkin {}
+    /// The "Settings" card of the profile.
+    pub wishes: NoticeForm = NoticeForm {}
+    /// Menu entries this person hides, and the form that changes them.
+    pub side_off: Vec<str> = []
+    pub side_form: Vec<str> = []
+    pub way: Way = .Asking
+    /// Why the check failed, or why it can't be done.
+    pub proof_problem: str = ""
+    pub door: Door = Door {}
+    pub binding: Binding = Binding {}
+    /// The one-second timer runs.
+    pub ticking: bool = false
+    /// The open tab of the settings for sign-in services.
+    pub option_tab: u32 = 0
+    pub gp: GroupDesk = GroupDesk {}
     /// Interface language, and its texts by their English wording (empty for English).
     pub lang: str = "en"
     pub texts: Map<str, str> = Map.new()
@@ -713,6 +1078,12 @@ pub struct State {
     /// One of `THEMES`, and whether the device prefers dark.
     pub theme: str = "system"
     pub device_dark: bool = false
+    /// The choice of every part of the look, places in `dress_values`.
+    pub dress: [u32; 8] = DRESS_USUAL
+    /// The browser knows whether the sidebar was folded, so the site's own wish does not count.
+    pub fold_kept: bool = false
+    pub hunt_word: str = ""
+    pub hunt_at: u64 = 0
     pub route: Route = .SignIn
     pub auth: Auth = .Checking
     pub token: str = ""
@@ -753,6 +1124,7 @@ pub struct State {
     pub key_text: str = ""
     pub key_status: i64 = 0
     pub key_form: KeyForm = KeyForm {}
+    pub key_groups: KeyGroups = KeyGroups {}
     /// Key just copied, shown with a tick.
     pub copied: i64 = 0
 
@@ -761,6 +1133,7 @@ pub struct State {
     pub channel_model: str = ""
     pub channel_status: i64 = 0
     pub channel_table: bool = false
+    pub desk: ChannelDesk = ChannelDesk {}
     pub sort: u32 = 0
     pub sort_up: bool = false
     pub channel_form: ChannelForm = ChannelForm {}
@@ -773,6 +1146,16 @@ pub struct State {
     pub stat: LogStat = LogStat {}
     pub log: LogFilter = LogFilter {}
     pub hide_names: bool = false
+    pub audit: AuditBook = AuditBook {}
+    pub sys: SystemPage = SystemPage {}
+    /// The time range being typed, as the date fields write it.
+    pub dates_from: str = ""
+    pub dates_until: str = ""
+    /// The range of the logs to export.
+    pub export_from: i64 = 0
+    pub export_until: i64 = 0
+    /// Hidden columns such as `log.Token`.
+    pub columns_off: Vec<str> = usual_columns_off()
 
     pub users: Vec<UserRow> = []
     pub groups: Vec<str> = ["default"]
@@ -795,6 +1178,7 @@ pub struct State {
     pub code_word: str = ""
     pub code_status: i64 = 0
     pub code_form: CodeForm = CodeForm {}
+    pub plans: PlanDesk = PlanDesk {}
 
     /// Usage rows of the open dashboard page, oldest first, and the time they cover.
     pub usage: Vec<UsageRow> = []
@@ -828,6 +1212,8 @@ pub struct State {
     pub notice: str = ""
     /// The notices this browser has shown already.
     pub seen: str = ""
+    /// The announcements already read, one a line.
+    pub seen_news: str = ""
     pub bell_tab: u32 = 0
     pub open_faq: i64 = -1
     /// Lines of the open settings page, with the text of each as edited and as stored.
@@ -837,7 +1223,9 @@ pub struct State {
     /// Cells of the page's list, line by line.
     pub option_rows: Vec<Vec<str>> = []
     pub open_groups: Vec<u32> = []
-    pub clean_days: i64 = 30
+    /// Usage logs from before this moment are to be removed; the running or last cleanup.
+    pub clean_at: i64 = 0
+    pub clean_task: Option<TaskRow> = .None
     pub agree: bool = false
 
     /// `https://host` of this page, for links to it.
@@ -859,6 +1247,18 @@ pub struct State {
     pub rank_period: u32 = 1
     pub ranks: Ranks = Ranks {}
     pub rank_ready: bool = false
+    /// The chat presets of the sidebar are folded out.
+    pub side_chat: bool = false
+    /// The chat presets beside the open menu of a key are shown.
+    pub key_chat: bool = false
+    /// The preset waiting for a key, or 9999.
+    pub chat_wait: u32 = 9999
+    /// The address of the open chat page once it is known, or why there is none.
+    pub chat_src: str = ""
+    pub chat_why: str = ""
+    pub cc: CcSwitch = CcSwitch {}
+    /// Models a key can use, for the CC Switch and AstrLink links.
+    pub link_models: Vec<str> = []
     pub demo: u32 = 0
     pub demo_fading: bool = false
     pub demo_step: u32 = 0
@@ -875,21 +1275,35 @@ pub struct State {
     pub password_part: u32 = 0
 }
 
+/// Whether the box of the identity check is filled in.
+pub fn State.can_prove(s: State) -> bool {
+    match s.way {
+        .Password => !s.proof_password.is_empty(),
+        .Code => s.proof_password.trim().len() >= 6,
+        _ => false,
+    }
+}
+
 pub fn State.open(init_state: str) -> State {
     let form = web.form_parse(init_state)
     let route = route_of(form.get("path") ?? "/")
     let narrow = form.get("narrow") is .Some(_)
     let square = Square { open: model_in(form.get("path") ?? "/"), word: (form.get("search") ?? "").clone() }
     if form.get("vendor") is .Some(name) { square.pick[BY_MAKER] = name.clone() }
+    let answer = ""
+    for name in ["code", "state", "error", "error_description"] {
+        if form.get(name) is .Some(text) { answer.push("${if answer.is_empty() { "" } else { "&" }}$name=${web.percent_encode(text)}") }
+    }
+    let door = Door { email: if route == Route.Reset { (form.get("email") ?? "").clone() } else { "" }, token: (form.get("token") ?? "").clone(), answer, linking: form.get("linking") is .Some(_) }
     let rank_period: u32 = 1
     for i in 0..RANK_PERIODS.len() { if RANK_PERIODS[i].0 == (form.get("period") ?? "") { rank_period = i.to_u32() } }
-    State { route, square, paging: first_page(route, narrow), narrow, origin: (form.get("origin") ?? "").clone(), came_by: (form.get("aff") ?? "").clone(), lang: known_lang(form.get("lang") ?? "en"), rank_period, demo_still: form.get("still") is .Some(_) }
+    State { route, door, square, paging: first_page(route, narrow), narrow, origin: (form.get("origin") ?? "").clone(), came_by: (form.get("aff") ?? "").clone(), lang: known_lang(form.get("lang") ?? "en"), rank_period, demo_still: form.get("still") is .Some(_) }
 }
 
-/// Logs show 100 lines a page, the admin lists 10 on a phone, and other lists 20.
+/// Logs show 100 lines a page, 20 on a phone, the admin lists 10 on a phone, and other lists 20.
 pub fn first_page(r: Route, narrow: bool) -> Paging {
-    let short = r == Route.Channels || r == Route.Users || r == Route.Codes || r == Route.Models || r == Route.Vendors
-    Paging { size: if r == Route.Logs { 100 } else if short && narrow { 10 } else { 20 } }
+    let short = r == Route.Channels || r == Route.Users || r == Route.Codes || r == Route.Plans || r == Route.Models || r == Route.Vendors
+    Paging { size: if r == Route.Logs { if narrow { 20 } else { 100 } } else if short && narrow { 10 } else { 20 } }
 }
 
 // ── Routes ───────────────────────────────────────────────────────────────────
@@ -936,6 +1350,10 @@ pub fn route_of(target: str) -> Route {
         "/setup" => return .Setup,
         "/sign-in" | "/login" => return .SignIn,
         "/sign-up" | "/register" => return .SignUp,
+        "/forgot-password" => return .Forgot,
+        // A code can only be asked for right after the password.
+        "/otp" => return .SignIn,
+        "/reset" | "/user/reset" => return .Reset,
         "/channels" => return .Channels,
         "/system-settings" | "/system-settings/site" => return .Settings(0),
         "/models" | "/models/metadata" => return .Models,
@@ -943,9 +1361,13 @@ pub fn route_of(target: str) -> Route {
         "/models/deployments" => return .Deployments,
         "/keys" => return .Keys,
         "/usage-logs" | "/usage-logs/common" => return .Logs,
+        "/usage-logs/audit" => return .Audit,
+        "/system-info" => return .System,
         "/users" => return .Users,
         "/redemption-codes" => return .Codes,
+        "/subscriptions" => return .Plans,
         "/playground" => return .Playground,
+        "/chat2link" => return .ChatJump,
         "/wallet" => return .Wallet,
         "/profile" => return .Profile,
         "/security" => return .Security,
@@ -956,7 +1378,12 @@ pub fn route_of(target: str) -> Route {
         "/pricing" => return .Square,
         _ => {},
     }
+    if path.starts_with("/chat/") {
+        let n = std.num.parse_i64(path[6..path.len()]) ?? return .Overview
+        return .Chat(if n >= 0 && n < 9999 { n.to_u32() } else { 9999 })
+    }
     if path.starts_with("/pricing/") { return .SquareModel }
+    for i in 0..SERVICES.len() { if path == "/oauth/${SERVICES[i].0}" { return .Callback(i.to_u32()) } }
     for i in 0..SECTIONS.len() { if path == "/system-settings/${SECTIONS[i].path}" { return .Settings(i.to_u32()) } }
     let items = nav_items()
     for i in 0..items.len() {
@@ -970,6 +1397,10 @@ pub fn route_path(r: Route) -> str {
         .Setup => "/setup",
         .SignIn => "/sign-in",
         .SignUp => "/sign-up",
+        .Forgot => "/forgot-password",
+        .Otp => "/otp",
+        .Reset => "/user/reset",
+        .Callback(i) => "/oauth/${SERVICES[i.to_u64()].0}",
         .Home => "/",
         .Rankings => "/rankings",
         .Overview => "/dashboard/overview",
@@ -982,9 +1413,14 @@ pub fn route_path(r: Route) -> str {
         .Channels => "/channels",
         .Keys => "/keys",
         .Logs => "/usage-logs/common",
+        .Audit => "/usage-logs/audit",
+        .System => "/system-info",
         .Users => "/users",
         .Codes => "/redemption-codes",
+        .Plans => "/subscriptions",
         .Playground => "/playground",
+        .Chat(n) => "/chat/$n",
+        .ChatJump => "/chat2link",
         .Wallet => "/wallet",
         .Profile => "/profile",
         .Security => "/security",
@@ -1020,6 +1456,10 @@ pub fn route_title(r: Route) -> str {
         .Setup => "Setup",
         .SignIn => "Sign in",
         .SignUp => "Create an account",
+        .Forgot => "Forgot password",
+        .Otp => "Security verification",
+        .Reset => "Reset password",
+        .Callback(_) => "Sign in",
         .Home => "Home",
         .Rankings => "Rankings",
         .Overview => "Overview",
@@ -1032,9 +1472,13 @@ pub fn route_title(r: Route) -> str {
         .Channels => "Channels",
         .Keys => "API Keys",
         .Logs => "Common Logs",
+        .Audit => "Audit Logs",
+        .System => "System Info",
         .Users => "Users",
         .Codes => "Redemption Codes",
+        .Plans => "Subscriptions",
         .Playground => "Playground",
+        .Chat(_) | .ChatJump => "Chat",
         .Wallet => "Wallet",
         .Profile => "Profile",
         .Security => "Security & Access",
@@ -1047,9 +1491,39 @@ pub fn route_title(r: Route) -> str {
     }
 }
 
+/// The page "System Info".
+pub struct SystemPage {
+    pub nodes: Vec<NodeRow> = []
+    pub nodes_ready: bool = false
+    pub nodes_busy: bool = false
+    pub nodes_error: str = ""
+    pub active: Vec<TaskRow> = []
+    pub active_ready: bool = false
+    pub active_busy: bool = false
+    pub active_error: str = ""
+    pub history: Vec<TaskRow> = []
+    pub history_ready: bool = false
+    pub history_busy: bool = false
+    pub kind: str = ""
+    pub status: str = ""
+    /// Numbers of the running refresh timers; older ones are ignored.
+    pub nodes_turn: u32 = 0
+    pub active_turn: u32 = 0
+}
+
+pub fn State.cleaning(s: State) -> bool {
+    if s.clean_task is .Some(t) { t.status == "pending" || t.status == "running" } else { false }
+}
+
+pub fn SystemPage.stale(p: SystemPage) -> i64 {
+    let n: i64 = 0
+    for one in p.nodes { if one.status == "stale" { n += 1 } }
+    n
+}
+
 pub fn is_public(r: Route) -> bool {
     match r {
-        .Home | .Rankings | .Setup | .SignIn | .SignUp | .About | .Agreement | .Privacy | .Square | .SquareModel => true,
+        .Home | .Rankings | .Setup | .SignIn | .SignUp | .Forgot | .Otp | .Reset | .Callback(_) | .About | .Agreement | .Privacy | .Square | .SquareModel => true,
         _ => false,
     }
 }
@@ -1062,7 +1536,7 @@ pub const ROLE_ROOT: i64 = 100
 /// Pages only administrators can open.
 pub fn is_admin_page(r: Route) -> bool {
     match r {
-        .Channels | .Users | .Codes | .DashUsers | .Models | .Vendors | .Deployments | .Settings(_) => true,
+        .Channels | .Users | .Codes | .Plans | .System | .DashUsers | .Models | .Vendors | .Deployments | .Settings(_) => true,
         _ => false,
     }
 }
@@ -1083,7 +1557,67 @@ pub fn State.settings_changed(s: State) -> bool {
 }
 
 /// Whether an administrator hid this menu entry or group.
-pub fn State.hides(s: State, name: str) -> bool { s.site.hidden.contains(name) }
+pub fn State.hides(s: State, name: str) -> bool { s.site.hidden.contains(name) || s.side_off.contains(name) }
+
+/// The groups and entries of the menu that people can hide for themselves: the original's name, the switch
+/// of `hides`, the title and a description.
+pub const SIDE_GROUPS: [(str, str, str, str); 3] = [
+    ("chat", "side.chat", "Chat Area", "Playground and chat functions"),
+    ("console", "side.console", "Console Area", "Data management and log viewing"),
+    ("personal", "side.personal", "Personal Center Area", "User personal functions"),
+]
+
+pub const SIDE_ITEMS: [(str, str, str, str); 11] = [
+    ("chat.playground", "side./playground", "Playground", "AI model testing environment"),
+    ("chat.chat", "side./chat", "Chat", "Chat session management"),
+    ("console.detail", "side./dashboard", "Dashboard", "System data statistics"),
+    ("console.token", "side./keys", "Token Management", "API token management"),
+    ("console.log", "side./usage-logs/common", "Usage Logs", "API usage records"),
+    ("console.audit", "side./usage-logs/audit", "Audit Logs", "Login, security and access records"),
+    ("console.midjourney", "side.drawing", "Drawing Logs", "Drawing task records"),
+    ("console.task", "side./usage-logs/task", "Task Logs", "System task records"),
+    ("personal.topup", "side./wallet", "Wallet Management", "Balance and top-up management"),
+    ("personal.personal", "side./profile", "Personal Settings", "Personal info settings"),
+    ("personal.security", "side./security", "Security & Access", "Manage your security settings and account access"),
+]
+
+/// The switches a person turned off, from their stored choice.
+pub fn side_switches(text: str) -> Vec<str> {
+    let all = std.json.decode<Map<str, Map<str, bool>>>(text) ?? return []
+    let off: Vec<str> = []
+    for (name, switch, _, _) in SIDE_GROUPS {
+        let group = all.get(name) ?? continue
+        if !(group.get("enabled") ?? true) { off.push(switch.clone()) }
+        for (item, key, _, _) in SIDE_ITEMS {
+            if item.starts_with("$name.") && !(group.get(item[name.len() + 1..item.len()]) ?? true) { off.push(key.clone()) }
+        }
+    }
+    off
+}
+
+/// The same in the original's form.
+pub fn side_json(off: Vec<str>) -> str {
+    let out = "{"
+    for (name, switch, _, _) in SIDE_GROUPS {
+        if out.len() > 1 { out.push(",") }
+        out.push("\"$name\":{\"enabled\":${!off.contains(switch)}")
+        for (item, key, _, _) in SIDE_ITEMS {
+            if item.starts_with("$name.") { out.push(",\"${item[name.len() + 1..item.len()]}\":${!off.contains(key)}") }
+        }
+        out.push("}")
+    }
+    out.push("}")
+    out
+}
+
+test "hidden menu entries" {
+    let off = side_switches("{\"console\":{\"enabled\":true,\"token\":false},\"personal\":{\"enabled\":false}}")
+    assert off.len() == 2
+    assert off.contains("side./keys")
+    assert off.contains("side.personal")
+    assert side_switches(side_json(off)).len() == 2
+    assert side_switches("").is_empty()
+}
 
 /// Whether the sidebar lists this page. One switch covers all dashboard pages, one all settings.
 pub fn State.shows(s: State, item: NavItem) -> bool {
@@ -1095,9 +1629,68 @@ pub fn State.shows(s: State, item: NavItem) -> bool {
 
 /// What the bell has to tell, as one text; "" for nothing.
 pub fn State.news(s: State) -> str {
-    let out = s.notice.trim().clone()
-    for a in s.site.announcements { out.push("|${a.content}") }
+    let out = ""
+    for a in s.site.announcements { out.push("${json_text("${a.when} ${a.kind} ${a.content}")}\n") }
     out
+}
+
+/// How many announcements, the notice included, wait to be read.
+pub fn State.unread(s: State) -> u64 {
+    let n: u64 = if s.notice.trim().is_empty() || s.notice.trim() == s.seen { 0 } else { 1 }
+    for line in s.news().split("\n") { if !line.is_empty() && !s.seen_news.split("\n").contains(line) { n += 1 } }
+    n
+}
+
+/// The server's address as other programs should use it.
+pub fn State.server(s: State) -> str { if s.site.server_address.trim().is_empty() { s.origin.clone() } else { s.site.server_address.trim().clone() } }
+
+/// A chat preset by its place in the list, or none.
+pub fn State.preset(s: State, i: u32) -> Option<Preset> {
+    let at = i.to_u64()
+    if at < s.site.chat_presets.len() && !s.site.chat_presets[at].url.trim().is_empty() { .Some(s.site.chat_presets[at].clone()) } else { .None }
+}
+
+/// Whether the sidebar has a preset to show. FluentRead is only offered in the menu of a key.
+pub fn State.has_side_chat(s: State) -> bool {
+    for p in s.site.chat_presets { if !p.url.trim().is_empty() && link_kind(p.url) != LinkKind.Fluent { return true } }
+    false
+}
+
+/// Whether people can sign in with this service, and the name to show for it.
+pub fn State.service_on(s: State, i: u32) -> bool {
+    match i {
+        0 => s.site.github_oauth,
+        1 => s.site.discord_oauth,
+        2 => s.site.oidc_enabled,
+        _ => s.site.linuxdo_oauth,
+    }
+}
+
+pub fn State.service_name(s: State, i: u32) -> str {
+    if i == 2 && !s.site.oidc_display_name.trim().is_empty() { s.site.oidc_display_name.trim().clone() } else { SERVICES[i.to_u64()].1 }
+}
+
+/// Whether requests that Turnstile guards can go out now.
+pub fn State.is_proven(s: State) -> bool {
+    !s.site.turnstile_check || (!s.site.turnstile_site_key.is_empty() && !s.guard.token.is_empty())
+}
+
+pub fn State.any_service(s: State) -> bool {
+    for i in 0u32..4u32 { if s.service_on(i) { return true } }
+    false
+}
+
+/// The page of the service that asks for permission, coming back with `state`.
+pub fn State.service_url(s: State, i: u32, state: str) -> str {
+    let site = s.site
+    let back = web.percent_encode("${s.origin}/oauth/${SERVICES[i.to_u64()].0}")
+    let state = web.percent_encode(state)
+    match i {
+        0 => "https://github.com/login/oauth/authorize?client_id=${web.percent_encode(site.github_client_id)}&state=$state&scope=user:email",
+        1 => "https://discord.com/oauth2/authorize?client_id=${web.percent_encode(site.discord_client_id)}&redirect_uri=$back&response_type=code&scope=identify+openid&state=$state",
+        2 => "${site.oidc_authorization_endpoint}?client_id=${web.percent_encode(site.oidc_client_id)}&redirect_uri=$back&response_type=code&scope=openid%20profile%20email&state=$state",
+        _ => "https://connect.linux.do/oauth2/authorize?response_type=code&client_id=${web.percent_encode(site.linuxdo_client_id)}&state=$state",
+    }
 }
 
 pub fn State.home(s: State) -> Route { .Overview }

@@ -150,9 +150,12 @@ pub fn draw_models(s: State, mut v: web.View<Msg>) {
                             v.button { v =>
                                 v.class(VIEW_BUTTON)
                                 v.attr("type", "button")
+                                v.attr("id", "menu-columns")
                                 v.attr("data-slot", "dropdown-menu-trigger")
                                 v.attr("aria-label", "View")
-                                v.on_click(.Unavailable)
+                                v.attr("aria-haspopup", "menu")
+                                v.attr("aria-expanded", if s.menu == Menu.Columns { "true" } else { "false" })
+                                v.on_click(.OpenMenu(.Columns))
                                 v.text("View")
                             }
                         }
@@ -223,9 +226,9 @@ priv fn model_table(s: State, mut v: web.View<Msg>) {
     v.table { v =>
         v.class(TABLE)
         v.attr("data-slot", "table")
-        v.attr("style", "min-width: max(100%, 1195px); table-layout: auto; width: 100%;")
+        v.attr("style", s.table_style("model"))
         v.el("colgroup") { v =>
-            for w in ["3.34728%", "25.9414%", "18.8285%", "9.62343%", "15.0628%", "15.0628%", "12.1339%", "1%"] {
+            for w in s.column_widths("model") {
                 v.el("col") { v =>
                     v.attr("style", "width: $w;")
                 }
@@ -254,13 +257,20 @@ priv fn model_table(s: State, mut v: web.View<Msg>) {
                     v.attr("data-slot", "table-head")
                     v.text("Model")
                 }
-                for name in ["Pricing", "Model square visibility", "Channels and groups", "Tags", "Sync policy"] {
-                    plain_th(name, mut v)
+                for (name, _) in MODEL_COLUMNS[1..6] {
+                    if !s.hides_column("model", name) {
+                        plain_th(name, mut v)
+                    }
                 }
                 v.th { v =>
                     v.class(TH_ACTIONS)
                     v.attr("data-slot", "table-head")
                     v.text("Actions")
+                }
+                for (name, _) in MODEL_COLUMNS[6..13] {
+                    if !s.hides_column("model", name) {
+                        plain_th(name, mut v)
+                    }
                 }
             }
         }
@@ -299,28 +309,34 @@ priv fn model_line(s: State, i: u64, m: ModelRow, mut v: web.View<Msg>) {
         v.td { v =>
             v.class(TD)
             v.attr("data-slot", "table-cell")
-            price_cell(i, m, mut v)
+            price_cell(s, i, m, mut v)
         }
-        v.td { v =>
-            v.class(TD)
-            v.attr("data-slot", "table-cell")
-            square_cell(m, mut v)
+        if !s.hides_column("model", "Model square visibility") {
+            v.td { v =>
+                v.class(TD)
+                v.attr("data-slot", "table-cell")
+                square_cell(m, mut v)
+            }
         }
         v.td { v =>
             v.class(TD)
             v.attr("data-slot", "table-cell")
             channels_cell(m, mut v)
         }
-        v.td { v =>
-            v.class(TD)
-            v.attr("data-slot", "table-cell")
-            tags_cell(m, mut v)
+        if !s.hides_column("model", "Tags") {
+            v.td { v =>
+                v.class(TD)
+                v.attr("data-slot", "table-cell")
+                tags_cell(m, mut v)
+            }
         }
-        v.td { v =>
-            v.class(TD)
-            v.attr("data-slot", "table-cell")
-            box(mut v, "block min-w-0 truncate text-muted-foreground max-w-[120px] text-sm") { v =>
-                leaf(mut v, "div", "truncate", if m.id == 0 { "—" } else { sync_name(m.sync_official) })
+        if !s.hides_column("model", "Sync policy") {
+            v.td { v =>
+                v.class(TD)
+                v.attr("data-slot", "table-cell")
+                box(mut v, "block min-w-0 truncate text-muted-foreground max-w-[120px] text-sm") { v =>
+                    leaf(mut v, "div", "truncate", if m.id == 0 { "—" } else { sync_name(m.sync_official) })
+                }
             }
         }
         v.td { v =>
@@ -328,7 +344,68 @@ priv fn model_line(s: State, i: u64, m: ModelRow, mut v: web.View<Msg>) {
             v.attr("data-slot", "table-cell")
             model_actions(i, m, mut v)
         }
+        for (name, _) in MODEL_COLUMNS[6..13] {
+            if !s.hides_column("model", name) {
+                v.td { v =>
+                    v.class(TD)
+                    v.attr("data-slot", "table-cell")
+                    model_extra(s, m, name, mut v)
+                }
+            }
+        }
     }
+}
+
+/// The cells that are hidden until someone asks for them.
+priv fn model_extra(s: State, m: ModelRow, name: str, mut v: web.View<Msg>) {
+    let vendor = s.vendor_name(m.vendor_id)
+    match name {
+        "Vendor" => {
+            box(mut v, "block max-w-full min-w-0 truncate") { v =>
+                leaf(mut v, "div", "truncate", if vendor.is_empty() { "—" } else { vendor })
+            }
+        }
+        "Description" => {
+            if m.description.is_empty() {
+                leaf(mut v, "span", "text-muted-foreground text-xs", "-")
+            } else {
+                v.div { v =>
+                    v.class("block max-w-full min-w-0 truncate")
+                    v.attr("title", m.description)
+                    leaf(mut v, "div", "truncate", m.description)
+                }
+            }
+        }
+        "Custom endpoints" => {
+            let own = endpoint_names(m.endpoints)
+            if own.is_empty() {
+                leaf(mut v, "span", "text-muted-foreground text-xs", "-")
+            } else {
+                v.div { v =>
+                    v.class("flex min-w-0 items-center gap-1")
+                    v.attr("title", joined(own, ", "))
+                    box(mut v, "flex max-w-full min-w-0 items-center gap-1 overflow-hidden") { v =>
+                        badge(TAG_BADGE, own[0], mut v)
+                    }
+                    if own.len() > 1 {
+                        leaf(mut v, "span", TAG_MORE, "+${own.len() - 1}")
+                    }
+                }
+            }
+        }
+        _ => {
+            v.text({match name { "ID" => if m.id == 0 { "—" } else { "${m.id}" }, "Match Type" => ["Exact", "Prefix", "Contains", "Suffix"][std.num.clamp(m.name_rule, 0, 3).to_u64()].clone(), _ => if m.id == 0 { "—" } else { clock_text(s, if name == "Created" { m.created_time } else { m.updated_time }, "%Y-%m-%d %H:%M:%S") } }})
+        }
+    }
+}
+
+/// The names in a model's own endpoints: the keys of an object, or a list.
+priv fn endpoint_names(text: str) -> Vec<str> {
+    if text.trim().starts_with("[") { return std.json.decode<Vec<str>>(text) ?? [] }
+    let out: Vec<str> = []
+    let all = std.json.decode<Map<str, std.json.Value>>(text) ?? return out
+    for name in all.keys_view() { out.push(name.clone()) }
+    out
 }
 
 priv fn entry_icon(s: State, m: ModelRow, mut v: web.View<Msg>) {
@@ -377,7 +454,7 @@ priv fn entry_name(s: State, i: u64, m: ModelRow, mut v: web.View<Msg>) {
     }
 }
 
-priv fn price_cell(i: u64, m: ModelRow, mut v: web.View<Msg>) {
+priv fn price_cell(s: State, i: u64, m: ModelRow, mut v: web.View<Msg>) {
     if m.name_rule == 0 {
         v.button { v =>
             v.class(PRICE_BUTTON)
@@ -388,7 +465,7 @@ priv fn price_cell(i: u64, m: ModelRow, mut v: web.View<Msg>) {
             if m.price is .Some(p) {
                 span(mut v, "grid w-full min-w-0 gap-2") { v =>
                     span(mut v, "min-w-0") { v =>
-                        price_lines(p, mut v)
+                        price_lines(s, p, mut v)
                     }
                 }
             } else {
@@ -400,21 +477,21 @@ priv fn price_cell(i: u64, m: ModelRow, mut v: web.View<Msg>) {
     }
 }
 
-priv fn price_lines(p: ModelPrice, mut v: web.View<Msg>) {
+priv fn price_lines(s: State, p: ModelPrice, mut v: web.View<Msg>) {
     span(mut v, "block w-full max-w-full min-w-0 space-y-1.5") { v =>
         if p.per_call is .Some(x) {
-            leaf(mut v, "span", "min-w-0 font-mono text-sm break-words whitespace-normal tabular-nums", "$$${price_text(x)}")
-            leaf(mut v, "span", "text-muted-foreground block text-xs font-normal break-words whitespace-normal sm:truncate", "USD / request")
+            leaf(mut v, "span", "min-w-0 font-mono text-sm break-words whitespace-normal tabular-nums", price_text(x * s.site.purse().rate))
+            leaf(mut v, "span", "text-muted-foreground block text-xs font-normal break-words whitespace-normal sm:truncate", "${s.price_coin()} / ${s.tr("request")}")
         } else {
             span(mut v, "grid grid-cols-2 gap-x-4") { v =>
                 for (label, x) in [("Input", p.input), ("Output", p.output)] {
                     span(mut v, "flex min-w-0 flex-col items-start gap-y-0.5 sm:flex-row sm:flex-wrap sm:items-baseline sm:gap-x-1.5") { v =>
                         leaf(mut v, "span", "text-muted-foreground min-w-0 truncate text-xs font-normal", label)
-                        leaf(mut v, "span", "min-w-0 font-mono text-sm break-words whitespace-normal tabular-nums", price_text(x))
+                        leaf(mut v, "span", "min-w-0 font-mono text-sm break-words whitespace-normal tabular-nums", price_text(x * s.site.purse().rate))
                     }
                 }
             }
-            leaf(mut v, "span", "text-muted-foreground block text-xs font-normal break-words whitespace-normal sm:truncate", "USD / 1M tokens")
+            leaf(mut v, "span", "text-muted-foreground block text-xs font-normal break-words whitespace-normal sm:truncate", "${s.price_coin()} / 1M ${s.tr("tokens")}")
         }
     }
 }
@@ -525,7 +602,7 @@ priv fn model_card(s: State, i: u64, m: ModelRow, mut v: web.View<Msg>) {
                     box(mut v, "min-w-0 flex-1 overflow-hidden") { v =>
                         leaf(mut v, "div", "text-muted-foreground mb-0.5 text-[10px] leading-none select-none", "Pricing")
                         box(mut v, ROW_CARD_VALUE) { v =>
-                            price_cell(i, m, mut v)
+                            price_cell(s, i, m, mut v)
                         }
                     }
                     box(mut v, "min-w-0 flex-1 overflow-hidden") { v =>
@@ -1263,7 +1340,7 @@ priv fn model_prices(s: State, mut v: web.View<Msg>) {
                                 leaf(mut v, "h3", "text-muted-foreground text-xs", "Current Billing")
                                 if m.price is .Some(p) {
                                     box(mut v, "max-w-xs") { v =>
-                                        price_lines(p, mut v)
+                                        price_lines(s, p, mut v)
                                     }
                                     if p.per_call.is_none() {
                                         v.el("dl") { v =>
@@ -1375,6 +1452,7 @@ priv fn model_prices(s: State, mut v: web.View<Msg>) {
                                         }
                                         price_part(f.output_on, "Completion price", "Output token price for generated tokens.", .PriceOutputOn, f.output, .PriceOutput, "price-output", "15", mut v)
                                         price_part(f.cache_on, "Cache read price", "Token price for cache reads.", .PriceCacheOn, f.cache, .PriceCache, "price-cache", "0.3", mut v)
+                                        price_part(f.write_on, "Cache write price", "Token price for creating cache entries.", .PriceWriteOn, f.write, .PriceWrite, "price-write", "3.75", mut v)
                                     }
                                 }
                             }
@@ -1394,6 +1472,7 @@ priv fn model_prices(s: State, mut v: web.View<Msg>) {
                                 preview_line("Input price", f.input, true, mut v)
                                 preview_line("Completion price", f.output, f.output_on, mut v)
                                 preview_line("Cache read price", f.cache, f.cache_on, mut v)
+                                preview_line("Cache write price", f.write, f.write_on, mut v)
                             }
                         }
                     }
@@ -1507,9 +1586,12 @@ pub fn draw_vendors(s: State, mut v: web.View<Msg>) {
                             v.button { v =>
                                 v.class(VIEW_BUTTON)
                                 v.attr("type", "button")
+                                v.attr("id", "menu-columns")
                                 v.attr("data-slot", "dropdown-menu-trigger")
                                 v.attr("aria-label", "View")
-                                v.on_click(.Unavailable)
+                                v.attr("aria-haspopup", "menu")
+                                v.attr("aria-expanded", if s.menu == Menu.Columns { "true" } else { "false" })
+                                v.on_click(.OpenMenu(.Columns))
                                 v.text("View")
                             }
                         }
@@ -1550,9 +1632,9 @@ priv fn vendor_table(s: State, mut v: web.View<Msg>) {
     v.table { v =>
         v.class(TABLE)
         v.attr("data-slot", "table")
-        v.attr("style", "min-width: max(100%, 800px); table-layout: auto; width: 100%;")
+        v.attr("style", s.table_style("vendor"))
         v.el("colgroup") { v =>
-            for w in ["5%", "31.25%", "43.75%", "20%", "1%"] {
+            for w in s.column_widths("vendor") {
                 v.el("col") { v =>
                     v.attr("style", "width: $w;")
                 }
@@ -1576,9 +1658,12 @@ priv fn vendor_table(s: State, mut v: web.View<Msg>) {
                         v.attr("data-unchecked", "")
                     }
                 }
-                for name in ["Vendor", "Description", "Linked models", "Actions"] {
-                    plain_th(name, mut v)
+                for (name, _) in VENDOR_COLUMNS {
+                    if !s.hides_column("vendor", name) {
+                        plain_th(name, mut v)
+                    }
                 }
+                plain_th("Actions", mut v)
             }
         }
         v.tbody { v =>
@@ -1606,20 +1691,45 @@ priv fn vendor_table(s: State, mut v: web.View<Msg>) {
                         v.attr("data-slot", "table-cell")
                         vendor_title(one, mut v)
                     }
-                    v.td { v =>
-                        v.class(TD)
-                        v.attr("data-slot", "table-cell")
-                        leaf(mut v, "p", "text-muted-foreground line-clamp-2 max-w-lg break-words whitespace-normal", if one.description.is_empty() { "-" } else { one.description.clone() })
+                    if !s.hides_column("vendor", "Description") {
+                        v.td { v =>
+                            v.class(TD)
+                            v.attr("data-slot", "table-cell")
+                            leaf(mut v, "p", "text-muted-foreground line-clamp-2 max-w-lg break-words whitespace-normal", if one.description.is_empty() { "-" } else { one.description.clone() })
+                        }
                     }
-                    v.td { v =>
-                        v.class(TD)
-                        v.attr("data-slot", "table-cell")
-                        v.button { v =>
-                            v.class(COUNT_LINK)
-                            v.attr("type", "button")
-                            v.attr("data-slot", "button")
-                            v.on_click(.VendorModels(one.id))
-                            v.text("${one.model_count}")
+                    if !s.hides_column("vendor", "Linked models") {
+                        v.td { v =>
+                            v.class(TD)
+                            v.attr("data-slot", "table-cell")
+                            v.button { v =>
+                                v.class(COUNT_LINK)
+                                v.attr("type", "button")
+                                v.attr("data-slot", "button")
+                                v.on_click(.VendorModels(one.id))
+                                v.text("${one.model_count}")
+                            }
+                        }
+                    }
+                    if !s.hides_column("vendor", "ID") {
+                        v.td { v =>
+                            v.class(TD)
+                            v.attr("data-slot", "table-cell")
+                            v.text("${one.id}")
+                        }
+                    }
+                    if !s.hides_column("vendor", "Created At") {
+                        v.td { v =>
+                            v.class(TD)
+                            v.attr("data-slot", "table-cell")
+                            v.text(clock_text(s, one.created_time, "%Y-%m-%d %H:%M:%S"))
+                        }
+                    }
+                    if !s.hides_column("vendor", "Updated At") {
+                        v.td { v =>
+                            v.class(TD)
+                            v.attr("data-slot", "table-cell")
+                            v.text(clock_text(s, one.updated_time, "%Y-%m-%d %H:%M:%S"))
                         }
                     }
                     v.td { v =>

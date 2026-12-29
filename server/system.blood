@@ -1,0 +1,323 @@
+/// The page "System Info": what this server reports about itself, and the record of its background tasks.
+namespace server
+
+/// A server that has not reported for this long counts as gone.
+priv const STALE_AFTER: i64 = 90
+/// Log lines a cleanup removes a second, so that requests keep being answered meanwhile.
+priv const CLEAN_BATCH: i64 = 20_000
+
+// ── What the machine is busy with ────────────────────────────────────────────
+
+/// Load of the machine in percent, and room on the disk of the working folder in bytes.
+pub struct Pulse { cpu: f64 = 0.0, memory: f64 = 0.0, total: i64 = 0, used: i64 = 0, free: i64 = 0 }
+
+/// Measures the machine every five seconds until the server stops.
+pub fn run_pulse(pulse: std.sync.Shared<std.sync.Mutex<Pulse>>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    try {
+        let (busy, all) = cpu_ticks(read_proc("/proc/stat"))
+        let round: i64 = 0
+        let disk: (i64, i64, i64) = (0, 0, 0)
+        while true {
+            if round % 6 == 0 { disk = disk_room(ask_df()) }
+            std.tasks.sleep(std.time.millis(if round == 0 { 300 } else { 5000 }))?
+            round += 1
+            let (busy_now, all_now) = cpu_ticks(read_proc("/proc/stat"))
+            let cpu = share(busy_now - busy, all_now - all)
+            busy = busy_now
+            all = all_now
+            let memory = memory_share(read_proc("/proc/meminfo"))
+            std.sync.Shared.with_mutex(pulse, { mut p => p = Pulse { cpu, memory, total: disk.0, used: disk.1, free: disk.2 } })
+        }
+    } catch { std.tasks.Cancelled => {} }
+}
+
+priv fn read_proc(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+
+priv fn ask_df() -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("df")
+    std.sys.arg(mut cmd, "-Pk")
+    std.sys.arg(mut cmd, ".")
+    let out = std.sys.Process.run_status(cmd) ?? return ""
+    out.stdout.clone()
+}
+
+priv fn share(part: i64, whole: i64) -> f64 { if whole <= 0 { 0.0 } else { part.to_f64() * 100.0 / whole.to_f64() } }
+
+priv fn words_of(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in line.split(" ") { if !w.trim().is_empty() { out.push(w.trim().clone()) } }
+    out
+}
+
+/// Busy and total time of all processors, from `/proc/stat`.
+priv fn cpu_ticks(text: str) -> (i64, i64) {
+    for line in text.split("\n") {
+        if !line.starts_with("cpu ") { continue }
+        let all: i64 = 0
+        let idle: i64 = 0
+        let w = words_of(line)
+        for i in 1..std.num.min(w.len(), 9) {
+            let n = std.num.parse_i64(w[i]) ?? 0
+            all += n
+            if i == 4 || i == 5 { idle += n }
+        }
+        return (all - idle, all)
+    }
+    (0, 0)
+}
+
+priv fn memory_share(text: str) -> f64 {
+    let total: i64 = 0
+    let free: i64 = 0
+    for line in text.split("\n") {
+        let w = words_of(line)
+        if w.len() < 2 { continue }
+        if w[0] == "MemTotal:" { total = std.num.parse_i64(w[1]) ?? 0 }
+        if w[0] == "MemAvailable:" { free = std.num.parse_i64(w[1]) ?? 0 }
+    }
+    share(total - free, total)
+}
+
+/// Total, used and free bytes from the last line of `df -Pk`.
+priv fn disk_room(text: str) -> (i64, i64, i64) {
+    let lines = text.trim().split("\n")
+    if lines.len() < 2 { return (0, 0, 0) }
+    let w = words_of(lines[lines.len() - 1])
+    if w.len() < 4 { return (0, 0, 0) }
+    let bytes = [std.num.parse_i64(w[1]) ?? 0, std.num.parse_i64(w[2]) ?? 0, std.num.parse_i64(w[3]) ?? 0]
+    (bytes[0] * 1024, bytes[1] * 1024, bytes[2] * 1024)
+}
+
+test "the machine's own reports are read" {
+    assert cpu_ticks("cpu  10 0 10 70 10 0 0 0 0 0\ncpu0 1 1 1 1") == (20i64, 100i64)
+    assert memory_share("MemTotal:       1000 kB\nMemFree: 1 kB\nMemAvailable:    750 kB\n") == 25.0
+    assert disk_room("Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/a 100 40 60 40% /\n") == (102_400i64, 40_960i64, 61_440i64)
+    assert disk_room("") == (0i64, 0i64, 0i64)
+}
+
+// ── Servers ──────────────────────────────────────────────────────────────────
+
+/// What the server says of itself, noted once at the start.
+pub fn introduce(name: str, host: str, arch: str) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let shown = if name.is_empty() { host.clone() } else { name.clone() }
+    set_option("kept.node", shown)?
+    set_option("kept.node_named", if name.is_empty() { "" } else { "1" })?
+    set_option("kept.host", host)?
+    set_option("kept.arch", arch)?
+    set_option("kept.started", "${now_s()}")?
+    set_option("kept.runner", "$shown-${random_text(8)}")?
+    // A task that was running when the server stopped will not go on.
+    let _ = sql"UPDATE system_tasks SET status = 'failed', error = 'task lease expired', updated_at = ${now_s()} WHERE status = 'running'".exec()?
+}
+
+pub fn report_in(p: Pulse) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let name = option_value("kept.node", "node")
+    let named = option_value("kept.node_named", "") == "1"
+    let started = std.num.parse_i64(option_value("kept.started", "0")) ?? 0
+    let source = if named { "env" } else { "hostname" }
+    let info = "{\"schema_version\":1,\"node\":{\"name\":${jstr(name)},\"source\":\"$source\",\"manually_configured\":$named,\"should_configure_manually\":${!named}},\"role\":{\"is_master\":true},\"runtime\":{\"version\":${jstr(VERSION)},\"goos\":\"linux\",\"goarch\":${jstr(option_value("kept.arch", ""))},\"started_at\":$started},\"host\":{\"hostname\":${jstr(option_value("kept.host", ""))}},\"resources\":{\"cpu\":{\"usage_percent\":${jnum(p.cpu)}},\"memory\":{\"usage_percent\":${jnum(p.memory)}},\"storage\":{\"total_bytes\":${p.total},\"used_bytes\":${p.used},\"free_bytes\":${p.free},\"used_percent\":${jnum(share(p.used, p.total))}}},\"sync\":{${topics({ t => "${jstr(t)}:{\"applied_at\":$started,\"revision\":0}" })}}}"
+    let now = now_s()
+    let _ = sql"INSERT INTO system_instances(node_name, info, started_at, last_seen_at, created_at) VALUES($name, $info, $started, $now, $now) ON CONFLICT(node_name) DO UPDATE SET info = excluded.info, started_at = excluded.started_at, last_seen_at = excluded.last_seen_at".exec()?
+}
+
+/// The kinds of settings that servers of the original copy from each other. Here every request reads
+/// the database, so a change holds at once everywhere.
+priv fn topics(each: str -> str) -> str {
+    let out: Vec<str> = []
+    for t in ["authz", "channels", "models", "oauth_providers", "options", "plugins", "subscription_plans"] { out.push(each(t)) }
+    std.text.join(out, ",")
+}
+
+@derive(sql.Row)
+priv struct NodeRow { node_name: str, info: str, started_at: i64, last_seen_at: i64 }
+
+pub fn list_nodes() -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_s()
+    let out: Vec<str> = []
+    for n in sql"SELECT node_name, info, started_at, last_seen_at FROM system_instances ORDER BY last_seen_at DESC".query_as<NodeRow>()? {
+        let state = if now - n.last_seen_at > STALE_AFTER { "stale" } else { "online" }
+        out.push("{\"node_name\":${jstr(n.node_name)},\"status\":\"$state\",\"stale_after_seconds\":$STALE_AFTER,\"started_at\":${n.started_at},\"last_seen_at\":${n.last_seen_at},\"info\":${n.info}}")
+    }
+    ok_data(jlist(out))
+}
+
+pub fn node_sync() -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_s()
+    let nodes: Vec<str> = []
+    for n in sql"SELECT node_name, info, started_at, last_seen_at FROM system_instances ORDER BY node_name".query_as<NodeRow>()? {
+        let at = n.started_at
+        nodes.push("{\"node_name\":${jstr(n.node_name)},\"online\":${now - n.last_seen_at <= STALE_AFTER},\"topics\":{${topics({ t => "${jstr(t)}:{\"synced\":true,\"applied_at\":$at,\"error\":\"\",\"errors\":{}}" })}}}")
+    }
+    ok_data("{\"topics\":[${topics({ t => "{\"topic\":${jstr(t)},\"revision\":0,\"updated_at\":0,\"updated_by\":\"\"}" })}],\"nodes\":${jlist(nodes)}}")
+}
+
+pub fn forget_nodes() -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let n = sql"DELETE FROM system_instances WHERE last_seen_at < ${now_s() - STALE_AFTER}".exec()?
+    ok_data("{\"deleted_count\":$n}")
+}
+
+pub fn forget_node(name: str) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if name.trim().is_empty() { return refuse("node name is required") }
+    let n = sql"DELETE FROM system_instances WHERE node_name = $name AND last_seen_at < ${now_s() - STALE_AFTER}".exec()?
+    if n == 0 { return refuse("instance is not stale or no longer exists") }
+    ok_data("{\"deleted_count\":1}")
+}
+
+// ── Tasks ────────────────────────────────────────────────────────────────────
+
+@derive(sql.Row)
+pub struct Chore {
+    pub id: i64, pub task_id: str, pub kind: str, pub status: str, pub payload: str, pub state: str, pub result: str, pub error: str,
+    pub locked_by: str, pub created_at: i64, pub updated_at: i64,
+}
+
+@derive(std.Json)
+pub struct ChoreAsk { pub mode: str = "", pub notify: bool = false, pub target_timestamp: i64 = 0 }
+
+@derive(std.Json)
+priv struct ChoreState { total: i64 = 0, processed: i64 = 0 }
+
+pub fn Chore.ask(c: Chore) -> ChoreAsk { std.json.decode<ChoreAsk>(c.payload) ?? ChoreAsk {} }
+
+priv fn or_null(json: str) -> str { if json.is_empty() { "null" } else { json.clone() } }
+
+pub fn Chore.json(c: Chore) -> str {
+    let key = if c.status == "pending" || c.status == "running" { "\"active_key\":${jstr(c.kind)}," } else { "" }
+    "{\"id\":${c.id},\"task_id\":${jstr(c.task_id)},\"type\":${jstr(c.kind)},\"status\":${jstr(c.status)},$key\"payload\":${or_null(c.payload)},\"state\":${or_null(c.state)},\"result\":${or_null(c.result)},\"error\":${jstr(c.error)},\"locked_by\":${jstr(c.locked_by)},\"created_at\":${c.created_at},\"updated_at\":${c.updated_at}}"
+}
+
+pub fn active_chore(kind: str) -> Option<Chore> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, task_id, type AS kind, status, payload, state, result, error, locked_by, created_at, updated_at FROM system_tasks WHERE type = $kind AND status IN ('pending', 'running') ORDER BY id DESC LIMIT 1".query_opt<Chore>()?
+}
+
+priv fn chore_of(task_id: str) -> Option<Chore> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, task_id, type AS kind, status, payload, state, result, error, locked_by, created_at, updated_at FROM system_tasks WHERE task_id = $task_id".query_opt<Chore>()?
+}
+
+/// Queues a task, unless one of its kind is queued or running already. The flag tells whether it is new.
+pub fn queue_chore(kind: str, payload: str) -> (Chore, bool) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if active_chore(kind)? is .Some(c) { return (c, false) }
+    let now = now_s()
+    let id = "systask_${random_text(32)}"
+    let _ = sql"INSERT INTO system_tasks(task_id, type, status, payload, created_at, updated_at) VALUES($id, $kind, 'pending', $payload, $now, $now)".exec()?
+    let c = sql"SELECT id, task_id, type AS kind, status, payload, state, result, error, locked_by, created_at, updated_at FROM system_tasks WHERE task_id = $id".query_one<Chore>()?
+    (c, true)
+}
+
+pub fn begin_chore(id: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = sql"UPDATE system_tasks SET status = 'running', locked_by = ${option_value("kept.runner", "")}, updated_at = ${now_s()} WHERE id = $id".exec()?
+}
+
+pub fn note_progress(id: i64, done: i64, total: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let percent = if total <= 0 { 100 } else { std.num.min(done * 100 / total, 100) }
+    let left = std.num.max(total - done, 0)
+    let state = "{\"total\":$total,\"processed\":$done,\"progress\":$percent,\"remaining\":$left}"
+    let _ = sql"UPDATE system_tasks SET state = $state, updated_at = ${now_s()} WHERE id = $id".exec()?
+}
+
+pub fn end_chore(id: i64, result: str, error: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let status = if error.is_empty() { "succeeded" } else { "failed" }
+    let _ = sql"UPDATE system_tasks SET status = $status, result = $result, error = $error, updated_at = ${now_s()} WHERE id = $id".exec()?
+}
+
+/// The tasks that only touch the database: removing old logs, and old records of tasks once a day.
+pub fn do_chores() needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let now = now_s()
+    if active_chore("log_cleanup")? is .Some(c) { clean_some(c)? }
+    let last = sql"SELECT coalesce(max(created_at), 0) FROM system_tasks WHERE type = 'system_task_cleanup'".scalar<i64>()?
+    if now - last >= 86_400 {
+        let (c, _) = queue_chore("system_task_cleanup", "")?
+        begin_chore(c.id)?
+        let edge = now - std.num.max(setting_int("system_task_setting.retention_days"), 1) * 86_400
+        let n = sql"DELETE FROM system_tasks WHERE status IN ('succeeded', 'failed') AND updated_at < $edge AND id NOT IN (SELECT max(id) FROM system_tasks GROUP BY type)".exec()?
+        note_progress(c.id, n, n)?
+        end_chore(c.id, "{\"deleted_count\":$n}", "")?
+    }
+}
+
+priv fn clean_some(c: Chore) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let edge = c.ask().target_timestamp
+    let state = std.json.decode<ChoreState>(c.state) ?? ChoreState {}
+    let total = state.total
+    if c.status == "pending" {
+        begin_chore(c.id)?
+        total = sql"SELECT count(*) FROM logs WHERE created_at < $edge".scalar<i64>()?
+    }
+    let n = sql"DELETE FROM logs WHERE id IN (SELECT id FROM logs WHERE created_at < $edge LIMIT $CLEAN_BATCH)".exec()?
+    let done = state.processed + n
+    note_progress(c.id, done, std.num.max(total, done))?
+    if n < CLEAN_BATCH { end_chore(c.id, "{\"deleted_count\":$done}", "")? }
+}
+
+/// `POST /api/system-task/log-cleanup?target_timestamp=`: forgets every log entry older than that.
+pub fn start_log_cleanup(query: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let before = query_int(query, "target_timestamp", 0)
+    if before <= 0 { return refuse("target timestamp is required") }
+    let (c, _) = queue_chore("log_cleanup", "{\"target_timestamp\":$before,\"batch_size\":$CLEAN_BATCH}")?
+    ok_data(c.json())
+}
+
+/// `GET /api/channel/test`: tests every channel that was not turned off by hand.
+pub fn test_all() -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let (c, new) = queue_chore("channel_test", "{\"mode\":\"scheduled_all\",\"notify\":true}")?
+    if !new { return refuse_status(409, "A channel test task is already running or queued. Cannot start this manual task") }
+    ok_data("{\"task_id\":${jstr(c.task_id)},\"status\":${jstr(c.status)}}")
+}
+
+/// `GET /api/channel/update_balance/task/:id`: how far an update of all balances is.
+pub fn show_weighing(id: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let .Some(c) = chore_of(id)? else { return refuse("Balance update task not found") }
+    if c.kind != "channel_balance" { return refuse("Balance update task not found") }
+    let state = if c.state.is_empty() { "null" } else { c.state.clone() }
+    ok_data("{\"task_id\":${jstr(c.task_id)},\"status\":${jstr(c.status)},\"state\":$state,\"error\":${jstr(c.error)}}")
+}
+
+/// The conditions of a list of tasks; nothing when the query names an unknown state.
+priv fn chore_filters(query: str, history: bool) -> Option<Vec<sql.Query>> {
+    let parts: Vec<sql.Query> = []
+    let scope = if history { "history" } else { query_value(query, "scope") }
+    match scope {
+        "" => {},
+        "active" => parts.push(sql"status IN ('pending', 'running')"),
+        "history" => parts.push(sql"status IN ('succeeded', 'failed')"),
+        _ => return .None,
+    }
+    let status = query_value(query, "status")
+    match status { "" | "pending" | "running" | "succeeded" | "failed" => {}, _ => return .None }
+    if !status.is_empty() { parts.push(sql"status = $status") }
+    let kind = query_value(query, "type")
+    if kind.len() > 64 { return .None }
+    if !kind.is_empty() { parts.push(sql"type = $kind") }
+    .Some(parts)
+}
+
+pub fn list_chores(query: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let .Some(parts) = chore_filters(query, false) else { return refuse_status(400, "invalid system task filters") }
+    let offset = query_int(query, "offset", 0)
+    if offset < 0 { return refuse_status(400, "invalid system task filters") }
+    let asked = query_int(query, "limit", 0)
+    let limit = if asked <= 0 { 20 } else { std.num.min(asked, 100) }
+    let filter = sql.where_all(parts)
+    let total = sql"SELECT count(*) FROM system_tasks $filter".scalar<i64>()?
+    let out: Vec<str> = []
+    for c in sql"SELECT id, task_id, type AS kind, status, payload, state, result, error, locked_by, created_at, updated_at FROM system_tasks $filter ORDER BY id DESC LIMIT $limit OFFSET $offset".query_as<Chore>()? { out.push(c.json()) }
+    json_reply(200, "{\"data\":${jlist(out)},\"message\":\"\",\"success\":true,\"total\":$total}")
+}
+
+/// The newest record of each kind stays: it tells when the next run is due.
+pub fn forget_chores(query: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let .Some(parts) = chore_filters(query, true) else { return refuse_status(400, "invalid system task filters") }
+    parts.push(sql"id NOT IN (SELECT max(id) FROM system_tasks GROUP BY type)")
+    let n = sql"DELETE FROM system_tasks ${sql.where_all(parts)}".exec()?
+    ok_data("{\"deleted_count\":$n}")
+}
+
+pub fn current_chore(query: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let kind = query_value(query, "type")
+    if kind.is_empty() { return refuse("type is required") }
+    ok_data(if active_chore(kind)? is .Some(c) { c.json() } else { "null" })
+}
+
+pub fn show_chore(id: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    if chore_of(id)? is .Some(c) { ok_data(c.json()) } else { refuse_status(404, "task not found") }
+}

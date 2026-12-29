@@ -1,7 +1,7 @@
 /// Console API dispatch. Every path is matched with and without its trailing slash, as in New API.
 namespace server
 
-priv const VERSION: str = "v0.1.0-blood"
+pub const VERSION: str = "v0.1.0-blood"
 
 priv fn forbidden() -> http.Response {
     json_reply(403, "{\"code\":\"AUTH_FORBIDDEN\",\"message\":\"Forbidden, insufficient privileges\",\"success\":false}")
@@ -14,7 +14,18 @@ priv fn missing(route: str) -> http.Response {
 /// `text` as a positive id, or 0.
 priv fn id_of(text: str) -> i64 { std.num.max(std.num.parse_i64(text) ?? 0, 0) }
 
+/// Answers a request and notes it in the audit log where it belongs there.
 pub fn answer(req: http.Request, path: str, web_dir: str, started: i64, rid: str) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs }
+    fails { sql.Error }
+{
+    let watch = Audit.of(req, path)
+    let reply = respond(req, path, web_dir, started, rid)?
+    if move watch is .Some(a) { a.end(reply, rid)? }
+    reply
+}
+
+priv fn respond(req: http.Request, path: str, web_dir: str, started: i64, rid: str) -> http.Response
     needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs }
     fails { sql.Error }
 {
@@ -51,26 +62,55 @@ pub fn answer(req: http.Request, path: str, web_dir: str, started: i64, rid: str
         "GET /api/rankings" => return if may_see(req, "nav.rankings") { rankings(query)? } else { forbidden() },
         "GET /api/user/epay/notify" => return payment_news(query)?,
         "POST /api/user/epay/notify" => return payment_news(std.text.from_utf8_lossy(req.body_bytes()))?,
+        "GET /api/subscription/epay/notify" => return sub_news(query)?,
+        "POST /api/subscription/epay/notify" => return sub_news(std.text.from_utf8_lossy(req.body_bytes()))?,
+        "GET /api/subscription/epay/return" => return sub_return(query)?,
+        "POST /api/subscription/epay/return" => return sub_return(std.text.from_utf8_lossy(req.body_bytes()))?,
+        "POST /api/stripe/webhook" => return stripe_news(req)?,
         "POST /api/user/login" => return sign_in(req)?,
         "POST /api/user/register" => return register(req)?,
+        "POST /api/oauth/state" => return start_flow(req)?,
+        "GET /api/verification" => return send_sign_up_code(req, query)?,
+        "GET /api/reset_password" => return send_reset_link(req, query)?,
+        "POST /api/user/login/2fa" => return finish_sign_in(req)?,
+        "POST /api/user/reset" => return reset_password(req)?,
         "POST /api/user/auth/refresh" => return refresh_session(req)?,
         "POST /api/user/auth/logout" => return sign_out(req)?,
         _ => {},
     }
     let .Some(user) = current_user(req) else { return unauthorized("Unauthorized, invalid access token") }
     match route {
+        "GET /api/audit/self" => return list_audit(query, user, true)?,
+        "GET /api/audit" => return if user.role >= ROLE_ADMIN { list_audit(query, user, false)? } else { forbidden() },
+        "GET /api/subscription/plans" => return list_plans(false)?,
+        "GET /api/subscription/self" => return own_subs(user)?,
+        "PUT /api/subscription/self/preference" => return choose_payer(user, req)?,
+        "POST /api/subscription/balance/pay" => return buy_with_balance(user, req)?,
+        "POST /api/subscription/epay/pay" => return buy_with_epay(user, req)?,
+        "GET /api/user/checkin" => return checkin_status(user, query)?,
+        "POST /api/user/checkin" => return check_in(user)?,
         "GET /api/user/self" => return ok_data(user.json()),
         "GET /api/user/self/groups" | "GET /api/user/groups" => return ok_data(groups_json(user)),
         "GET /api/user/models" => {
             let group = query_value(query, "group")
             if !may_use_group(user, group) { return refuse("You can't use the group $group") }
-            return ok_data(names(models_for(if group.is_empty() || group == "auto" { user.grp.clone() } else { group })?))
+            if group == "auto" {
+                let all: Vec<str> = []
+                for g in auto_groups(user.grp) { for m in models_for(g)? { if !all.contains(m) { all.push(m.clone()) } } }
+                return ok_data(names(all))
+            }
+            return ok_data(names(models_for(if group.is_empty() { user.grp.clone() } else { group })?))
         },
         "GET /api/token" | "GET /api/token/search" => return list_tokens(user, query)?,
+        "GET /api/token/auto-groups" => return token_auto_groups(user),
         "POST /api/token" => return add_token(user, req)?,
         "PUT /api/token" => return update_token(user, req, !query_value(query, "status_only").is_empty())?,
         "GET /api/log/self" => return if too_long(query) is .Some(why) { refuse(why) } else { list_logs(query, .Some(user.id))? },
+        "PUT /api/user/setting" => return save_wishes(user, req)?,
         "PUT /api/user/self" => return update_self(user, req)?,
+        "POST /api/oauth/email/bind/start" => return start_binding(user, req)?,
+        "POST /api/oauth/email/bind/resend" => return resend_binding(user, req)?,
+        "POST /api/oauth/email/bind" => return finish_binding(user, req)?,
         "GET /api/user/aff" => return invite_code(user)?,
         "POST /api/user/aff_transfer" => return take_rewards(user, req)?,
         "GET /api/uptime/status" => return ok_data(if setting_on("console_setting.uptime_kuma_enabled") { option_value("kept.uptime", "[]") } else { "[]" }),
@@ -78,12 +118,19 @@ pub fn answer(req: http.Request, path: str, web_dir: str, started: i64, rid: str
         "POST /api/user/topup" => return redeem(user, req)?,
         "GET /api/user/topup/self" => return list_orders(query, .Some(user.id))?,
         "POST /api/user/amount" => return quote(user, req),
+        "POST /api/user/stripe/amount" => return stripe_quote(user, req),
         "POST /api/user/pay" => return start_payment(user, req)?,
+        "GET /api/user/2fa/status" => return two_step_status(user)?,
+        "POST /api/user/2fa/setup" => return start_two_step(user, req)?,
+        "POST /api/user/2fa/enable" => return finish_two_step(user, req)?,
+        "POST /api/user/2fa/disable" => return end_own_two_step(user, req)?,
+        "POST /api/user/2fa/backup_codes" => return renew_backup_codes(user, req)?,
         "GET /api/user/sessions" => return list_sessions(user, req)?,
         "POST /api/user/sessions/revoke-others" => return end_other_sessions(user, req)?,
-        "GET /api/verify/methods" => return proof_methods(query),
+        "GET /api/verify/methods" => return proof_methods(user, query)?,
         "POST /api/verify" => return verify_person(user, req)?,
         "GET /api/data/self" => return hourly(query, .Some(user.id), false)?,
+        "GET /api/log/self/export" => return if user.role < ROLE_ADMIN && !setting_on("log_setting.user_export_enabled") { refuse("Log export is disabled") } else { export_logs(query, .Some(user.id))? },
         "GET /api/log/self/stat" => return if too_long(query) is .Some(why) { refuse(why) } else { log_stat(query, .Some(user.id))? },
         _ => {},
     }
@@ -101,6 +148,45 @@ pub fn answer(req: http.Request, path: str, web_dir: str, started: i64, rid: str
         let sid = parts[4]
         if route == "DELETE /api/user/sessions/$sid" || route == "POST /api/user/sessions/$sid/revoke" { return end_session(user, sid)? }
     }
+    if parts.len() >= 4 && parts[2] == "subscription" && parts[3] == "admin" {
+        if user.role < ROLE_ADMIN { return forbidden() }
+        let id = if parts.len() >= 6 { id_of(parts[5]) } else { 0 }
+        if parts.len() >= 6 && id <= 0 { return refuse("Invalid ID") }
+        let shape = if id > 0 { route.replace("/$id", "/:id") } else { route.clone() }
+        return match shape {
+            "GET /api/subscription/admin/plans" => list_plans(true)?,
+            "POST /api/subscription/admin/plans" => save_plan(req, 0)?,
+            "PUT /api/subscription/admin/plans/:id" => save_plan(req, id)?,
+            "PATCH /api/subscription/admin/plans/:id" | "POST /api/subscription/admin/plans/:id/status" => switch_plan(req, id)?,
+            "POST /api/subscription/admin/plans/:id/subscriptions/reset" => refill(user, req, 0, id)?,
+            "POST /api/subscription/admin/bind" => grant_plan(req, 0)?,
+            "GET /api/subscription/admin/users/:id/subscriptions" => subs_of(id)?,
+            "POST /api/subscription/admin/users/:id/subscriptions" => grant_plan(req, id)?,
+            "POST /api/subscription/admin/users/:id/subscriptions/reset" => refill(user, req, id, 0)?,
+            "POST /api/subscription/admin/user_subscriptions/:id/invalidate" => end_sub(id, false)?,
+            "DELETE /api/subscription/admin/user_subscriptions/:id" | "POST /api/subscription/admin/user_subscriptions/:id/delete" => end_sub(id, true)?,
+            _ => missing(route),
+        }
+    }
+    if parts.len() >= 4 && (parts[2] == "system-task" || parts[2] == "system-info") {
+        if user.role != ROLE_ROOT { return forbidden() }
+        match route {
+            "POST /api/system-task/log-cleanup" => return start_log_cleanup(query)?,
+            "GET /api/system-task/list" => return list_chores(query)?,
+            "DELETE /api/system-task/history" | "POST /api/system-task/history/clear" => return forget_chores(query)?,
+            "GET /api/system-task/current" => return current_chore(query)?,
+            "GET /api/system-info/instances" => return list_nodes()?,
+            "GET /api/system-info/sync" => return node_sync()?,
+            "DELETE /api/system-info/stale-instances" | "POST /api/system-info/stale-instances/clear" => return forget_nodes()?,
+            _ => {},
+        }
+        let last = parts[3]
+        if route == "GET /api/system-task/$last" { return show_chore(last)? }
+        if parts.len() >= 5 {
+            let name = parts[4]
+            if route == "DELETE /api/system-info/instances/$name" || route == "POST /api/system-info/instances/$name/delete" { return forget_node(percent_plain(name))? }
+        }
+    }
     let admin_only = parts.len() >= 3 && match parts[2] {
         "channel" | "log" | "group" | "user" | "redemption" | "data" | "option" | "models" | "vendors" => true,
         _ => false,
@@ -117,6 +203,14 @@ pub fn answer(req: http.Request, path: str, web_dir: str, started: i64, rid: str
         "PUT /api/option/batch" => return if user.role == ROLE_ROOT { save_settings(req, true)? } else { forbidden() },
         "DELETE /api/log" => return if user.role == ROLE_ROOT { clean_logs(query)? } else { forbidden() },
         "GET /api/log" => return list_logs(query, .None)?,
+        "GET /api/channel/test" => return test_all()?,
+        "GET /api/channel/update_balance" => return weigh_all()?,
+        "DELETE /api/channel/disabled" | "POST /api/channel/disabled/clear" => return delete_disabled()?,
+        "POST /api/channel/batch" => return change_many(req, "delete")?,
+        "POST /api/channel/status/batch" => return change_many(req, "status")?,
+        "POST /api/channel/batch/tag" => return change_many(req, "tag")?,
+        "POST /api/channel/fix" => return check_channels()?,
+        "GET /api/log/export" => return export_logs(query, .None)?,
         "GET /api/log/stat" => return log_stat(query, .None)?,
         "GET /api/channel" | "GET /api/channel/search" => return list_channels(query)?,
         "GET /api/user" | "GET /api/user/search" => return list_users(query)?,
@@ -148,9 +242,12 @@ pub fn answer(req: http.Request, path: str, web_dir: str, started: i64, rid: str
     if parts.len() == 5 && parts[2] == "channel" && route == "POST /api/channel/${parts[3]}/status" {
         return set_channel_status(id_of(parts[3]), req)?
     }
+    if parts.len() == 5 && parts[2] == "channel" && route == "POST /api/channel/copy/${parts[4]}" { return copy_channel(id_of(parts[4]), query)? }
+    if parts.len() == 6 && route == "GET /api/channel/update_balance/task/${parts[5]}" { return show_weighing(parts[5])? }
     if parts.len() >= 4 && (parts[2] == "user" || parts[2] == "redemption") {
         let id = id_of(parts[3])
         if route == "GET /api/user/$id" { return show_user(user, id) }
+        if route == "DELETE /api/user/$id/2fa" || route == "POST /api/user/$id/2fa/disable" { return reset_two_step(user, id, req)? }
         if route == "DELETE /api/user/$id" || route == "POST /api/user/$id/delete" { return delete_user(user, id, req)? }
         if route == "DELETE /api/redemption/$id" || route == "POST /api/redemption/$id/delete" { return delete_code(id)? }
         if route == "GET /api/redemption/$id" {
@@ -186,8 +283,18 @@ pub fn names(list: [str]) -> str {
     jlist(out)
 }
 
+@derive(std.Json)
+priv struct ChatPreset { name: str = "", url: str = "" }
+
+/// The chat presets in the original's form: one object for each, with the name as its only key.
+priv fn chats_of(presets: str) -> str {
+    let out: Vec<str> = []
+    for p in std.json.decode<Vec<ChatPreset>>(presets) ?? [] { out.push("{${jstr(p.name)}:${jstr(p.url)}}") }
+    jlist(out)
+}
+
 /// Settings this version cannot change yet, at New API's defaults.
-priv const STATUS_DEFAULTS: str = "\"chats\":[{\"Cherry Studio\":\"cherrystudio://providers/api-keys?v=1&data={cherryConfig}\"},{\"AionUI\":\"aionui://provider/add?v=1&data={aionuiConfig}\"},{\"流畅阅读\":\"fluentread\"},{\"CC Switch\":\"ccswitch\"},{\"DeepChat\":\"deepchat://provider/install?v=1&data={deepchatConfig}\"},{\"AQBot\":\"aqbot://providers?{aqbotConfig}\"},{\"Lobe Chat 官方示例\":\"https://chat-preview.lobehub.com/?settings={\\\"keyVaults\\\":{\\\"openai\\\":{\\\"apiKey\\\":\\\"{key}\\\",\\\"baseURL\\\":\\\"{address}/v1\\\"}}}\"},{\"AI as Workspace\":\"https://aiaw.app/set-provider?provider={\\\"type\\\":\\\"openai\\\",\\\"settings\\\":{\\\"apiKey\\\":\\\"{key}\\\",\\\"baseURL\\\":\\\"{address}/v1\\\",\\\"compatibility\\\":\\\"strict\\\"}}\"},{\"AMA 问天\":\"ama://set-api-key?server={address}&key={key}\"},{\"OpenCat\":\"opencat://team/join?domain={address}&token={key}\"}],\"custom_currency_exchange_rate\":1,\"custom_currency_symbol\":\"¤\",\"default_use_auto_group\":false,\"discord_client_id\":\"\",\"enable_batch_update\":false,\"enable_drawing\":true,\"enable_task\":true,\"github_client_id\":\"\",\"linuxdo_client_id\":\"\",\"linuxdo_minimum_trust_level\":0,\"log_export_enabled\":false,\"mj_notify_enabled\":false,\"oidc_authorization_endpoint\":\"\",\"oidc_client_id\":\"\",\"oidc_display_name\":\"OIDC\",\"passkey_allow_insecure\":false,\"passkey_attachment\":\"\",\"passkey_display_name\":\"New API\",\"passkey_rp_id\":\"localhost\",\"passkey_rp_ids\":[\"localhost\"],\"passkey_user_verification\":\"preferred\",\"quota_remind_enabled\":true,\"quota_remind_threshold\":1000,\"telegram_bot_name\":\"\",\"telegram_oauth_configured\":false,\"turnstile_site_key\":\"\",\"wechat_qrcode\":\"\""
+priv const STATUS_DEFAULTS: str = "\"enable_batch_update\":false,\"enable_drawing\":true,\"enable_task\":true,\"mj_notify_enabled\":false,\"passkey_allow_insecure\":false,\"passkey_attachment\":\"\",\"passkey_display_name\":\"New API\",\"passkey_rp_id\":\"localhost\",\"passkey_rp_ids\":[\"localhost\"],\"passkey_user_verification\":\"preferred\",\"telegram_bot_name\":\"\",\"telegram_oauth_configured\":false,\"wechat_qrcode\":\"\""
 
 /// A list setting as JSON, or an empty list while its switch is off.
 priv fn shown_list(key: str, on: str) -> str needs { sql.Db } { if setting_on(on) { setting(key) } else { "[]" } }
@@ -200,20 +307,24 @@ priv fn status(started: i64) -> http.Response needs { sql.Db } {
     let out = "{\"setup\":${is_set_up()},\"start_time\":$started,\"version\":${jstr(VERSION)},\"system_name\":${jstr(setting("SystemName"))},"
     out.push("\"logo\":${jstr(setting("Logo"))},\"theme\":\"default\",\"footer_html\":${jstr(setting("Footer"))},")
     out.push("\"docs_link\":${jstr(setting("general_setting.docs_link"))},\"quota_per_unit\":$QUOTA_PER_UNIT,")
-    out.push("\"display_in_currency\":true,\"quota_display_type\":\"USD\",\"price\":${jnum(std.num.parse_f64(setting("Price").trim()) ?? 7.3)},\"usd_exchange_rate\":${jnum(std.num.parse_f64(setting("USDExchangeRate").trim()) ?? 7.3)},\"stripe_unit_price\":8,")
+    out.push("\"display_in_currency\":${setting("general_setting.quota_display_type") != "TOKENS"},\"quota_display_type\":${jstr(setting("general_setting.quota_display_type"))},\"custom_currency_symbol\":${jstr(setting("general_setting.custom_currency_symbol"))},\"custom_currency_exchange_rate\":${jnum(std.num.parse_f64(setting("general_setting.custom_currency_exchange_rate").trim()) ?? 1.0)},\"price\":${jnum(std.num.parse_f64(setting("Price").trim()) ?? 7.3)},\"usd_exchange_rate\":${jnum(std.num.parse_f64(setting("USDExchangeRate").trim()) ?? 7.3)},\"stripe_unit_price\":8,")
     out.push("\"self_use_mode_enabled\":${setting_on("SelfUseModeEnabled")},\"demo_site_enabled\":${setting_on("DemoSiteEnabled")},")
-    out.push("\"register_enabled\":${setting_on("RegisterEnabled")},\"password_login_enabled\":true,")
+    out.push("\"register_enabled\":${setting_on("RegisterEnabled")},\"password_login_enabled\":${setting_on("PasswordLoginEnabled")},")
     out.push("\"password_register_enabled\":${setting_on("PasswordRegisterEnabled")},\"password_login_encryption_enabled\":false,")
-    out.push("\"email_verification\":false,\"turnstile_check\":false,\"github_oauth\":false,\"discord_oauth\":false,")
-    out.push("\"linuxdo_oauth\":false,\"oidc_enabled\":false,\"telegram_oauth\":false,\"wechat_login\":false,\"passkey_login\":false,")
-    out.push("\"checkin_enabled\":false,\"default_collapse_sidebar\":${setting_on("DefaultCollapseSidebar")},")
+    out.push("\"email_verification\":${setting_on("EmailVerificationEnabled")},\"turnstile_check\":${setting_on("TurnstileCheckEnabled")},\"turnstile_site_key\":${jstr(setting("TurnstileSiteKey"))},\"github_oauth\":${setting_on("GitHubOAuthEnabled")},\"github_client_id\":${jstr(setting("GitHubClientId"))},\"discord_oauth\":${setting_on("discord.enabled")},\"discord_client_id\":${jstr(setting("discord.client_id"))},")
+    out.push("\"linuxdo_oauth\":${setting_on("LinuxDOOAuthEnabled")},\"linuxdo_client_id\":${jstr(setting("LinuxDOClientId"))},\"linuxdo_minimum_trust_level\":${setting_int("LinuxDOMinimumTrustLevel")},\"oidc_enabled\":${setting_on("oidc.enabled")},\"oidc_client_id\":${jstr(setting("oidc.client_id"))},\"oidc_authorization_endpoint\":${jstr(setting("oidc.authorization_endpoint"))},\"oidc_display_name\":${jstr(oidc_name())},\"telegram_oauth\":false,\"wechat_login\":false,\"passkey_login\":false,")
+    out.push("\"quota_remind_enabled\":${setting_on("QuotaRemindEnabled")},\"quota_remind_threshold\":${setting_int("QuotaRemindThreshold")},")
+    out.push("\"checkin_enabled\":${setting_on("checkin_setting.enabled")},\"default_collapse_sidebar\":${setting_on("DefaultCollapseSidebar")},")
     out.push("\"user_agreement_enabled\":${!setting("legal.user_agreement").trim().is_empty()},\"privacy_policy_enabled\":${!setting("legal.privacy_policy").trim().is_empty()},\"HeaderNavModules\":\"\",\"SidebarModulesAdmin\":\"\",")
     out.push("\"announcements_enabled\":${setting_on("console_setting.announcements_enabled")},\"announcements\":${shown_list("list.announcements", "console_setting.announcements_enabled")},")
     out.push("\"api_info_enabled\":${setting_on("console_setting.api_info_enabled")},\"api_info\":${shown_list("list.api_info", "console_setting.api_info_enabled")},")
     out.push("\"faq_enabled\":${setting_on("console_setting.faq_enabled")},\"faq\":${shown_list("list.faq", "console_setting.faq_enabled")},")
     out.push("\"uptime_kuma_enabled\":${setting_on("console_setting.uptime_kuma_enabled")},\"server_address\":${jstr(setting("ServerAddress"))},")
-    out.push("\"enable_data_export\":${setting_on("DataExportEnabled")},\"data_export_default_time\":${jstr(setting("DataExportDefaultTime"))},\"log_max_range_days\":${setting_int("log_setting.max_range_days")},")
+    out.push("\"enable_data_export\":${setting_on("DataExportEnabled")},\"data_export_default_time\":${jstr(setting("DataExportDefaultTime"))},\"log_export_enabled\":${setting_on("log_setting.user_export_enabled")},\"log_max_range_days\":${setting_int("log_setting.max_range_days")},")
     out.push("\"hidden\":${jlist(hidden)},")
+    let presets = setting("list.chats")
+    out.push("\"chat_presets\":$presets,\"chats\":${chats_of(presets)},")
+    out.push("\"default_use_auto_group\":${setting_on("DefaultUseAutoGroup")},")
     out.push(STATUS_DEFAULTS)
     out.push("}")
     ok_data(out)
