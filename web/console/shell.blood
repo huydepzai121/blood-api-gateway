@@ -101,6 +101,7 @@ pub fn draw_layers(s: State, mut v: web.View<Msg>) {
     }
     match s.sheet {
         .None => {},
+        .Look => draw_look(s, mut v),
         .Key(id) => draw_key_sheet(s, id, mut v),
         .PickProvider => draw_picker(s, mut v),
         .Channel(id) => draw_channel_sheet(s, id, mut v),
@@ -117,6 +118,7 @@ pub fn draw_layers(s: State, mut v: web.View<Msg>) {
     }
     match s.dialog {
         .None => {},
+        .Hunt => draw_hunt(s, mut v),
         .ClearChat => confirm_dialog(s, "Clear chat history?", "All playground messages saved in this browser will be removed. This cannot be undone.", "Clear", mut v),
         .LeaveEdit => confirm_dialog(s, "Unsaved changes", "You have unsaved changes. Are you sure you want to leave?", "Leave", mut v),
         .DeleteKey(id) => draw_delete_key(s, id, mut v),
@@ -328,7 +330,7 @@ priv fn draw_header(s: State, mut v: web.View<Msg>) {
                     v.attr("type", "button")
                     v.attr("data-slot", "button")
                     v.attr("aria-label", "Search")
-                    v.on_click(.Unavailable)
+                    v.on_click(.HuntOpen)
                     icon(mut v, "search", "16", "absolute start-1.5 top-1/2 -translate-y-1/2")
                     leaf(mut v, "span", "ms-4", "Search")
                     v.kbd { v =>
@@ -370,7 +372,7 @@ priv fn draw_header(s: State, mut v: web.View<Msg>) {
                     v.attr("type", "button")
                     v.attr("data-slot", "sheet-trigger")
                     v.attr("aria-label", "Open theme settings")
-                    v.on_click(.Unavailable)
+                    v.on_click(.OpenSheet(.Look))
                     icon(mut v, "palette", "24", "size-[1.2rem]")
                 }
                 v.button { v =>
@@ -403,16 +405,16 @@ priv fn draw_sidebar(s: State, mut v: web.View<Msg>) {
     v.div { v =>
         v.class("group peer text-sidebar-foreground hidden md:block")
         v.attr("data-state", if s.collapsed { "collapsed" } else { "expanded" })
-        v.attr("data-collapsible", if s.collapsed { "icon" } else { "" })
-        v.attr("data-variant", "inset")
+        v.attr("data-collapsible", if s.collapsed { s.dress_value(D_FOLD) } else { "" })
+        v.attr("data-variant", s.dress_value(D_SIDE))
         v.attr("data-side", "left")
         v.attr("data-slot", "sidebar")
         v.div { v =>
-            v.class(SIDE_GAP)
+            v.class(if s.dress[D_SIDE.to_u64()] == 2 { SIDE_GAP_PLAIN } else { SIDE_GAP })
             v.attr("data-slot", "sidebar-gap")
         }
         v.div { v =>
-            v.class(SIDE_BOX)
+            v.class(if s.dress[D_SIDE.to_u64()] == 2 { SIDE_BOX_PLAIN } else { SIDE_BOX })
             v.attr("data-slot", "sidebar-container")
             v.attr("data-side", "left")
             v.div { v =>

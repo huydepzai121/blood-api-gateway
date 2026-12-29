@@ -168,6 +168,7 @@ pub enum Menu {
 @derive(Copy, Eq, Show)
 pub enum Sheet {
     None
+    Look
     /// Key being edited, or 0 for a new one.
     Key(i64)
     PickProvider
@@ -196,6 +197,8 @@ pub enum Sheet {
 @derive(Copy, Eq, Show)
 pub enum Dialog {
     None
+    /// The search over all pages.
+    Hunt
     CcSwitch
     ClearChat
     LeaveEdit
@@ -387,6 +390,7 @@ pub enum Field {
     KeyCount
     KeyModels
     KeyGroupWord
+    HuntWord
     KeyIps
     ChannelName
     ChannelOrg
@@ -516,6 +520,16 @@ pub enum Msg {
     KeepCode(CodeRef)
     Go(Route)
     Unavailable
+    /// A part of the look (`D_…`) and the choice, or the usual one again. `UndressAll` puts everything back.
+    Dress(u32, u32)
+    Undress(u32)
+    UndressAll
+    /// Folds the sidebar to icons (0) or away (1), or out (2).
+    Fold(u32)
+    /// A line of the search: the pointer is on it, or it was chosen.
+    HuntOpen
+    HuntAt(u64)
+    HuntGo(u64)
     /// Shows this example on the home page and stops the round.
     ShowDemo(u32)
     /// Another period of the rankings, by its place in `RANK_PERIODS`.
@@ -1062,6 +1076,12 @@ pub struct State {
     /// One of `THEMES`, and whether the device prefers dark.
     pub theme: str = "system"
     pub device_dark: bool = false
+    /// The choice of every part of the look, places in `dress_values`.
+    pub dress: [u32; 8] = DRESS_USUAL
+    /// The browser knows whether the sidebar was folded, so the site's own wish does not count.
+    pub fold_kept: bool = false
+    pub hunt_word: str = ""
+    pub hunt_at: u64 = 0
     pub route: Route = .SignIn
     pub auth: Auth = .Checking
     pub token: str = ""

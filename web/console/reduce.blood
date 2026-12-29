@@ -38,6 +38,10 @@ priv const TIMER_TASKS: u32 = 800020000
 priv const TIMER_WEIGH: u32 = 800030000
 priv const STORE_LANG: u32 = 12
 priv const STORE_THEME: u32 = 15
+priv const STORE_FOLD: u32 = 32
+/// One for each of `DRESS_KEYS` from here on.
+priv const STORE_DRESS: u32 = 40
+priv const FOLD_KEY: str = "sidebar_state"
 priv const MEDIA_DARK: u32 = 16
 priv const THEME_KEY: str = "newapi:theme:v1:mode"
 priv const LANG_KEY: str = "i18nextLng"
@@ -286,6 +290,8 @@ pub fn init(mut s: State, mut cmds: web.Cmds<Msg>) {
     cmds.match_media(MEDIA_PHONE, "(max-width: 767px)")
     cmds.match_media(MEDIA_DARK, "(prefers-color-scheme: dark)")
     cmds.storage_get(STORE_THEME, THEME_KEY)
+    for i in 0..DRESS_KEYS.len() { cmds.storage_get(STORE_DRESS + i.to_u32(), DRESS_KEYS[i]) }
+    cmds.storage_get(STORE_FOLD, FOLD_KEY)
     cmds.clock(CLOCK_ID)
     cmds.storage_get(STORE_PREFS, PREFS_KEY)
     cmds.storage_get(STORE_LANG, LANG_KEY)
@@ -762,6 +768,50 @@ priv fn State.recount(mut s: State) {
     s.paging.total = s.square.listed().len().to_i64()
 }
 
+priv fn fold(mut s: State, away: bool, mut cmds: web.Cmds<Msg>) {
+    s.collapsed = away
+    s.fold_kept = true
+    cmds.storage_set(FOLD_KEY, if away { "false" } else { "true" })
+}
+
+priv fn hunt_open(mut s: State, mut cmds: web.Cmds<Msg>) {
+    s.menu = .None
+    s.dialog = .Hunt
+    s.hunt_word = ""
+    s.hunt_at = 0
+    cmds.focus_sel("#hunt-word")
+}
+
+priv fn hunt_go(mut s: State, i: u64, mut cmds: web.Cmds<Msg>) {
+    let all = s.hunted()
+    if i >= all.len() { return }
+    let path = all[i].path.clone()
+    s.dialog = .None
+    if path.starts_with("theme:") {
+        s.theme = THEMES[std.num.parse_u64(path[6..path.len()]) ?? 0].0.clone()
+        cmds.storage_set(THEME_KEY, s.theme)
+        use_theme(s, mut cmds)
+        return
+    }
+    go(mut s, route_of(path), mut cmds)
+}
+
+/// The keys of the search; the text goes to its box.
+priv fn hunt_key(mut s: State, key: str, mut cmds: web.Cmds<Msg>) -> bool {
+    let count = s.hunted().len()
+    match key {
+        "ArrowDown" => if s.hunt_at + 1 < count { s.hunt_at += 1 },
+        "ArrowUp" => if s.hunt_at > 0 { s.hunt_at -= 1 },
+        "Home" => s.hunt_at = 0,
+        "End" => s.hunt_at = if count > 0 { count - 1 } else { 0 },
+        "Enter" => hunt_go(mut s, s.hunt_at, mut cmds),
+        _ => return false,
+    }
+    cmds.prevent_default()
+    if s.dialog == Dialog.Hunt { cmds.scroll_to_sel("#hunt-${s.hunt_at}", false) }
+    true
+}
+
 priv fn use_theme(s: State, mut cmds: web.Cmds<Msg>) {
     let dark = s.theme == "dark" || (s.theme == "system" && s.device_dark)
     cmds.set_doc_attr("class", if dark { "font-inter dark" } else { "font-inter light" })
@@ -1085,6 +1135,7 @@ pub fn State.field_text(s: State, field: Field) -> str {
         .KeyCount => s.key_form.count.clone(),
         .KeyModels => s.key_form.models.clone(),
         .KeyGroupWord => s.key_groups.word.clone(),
+        .HuntWord => s.hunt_word.clone(),
         .KeyIps => s.key_form.ips.clone(),
         .ChannelName => s.channel_form.name.clone(),
         .ChannelOrg => s.channel_form.org.clone(),
@@ -1322,6 +1373,10 @@ priv fn typed(mut s: State, field: Field, move text: str, mut cmds: web.Cmds<Msg
         .KeyCount => s.key_form.count = text,
         .KeyModels => s.key_form.models = text,
         .KeyGroupWord => s.key_groups.word = text,
+        .HuntWord => {
+            s.hunt_word = text
+            s.hunt_at = 0
+        }
         .KeyIps => s.key_form.ips = text,
         .ChannelName => {
             s.channel_form.name = text
@@ -1559,10 +1614,13 @@ priv fn signed_out(mut s: State, mut cmds: web.Cmds<Msg>) {
     let device_dark = s.device_dark
     let square = s.square.clone()
     let lang = s.lang.clone()
+    let dress = s.dress
+    let collapsed = s.collapsed
+    let fold_kept = s.fold_kept
     let texts = s.texts.clone()
     let came_by = s.came_by.clone()
     let door = s.door.clone()
-    s = State { door, came_by, demo_still: s.demo_still, rank_period: s.rank_period, theme, device_dark, square, lang, texts, route: here, auth: .Out, mobile: phone, narrow: thin, last_call: last, now, tz_min: tz, origin, site, seen, seen_news }
+    s = State { door, came_by, demo_still: s.demo_still, rank_period: s.rank_period, theme, device_dark, dress, collapsed, fold_kept, square, lang, texts, route: here, auth: .Out, mobile: phone, narrow: thin, last_call: last, now, tz_min: tz, origin, site, seen, seen_news }
     s.toast.id = toast_id
     visit(mut s, here, mut cmds)
     cmds.replace_state(s.path())
@@ -2847,9 +2905,28 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             s.menu = .None
             toast(mut s, false, "Not part of this version yet", mut cmds)
         }
-        .ToggleSidebar => if s.mobile { s.nav_open = !s.nav_open } else { s.collapsed = !s.collapsed },
+        .ToggleSidebar => if s.mobile { s.nav_open = !s.nav_open } else { fold(mut s, !s.collapsed, mut cmds) },
         .CloseNav => s.nav_open = false,
         .TogglePublicNav => s.nav_open = !s.nav_open,
+        .Dress(part, choice) => choose_dress(mut s, part, choice, mut cmds),
+        .Undress(part) => if part.to_u64() < DRESS_USUAL.len() { choose_dress(mut s, part, DRESS_USUAL[part.to_u64()], mut cmds) },
+        .UndressAll => {
+            fold(mut s, false, mut cmds)
+            for i in 0u32..8u32 { choose_dress(mut s, i, DRESS_USUAL[i.to_u64()], mut cmds) }
+            s.theme = "system"
+            cmds.storage_set(THEME_KEY, s.theme)
+            use_theme(s, mut cmds)
+        }
+        .Fold(way) => {
+            fold(mut s, way < 2, mut cmds)
+            if way < 2 { choose_dress(mut s, D_FOLD, way, mut cmds) }
+        }
+        .HuntOpen => hunt_open(mut s, mut cmds),
+        .HuntAt(i) => {
+            if s.hunt_at == i { return false }
+            s.hunt_at = i
+        }
+        .HuntGo(i) => hunt_go(mut s, i, mut cmds),
         .UseTheme(i) => {
             s.menu = .None
             s.theme = THEMES[i].0.clone()
@@ -3350,7 +3427,7 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             if s.busy { return false }
             s.busy = true
             match s.dialog {
-                .CcSwitch | .HumanCheck | .AuditEntry(_) | .AuditFilters | .LogDetails(_) | .News(_) | .ExportLogs | .RateSet | .Rate => {},
+                .Hunt | .CcSwitch | .HumanCheck | .AuditEntry(_) | .AuditFilters | .LogDetails(_) | .News(_) | .ExportLogs | .RateSet | .Rate => {},
                 .ClearChat => {
                     s.play.log.clear()
                     s.play.editing = 0
@@ -4014,7 +4091,7 @@ priv fn open_sheet(mut s: State, sheet: Sheet, mut cmds: web.Cmds<Msg>) {
             }
             cmds.focus_sel("#name")
         }
-        .Model | .SquareFilters | .SquareModel | .GroupDetail | .GroupGuide | .None => {},
+        .Look | .Model | .SquareFilters | .SquareModel | .GroupDetail | .GroupGuide | .None => {},
     }
     s.sheet = sheet
 }
@@ -4038,6 +4115,15 @@ pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool 
             s.device_dark = on
             use_theme(s, mut cmds)
             return false
+        }
+        .Storage(STORE_FOLD, text) => {
+            if text.is_empty() { return false }
+            s.fold_kept = true
+            s.collapsed = text == "false"
+        }
+        .Storage(n, text) if n >= STORE_DRESS && n < STORE_DRESS + 8 => {
+            if text.is_empty() { return false }
+            kept_dress(mut s, n - STORE_DRESS, text, mut cmds)
         }
         .Storage(STORE_THEME, text) => {
             for t in THEMES { if t.0 == text { s.theme = text.clone() } }
@@ -4078,6 +4164,12 @@ pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool 
                 cmds.focus_sel("#square-search")
                 return false
             }
+            if k.key.lower() == "k" && (k.mods & 10) != 0 && s.auth == Auth.In && !is_public(s.route) {
+                cmds.prevent_default()
+                if s.dialog == Dialog.Hunt { s.dialog = .None } else { hunt_open(mut s, mut cmds) }
+                return true
+            }
+            if s.dialog == Dialog.Hunt && k.key != "Escape" { return if k.composing { false } else { hunt_key(mut s, k.key, mut cmds) } }
             if k.key != "Escape" { return false }
             if s.menu != Menu.None {
                 s.menu = .None
@@ -4547,7 +4639,7 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
             let first = s.site.version.is_empty()
             s.site = (std.json.decode<SiteReply>(body) ?? SiteReply {}).data.clone()
             if first && s.auth == Auth.In { s.wishes = NoticeForm.of(s.user.setting, s.site.purse()) }
-            if first && s.site.default_collapse_sidebar { s.collapsed = true }
+            if first && s.site.default_collapse_sidebar && !s.fold_kept { s.collapsed = true }
             cmds.set_title(s.site.system_name)
             if first && is_chat(s.route) { load_chat(mut s, mut cmds) }
         }

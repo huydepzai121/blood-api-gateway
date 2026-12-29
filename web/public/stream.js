@@ -214,6 +214,19 @@
   };
   hooks.turnstile = { mounted: human, updated: human, destroyed: forget };
 
+  // A slim scroll bar for the box in front of it, whose own bar is hidden.
+  const bar = (el) => {
+    const box = el.previousElementSibling, thumb = el.firstElementChild;
+    if (!box || !thumb) return;
+    const room = box.clientHeight, all = box.scrollHeight;
+    el.style.visibility = all > room ? "" : "hidden";
+    // Two pixels of padding around the thumb.
+    const size = Math.max(16, (room - 2) * room / all);
+    thumb.style.height = `${size}px`;
+    thumb.style.transform = `translateY(${(room - 2 - size) * box.scrollTop / Math.max(1, all - room)}px)`;
+  };
+  hooks.bar = { mounted(el) { el.previousElementSibling?.addEventListener("scroll", () => bar(el), { passive: true }); bar(el); }, updated: bar };
+
   hooks.pay = {
     onPort(_el, message) {
       const { url, data } = JSON.parse(message);

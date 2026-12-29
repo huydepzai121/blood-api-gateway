@@ -20,6 +20,7 @@ It is a modified version, started in December 2026, and not an official New API 
 - Playground: streamed replies, editing, asking again, parameters, reasoning, export.
 - Usage Logs with details, time ranges, columns and CSV export, Audit Logs, and System Info with servers, background tasks and log cleanup.
 - The console in seven languages: English, Vietnamese, Chinese (simplified and traditional), French, Japanese and Russian.
+- A search over all pages (Ctrl K), and theme settings: colours, letters, corners, density, sidebar, width and direction.
 - System settings: all 39 pages open and save. Settings that nothing uses yet say so when saved.
 - `POST /v1/chat/completions`, `/v1/messages` (Claude) and `/v1beta/models/...:generateContent` (Gemini), to channels that speak any of the three, plain and streaming, with tools, images and thinking.
 - `/v1/completions`, `/v1/embeddings`, `/v1/responses` and `/v1/moderations`, to channels in the OpenAI format only.
@@ -32,7 +33,7 @@ It is a modified version, started in December 2026, and not an official New API 
 - Sign-in through Telegram, WeChat and custom OAuth providers, passkeys.
 - Payment through Creem or Waffo, and Epay with RSA signatures.
 - E-mail needs a server with TLS 1.3 and a valid certificate; there is no way to skip the check, and no NTLM sign-in.
-- Theme settings, site search, exports of tables other than the usage logs, batch and tag modes of the channel list, upstream model updates, model and price sync.
+- Exports of tables other than the usage logs, batch and tag modes of the channel list, upstream model updates, model and price sync.
 - Saved but without effect: drawing, worker proxy, io.net, Grok, disk cache and performance monitor, keep-alive pings, dashboard defaults, model price table (prices are set under Models), log files.
 - Session affinity follows the two standard rules only, the thinking blacklist takes no `re:` patterns, and scheduled tests run one at a time.
 - Thinking effort is taken from the request and from the usual name endings, but not from `@effort:` or `@thinking:` in a model name, nor from DeepSeek's `-none`, `-low` and `-max` endings.
@@ -72,7 +73,7 @@ python3 tools/billing.py                           # see its first lines
 RUN=folder node tools/settings-flow.cjs             # own database
 RUN=folder node tools/formats.mjs                   # official OpenAI, Claude and Gemini clients
 node tools/flow.cjs http://localhost:3000 shots     # empty database
-node tools/{account,auth,chat,playground,square,pay,stripe,twofa,checkin,audit,logs,system,plans,channels,notices,groups,cache,currency}-flow.cjs # a test server; the first lines of each say what it needs
+node tools/{account,auth,chat,playground,square,pay,stripe,twofa,checkin,audit,logs,system,plans,channels,notices,groups,cache,currency,look}-flow.cjs # a test server; the first lines of each say what it needs
 ```
 
 The browser tests need Playwright. They change settings and balances, so never run them against a real server.
