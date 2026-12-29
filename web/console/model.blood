@@ -87,6 +87,14 @@ pub enum KeyUse {
 pub enum Menu {
     None
     PassDomain
+    /// Deployments: the line of a deployment, the filter, and the choices in the forms.
+    RigRow(u64)
+    RigState
+    RigKind
+    RigSpots
+    RigMoney
+    RigBox
+    RigStream
     /// The payment settings: a line of a list, the money of a product, and shop and product in Waffo Pancake.
     GateRow(u64)
     CreemMoney
@@ -197,6 +205,8 @@ pub enum Sheet {
     Model
     /// Vendor being edited, or 0 for a new one.
     Vendor(i64)
+    /// A new deployment.
+    Rig
     /// On the Group Pricing page: all about the group `GroupDesk.detail`, and the guide.
     GroupDetail
     GroupGuide
@@ -251,6 +261,9 @@ pub enum Dialog {
     DashPrefs
     DeleteModel(i64)
     DeleteVendor(i64)
+    /// About the deployment `RigDesk.id`; the last one ends the deployment at this place in the list.
+    Rig(RigForm)
+    DeleteRig(u64)
     /// On the Group Pricing page: special ratios for one more group, and one special ratio.
     RateSet
     Rate
@@ -553,6 +566,8 @@ pub enum Field {
     OptionCell(u64, u64)
     GateFind
     GatePart(u32)
+    RigWord
+    RigPart(u32)
     Group(GroupField)
 }
 
@@ -799,6 +814,7 @@ pub enum Msg {
     GatePick(u64)
     GateBare
     GateJson
+    Rig(RigAct)
     /// Makes a shop and a product in Waffo Pancake; `true` also without a return address.
     PancakeMake(bool)
     /// Makes a product in Waffo Pancake for the plan being edited.
@@ -1215,6 +1231,7 @@ pub struct State {
     pub option_tab: u32 = 0
     pub gp: GroupDesk = GroupDesk {}
     pub gates: GateDesk = GateDesk {}
+    pub rigs: RigDesk = RigDesk {}
     /// Interface language, and its texts by their English wording (empty for English).
     pub lang: str = "en"
     pub texts: Map<str, str> = Map.new()
@@ -1453,6 +1470,7 @@ pub fn State.open(init_state: str) -> State {
 /// Logs show 100 lines a page, 20 on a phone, the admin lists 10 on a phone, and other lists 20.
 pub fn first_page(r: Route, narrow: bool) -> Paging {
     let short = r == Route.Channels || r == Route.Users || r == Route.Codes || r == Route.Plans || r == Route.Models || r == Route.Vendors
+    if r == Route.Deployments { return Paging { size: if narrow { 8 } else { 10 } } }
     Paging { size: if r == Route.Logs || r == Route.Drawings || r == Route.Tasks { if narrow { 20 } else { 100 } } else if short && narrow { 10 } else { 20 } }
 }
 

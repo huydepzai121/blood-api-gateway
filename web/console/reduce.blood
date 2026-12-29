@@ -35,6 +35,8 @@ priv const TIMER_THOUGHT: u32 = 800_000_000
 priv const TIMER_ORDERS: u32 = 800000001
 priv const TIMER_DEMO: u32 = 800000002
 priv const TIMER_SHOPS: u32 = 800040000
+const TIMER_RIG: u32 = 800050000
+const TIMER_RIG_TYPING: u32 = 800060000
 priv const TIMER_CLEAN: u32 = 800000003
 priv const TIMER_NODES: u32 = 800010000
 priv const TIMER_TASKS: u32 = 800020000
@@ -184,6 +186,8 @@ pub enum Ask {
     /// The products in Waffo Pancake, and a new one for a plan.
     PlanItems
     NewPlanItem
+    /// About deployments.
+    Rig(RigAsk)
     /// The shops in Waffo Pancake, and a new shop with a product.
     Shops
     NewShop
@@ -245,6 +249,7 @@ pub struct Call {
 priv fn is_list(ask: Ask) -> bool {
     match ask {
         .CleanTask | .Nodes | .ActiveTasks | .TaskHistory | .LinkModels | .Catalog | .HealthAll | .Ranks | .HealthOne | .Keys | .Channels | .Logs | .Audit | .Drawings | .Works | .Found | .Person | .Stat | .Users | .Groups | .Codes | .Plans | .Subs | .Offers | .OwnSubs | .Me | .Sessions | .Orders | .Quote(_) | .Usage | .Models | .Vendors | .Options | .Uptime | .PageText => true,
+        .Rig(a) => a != RigAsk.Save && a != RigAsk.Drop,
         _ => false,
     }
 }
@@ -355,6 +360,7 @@ priv fn visit(mut s: State, to: Route, mut cmds: web.Cmds<Msg>) {
         let to_works = next == Route.Drawings || next == Route.Tasks
         if to_works || (from_works && next == Route.Logs) { s.log = LogFilter { mine: s.log.mine && (from_works || s.route == Route.Logs) } }
         if to_works { s.works = WorkBook {} }
+        s.rigs = RigDesk { trusted: s.rigs.trusted }
     }
     s.route = next
     s.menu = .None
@@ -758,6 +764,7 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
             s.loading = true
             send(mut s, .Vendors, "GET", "/api/vendors/search?$page&keyword=${web.percent_encode(s.vendor_word.trim())}", "", mut cmds)
         }
+        .Deployments => load_rigs(mut s, mut cmds),
         .DashUsers => load_usage(mut s, "/api/data/users", s.now - s.dash.rank_days * DAY, s.now, "", mut cmds),
         .Profile => {
             send(mut s, .Me, "GET", "/api/user/self", "", mut cmds)
@@ -1283,6 +1290,8 @@ pub fn State.field_text(s: State, field: Field) -> str {
         .VendorIcon => s.vendor_form.icon.clone(),
         .Option(i) => s.option_text(i),
         .GateFind => s.gates.find.clone(),
+        .RigWord => s.rigs.word.clone(),
+        .RigPart(n) => s.rigs.part(n.to_u64()),
         .GatePart(n) => s.gates.part(n.to_u64()),
         .OptionCell(row, col) => s.option_rows[row][col].clone(),
         .Group(f) => match f {
@@ -1428,6 +1437,11 @@ priv fn typed(mut s: State, field: Field, move text: str, mut cmds: web.Cmds<Msg
         .OptionCell(row, col) => if row < s.option_rows.len() { s.option_rows[row][col] = text },
         .Group(f) => type_group(mut s, f, text),
         .GateFind => s.gates.find = text,
+        .RigWord => {
+            s.rigs.word = text
+            cmds.timeout(TIMER_SEARCH, 500)
+        }
+        .RigPart(n) => rig_typed(mut s, n.to_u64(), text, mut cmds),
         .GatePart(n) => if n.to_u64() < s.gates.parts.len() { s.gates.parts[n.to_u64()] = text },
         .KeyName => {
             s.key_form.name = text
@@ -3068,6 +3082,13 @@ priv fn menu_selector(m: Menu, s_mobile: bool) -> str {
         .CreemMoney => "#menu-creem-money",
         .Shop => "#menu-shop",
         .ShopItem => "#menu-shop-item",
+        .RigRow(i) => "#menu-rig-$i",
+        .RigState => "#menu-rig-state",
+        .RigKind => "#rig-100",
+        .RigSpots => "#rig-101",
+        .RigMoney => "#menu-rig-money",
+        .RigBox => "#menu-rig-box",
+        .RigStream => "#menu-rig-stream",
     }
 }
 
@@ -3560,6 +3581,7 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
         }
         .GateBare => s.gates.parts[1] = "",
         .GateJson => s.gates.json = !s.gates.json,
+        .Rig(act) => rig_act(mut s, act, mut cmds),
         .PancakeMake(sure) => {
             if s.gates.making || s.gates.looking || !s.pancake_ready() { return false }
             let back = s.gate("WaffoPancakeReturnURL").trim().clone()
@@ -3875,6 +3897,8 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                     let how = "remove_from_channels=${s.drop_from_channels}&remove_pricing=${s.drop_price}"
                     send(mut s, .DropModel, "DELETE", "/api/models/$id?$how", "", mut cmds)
                 }
+                .Rig(_) => s.busy = false,
+                .DeleteRig(i) => if i < s.rigs.rows.len() { send(mut s, .Rig(.Drop), "DELETE", "/api/deployments/${web.percent_encode(s.rigs.rows[i].id)}", "", mut cmds) } else { s.busy = false },
                 .DeleteVendor(id) => send(mut s, .DropVendor, "DELETE", "/api/vendors/$id", "", mut cmds),
             }
         }
@@ -4536,6 +4560,7 @@ priv fn open_sheet(mut s: State, sheet: Sheet, mut cmds: web.Cmds<Msg>) {
             }
             cmds.focus_sel("#name")
         }
+        .Rig => open_new_rig(mut s, mut cmds),
         .Look | .Model | .SquareFilters | .SquareModel | .GroupDetail | .GroupGuide | .None => {},
     }
     s.sheet = sheet
@@ -4672,6 +4697,11 @@ pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool 
                     s.demo_fading = false
                     if s.demo_round { play_demo(mut s, mut cmds) }
                 }
+            } else if id > TIMER_RIG && id < TIMER_RIG + 10_000 {
+                if id == TIMER_RIG + s.rigs.turn && s.rigs.again && s.dialog == Dialog.Rig(.Logs) { read_rig_text(mut s, mut cmds) }
+                return false
+            } else if id == TIMER_RIG_TYPING {
+                rig_typing_done(mut s, mut cmds)
             } else if id == TIMER_SHOPS {
                 let (merchant, key) = s.pancake_keys()
                 if !merchant.is_empty() && !key.is_empty() && s.gates.asked != "$merchant|$key" { read_shops(mut s, .None, mut cmds) }
@@ -5724,6 +5754,7 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
                 send(mut s, .OwnSubs, "GET", "/api/subscription/self", "", mut cmds)
             }
         }
+        .Rig(what) => rig_answer(mut s, what, r, body, mut cmds),
         .Shops => {
             s.gates.looking = false
             if (std.json.decode<PayState>(body) ?? PayState {}).message != "success" {

@@ -71,6 +71,9 @@ pub fn draw_gate_part(s: State, item: Item, i: u64, mut v: web.View<Msg>) {
         "WaffoPancakeStoreID" => {
             pancake_box(s, mut v)
         }
+        "model_deployment.ionet.api_key" => {
+            draw_rig_key(s, i, mut v)
+        }
         _ => {},
     }
 }

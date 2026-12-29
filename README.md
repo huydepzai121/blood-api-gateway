@@ -17,6 +17,7 @@ It is a modified version, started in December 2026, and not an official New API 
 - Notices of a low balance and of channels that were turned off or on, by e-mail, webhook, Bark or Gotify, with a filter (SSRF protection) on the addresses people may enter.
 - Models, their prices, and vendors. Model Square with filters, price table and a page for each model.
 - Users: list, create, edit, enable, disable, promote, delete, adjust quota.
+- Deployments at io.net: the list, starting one, its details, containers and logs, changing, renaming, extending and ending it.
 - Redemption codes, the wallet, invitation rewards, and online top-up through Stripe Checkout, Creem, Waffo, Waffo Pancake or an Epay gateway with MD5 or RSA signatures.
 - Subscription plans: bought with balance, through Epay, Stripe, Creem or Waffo Pancake, or given by an administrator; quotas that fill up again, group changes while a plan lasts, a limit per person, and the choice of what pays first.
 - Playground: streamed replies, editing, asking again, parameters, reasoning, export.
@@ -31,14 +32,14 @@ It is a modified version, started in December 2026, and not an official New API 
 
 ## What does not work yet
 
-- Pages: Deployments, Plugins, Request processing. System Info has no management of log files, and logs leave out request policy decisions.
+- Pages: Plugins, Request processing. System Info has no management of log files, and logs leave out request policy decisions.
 - Sign-in through Telegram, WeChat and custom OAuth providers.
 - Payment methods named by a react-icons name show no picture; a picture address works.
 - Passkey attestation is not checked, and domains are not compared with the public suffix list. Tested with Chromium's virtual authenticator, not with a real device.
 - E-mail needs a server with TLS 1.3 and a valid certificate; there is no way to skip the check, and no NTLM sign-in.
 - Exports of tables other than the usage logs, batch and tag modes of the channel list, upstream model updates, model and price sync.
 - Tasks of other providers (Kling, Suno, Vidu and so on), which the original runs as JavaScript plugins. Sora through `/v1/responses`, the notification address of a Midjourney order, and prices of tasks in steps or by formula.
-- Saved but without effect: worker proxy, io.net, Grok, disk cache and performance monitor, dashboard defaults (as in the original), model price table (prices are set under Models), log files.
+- Saved but without effect: worker proxy, Grok, disk cache and performance monitor, dashboard defaults (as in the original), model price table (prices are set under Models), log files.
 - Session affinity follows the two standard rules only, the thinking blacklist takes no `re:` patterns, and scheduled tests run one at a time.
 - Thinking effort is taken from the request and from the usual name endings, but not from `@effort:` or `@thinking:` in a model name, nor from DeepSeek's `-none`, `-low` and `-max` endings.
 - Prices for images and audio, and prices in steps or by formula, are missing. The rows on the Group Pricing page can be dragged with a mouse only; on a phone use the arrows.
@@ -46,7 +47,7 @@ It is a modified version, started in December 2026, and not an official New API 
 - Model pages leave out the rate limit table, because the original fills it with example figures.
 - Buttons for unfinished features answer "Not part of this version yet".
 - Notices are drawn as Markdown without raw HTML, formulas or diagrams. Balances and usage follow the display currency; the price of a model is always typed in dollars.
-- Payment, e-mail, sign-in services, Midjourney, Sora, Claude, Gemini and Uptime Kuma were tested against stand-in servers only, never with real accounts.
+- Payment, e-mail, sign-in services, io.net, Midjourney, Sora, Claude, Gemini and Uptime Kuma were tested against stand-in servers only, never with real accounts.
 - Blood is pre-alpha and its TLS code has not been audited. Do not put this on the public internet with real keys yet.
 
 ## Run
@@ -63,7 +64,7 @@ Then open http://localhost:3000. The server listens on this computer only, unles
 
 `NODE_NAME` is the name of this server on System Info.
 
-Only for tests, `STRIPE_URL`, `TURNSTILE_URL`, `RESEND_URL`, `OAUTH_STAND_IN` and `PAY_STAND_IN` name stand-ins for Stripe, Turnstile, Resend, the sign-in services, and Creem with both Waffos.
+Only for tests, `STRIPE_URL`, `TURNSTILE_URL`, `RESEND_URL`, `OAUTH_STAND_IN`, `PAY_STAND_IN` and `IONET_URL` name stand-ins for Stripe, Turnstile, Resend, the sign-in services, Creem with both Waffos, and io.net.
 For Stripe, let it call `https://your-address/api/stripe/webhook` with the events `checkout.session.completed`, `checkout.session.expired`,
 `checkout.session.async_payment_succeeded` and `checkout.session.async_payment_failed`.
 Creem calls `/api/creem/webhook`, Waffo `/api/waffo/webhook`, and Waffo Pancake `/api/waffo-pancake/webhook/test` and `/api/waffo-pancake/webhook/prod`.
@@ -77,6 +78,7 @@ python3 tools/effects.py ./gateway                  # settings that change what 
 python3 tools/ping.py ./gateway                     # pings in quiet streams; own database
 python3 tools/tasks.py ./gateway                    # Midjourney and videos with a stand-in provider; own database
 node tools/gates.mjs http://localhost:3000          # Creem, Waffo, Waffo Pancake and Epay with RSA; see its first lines
+node tools/rigs.mjs http://localhost:3000           # deployments, against tools/mock-ionet.cjs
 python3 tools/billing.py                           # see its first lines
 RUN=folder node tools/settings-flow.cjs             # own database
 RUN=folder node tools/formats.mjs                   # official OpenAI, Claude and Gemini clients

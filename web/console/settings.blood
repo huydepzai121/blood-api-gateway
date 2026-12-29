@@ -452,7 +452,6 @@ pub fn draw_option_menu(s: State, i: u64, mut v: web.View<Msg>) {
 // ── JSON ─────────────────────────────────────────────────────────────────────
 
 pub fn json_editor(s: State, item: Item, i: u64, value: str, mut v: web.View<Msg>) {
-    let good = value.trim().is_empty() || is_json(value)
     v.div { v =>
         v.class("grid gap-2")
         v.attr("data-slot", "form-item")
@@ -464,81 +463,91 @@ pub fn json_editor(s: State, item: Item, i: u64, value: str, mut v: web.View<Msg
                 v.text(item.label)
             }
         }
-        v.div { v =>
-            v.class(CODE_BOX)
-            v.attr("data-slot", "form-control")
-            box(mut v, "bg-muted/30 flex h-8 items-center justify-between border-b px-2") { v =>
-                box(mut v, "text-muted-foreground flex min-w-0 items-center gap-1.5 text-xs font-medium") { v =>
-                    icon(mut v, "braces", "24", "h-3.5 w-3.5")
-                    leaf(mut v, "span", "", "JSON")
-                }
-                box(mut v, "flex items-center gap-2") { v =>
-                    if good {
-                        span(mut v, "flex items-center gap-1 text-xs text-emerald-600") { v =>
-                            icon(mut v, "circle-check", "24", "h-3.5 w-3.5")
-                            v.text("JSON")
-                        }
-                    } else {
-                        span(mut v, "text-destructive flex items-center gap-1 text-xs") { v =>
-                            icon(mut v, "circle-alert", "24", "h-3.5 w-3.5")
-                            v.text("Invalid JSON")
-                        }
-                    }
-                    v.button { v =>
-                        v.class(CODE_BUTTON)
-                        v.attr("type", "button")
-                        v.attr("data-slot", "button")
-                        v.on_click(.CopyOption(i))
-                        icon(mut v, if s.copied == i.to_i64() + 1 { "check" } else { "copy" }, "24", "mr-1 h-3.5 w-3.5")
-                        v.text("Copy")
-                    }
-                    v.button { v =>
-                        v.class(CODE_BUTTON)
-                        v.attr("type", "button")
-                        v.attr("data-slot", "button")
-                        v.on_click(.FormatOption(i))
-                        icon(mut v, "code-xml", "24", "mr-1 h-3.5 w-3.5")
-                        v.text("Format JSON")
-                    }
-                }
+        json_code(value, "opt-$i", item.key, "", item.rows == 1, s.copied == i.to_i64() + 1, .CopyOption(i), .FormatOption(i), .Option(i), mut v)
+        option_help(s, item, value, mut v)
+    }
+}
+
+pub fn json_code(value: str, id: str, name: str, hint: str, low: bool, copied: bool, copy: Msg, tidy: Msg, field: Field, mut v: web.View<Msg>) {
+    let blank = value.trim().is_empty()
+    let good = blank || is_json(value)
+    let off = blank && !hint.is_empty()
+    v.div { v =>
+        v.class(CODE_BOX)
+        v.attr("data-slot", "form-control")
+        box(mut v, "bg-muted/30 flex h-8 items-center justify-between border-b px-2") { v =>
+            box(mut v, "text-muted-foreground flex min-w-0 items-center gap-1.5 text-xs font-medium") { v =>
+                icon(mut v, "braces", "24", "h-3.5 w-3.5")
+                leaf(mut v, "span", "", "JSON")
             }
-            box(mut v, if item.rows == 1 { CODE_AREA_LOW } else { CODE_AREA }) { v =>
-                v.div { v =>
-                    v.class("json-code-editor-yace text-foreground h-full font-mono text-xs leading-5")
-                    v.attr("style", "position: relative; box-sizing: border-box; overflow: auto; font-size: 0.75rem; font-family: Menlo, Consolas, 'Liberation Mono', Monaco, monospace; line-height: 1.25rem; min-height: 100%; padding: 0.5rem 0.75rem 0.5rem 2ch;")
-                    v.textarea { v =>
-                        v.class("json-code-editor-textarea")
-                        v.attr("id", "opt-$i")
-                        v.attr("name", item.key)
-                        v.attr("spellcheck", "false")
-                        v.attr("autocapitalize", "off")
-                        v.attr("autocomplete", "off")
-                        v.attr("style", "line-height: inherit; background: none; position: absolute; width: 100%; height: 100%; z-index: 1; resize: none; caret-color: currentcolor; padding: inherit; outline: none; font-size: inherit; font-family: inherit; box-sizing: border-box; border: none; top: 0; left: 0; color: inherit; -webkit-text-fill-color: transparent;")
-                        v.prop_str("value", value)
-                        v.on_input(.Type(.Option(i)))
+            box(mut v, "flex items-center gap-2") { v =>
+                if good {
+                    span(mut v, "flex items-center gap-1 text-xs text-emerald-600") { v =>
+                        icon(mut v, "circle-check", "24", "h-3.5 w-3.5")
+                        v.text("JSON")
                     }
-                    v.pre { v =>
-                        v.class("json-code-editor-highlight")
-                        v.attr("aria-hidden", "true")
-                        v.attr("style", "line-height: inherit; position: relative; padding: 0; width: 100%; margin: 0; pointer-events: none; box-sizing: border-box; font-family: inherit;")
-                        for (kind, text) in json_tokens(value) {
-                            if kind.is_empty() {
-                                v.text(text)
-                            } else {
-                                leaf(mut v, "span", "yace-tok yace-tok--$kind", text)
-                            }
-                        }
+                } else {
+                    span(mut v, "text-destructive flex items-center gap-1 text-xs") { v =>
+                        icon(mut v, "circle-alert", "24", "h-3.5 w-3.5")
+                        v.text("Invalid JSON")
                     }
-                    v.pre { v =>
-                        v.class("json-code-editor-lines")
-                        v.attr("aria-hidden", "true")
-                        v.attr("style", "line-height: inherit; position: absolute; width: 1ch; height: 100%; padding: inherit; padding-left: 0; padding-right: 0; margin: 0; top: 0; left: 0; pointer-events: none; box-sizing: border-box; font-family: inherit; opacity: .3; text-align: right;")
-                        v.text(line_numbers(value))
-                    }
+                }
+                v.button { v =>
+                    v.class(CODE_BUTTON)
+                    v.attr("type", "button")
+                    v.attr("data-slot", "button")
+                    v.disabled(off)
+                    v.on_click(copy)
+                    icon(mut v, if copied { "check" } else { "copy" }, "24", "mr-1 h-3.5 w-3.5")
+                    v.text("Copy")
+                }
+                v.button { v =>
+                    v.class(CODE_BUTTON)
+                    v.attr("type", "button")
+                    v.attr("data-slot", "button")
+                    v.disabled(off)
+                    v.on_click(tidy)
+                    icon(mut v, "code-xml", "24", "mr-1 h-3.5 w-3.5")
+                    v.text("Format JSON")
                 }
             }
         }
-        option_help(s, item, value, mut v)
+        box(mut v, if low { CODE_AREA_LOW } else { CODE_AREA }) { v =>
+            v.div { v =>
+                v.class("json-code-editor-yace text-foreground h-full font-mono text-xs leading-5")
+                v.attr("style", "position: relative; box-sizing: border-box; overflow: auto; font-size: 0.75rem; font-family: Menlo, Consolas, 'Liberation Mono', Monaco, monospace; line-height: 1.25rem; min-height: 100%; padding: 0.5rem 0.75rem 0.5rem 2ch;")
+                v.textarea { v =>
+                    v.class("json-code-editor-textarea")
+                    v.attr("id", id)
+                    v.attr("name", name)
+                    v.attr("placeholder", hint)
+                    v.attr("spellcheck", "false")
+                    v.attr("autocapitalize", "off")
+                    v.attr("autocomplete", "off")
+                    v.attr("style", "line-height: inherit; background: none; position: absolute; width: 100%; height: 100%; z-index: 1; resize: none; caret-color: currentcolor; padding: inherit; outline: none; font-size: inherit; font-family: inherit; box-sizing: border-box; border: none; top: 0; left: 0; color: inherit; -webkit-text-fill-color: transparent;")
+                    v.prop_str("value", value)
+                    v.on_input(.Type(field))
+                }
+                v.pre { v =>
+                    v.class("json-code-editor-highlight")
+                    v.attr("aria-hidden", "true")
+                    v.attr("style", "line-height: inherit; position: relative; padding: 0; width: 100%; margin: 0; pointer-events: none; box-sizing: border-box; font-family: inherit;")
+                    for (kind, text) in json_tokens(value) {
+                        if kind.is_empty() {
+                            v.text(text)
+                        } else {
+                            leaf(mut v, "span", "yace-tok yace-tok--$kind", text)
+                        }
+                    }
+                }
+                v.pre { v =>
+                    v.class("json-code-editor-lines")
+                    v.attr("aria-hidden", "true")
+                    v.attr("style", "line-height: inherit; position: absolute; width: 1ch; height: 100%; padding: inherit; padding-left: 0; padding-right: 0; margin: 0; top: 0; left: 0; pointer-events: none; box-sizing: border-box; font-family: inherit; opacity: .3; text-align: right;")
+                    v.text(line_numbers(value))
+                }
+            }
+        }
     }
 }
 

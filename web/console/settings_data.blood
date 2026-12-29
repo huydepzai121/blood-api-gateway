@@ -70,7 +70,7 @@ pub const SECTIONS: [Section; 39] = [
 ]
 
 /// Settings the gateway or the console acts on. The others are kept, and used by nothing yet.
-pub const WORKING: [str; 185] = [
+pub const WORKING: [str; 187] = [
     "MjAccountFilterEnabled",
     "MjActionCheckSuccessEnabled",
     "MjForwardUrlEnabled",
@@ -256,6 +256,8 @@ pub const WORKING: [str; 185] = [
     "WaffoPancakeStoreID",
     "WaffoPancakeProductID",
     "WaffoPancakeReturnURL",
+    "model_deployment.ionet.enabled",
+    "model_deployment.ionet.api_key",
 ]
 
 priv fn open(class: str) -> Item { Item { part: .Open, options: class.clone() } }
@@ -800,6 +802,9 @@ priv fn models_model_deployment() -> Vec<Item> {
     [
         open(SET_FORM),
         toggle("model_deployment.ionet.enabled", "Enable io.net deployments", "Enable io.net model deployment service in console"),
+        when("model_deployment.ionet.enabled", "true", "grid min-w-0 gap-x-5 gap-y-6 lg:col-span-2 lg:grid-cols-2 lg:[&>[data-slot=alert]]:col-span-2 [&>[data-slot=form-item]]:min-w-0"),
+        gate("model_deployment.ionet.api_key"),
+        end(),
         end(),
     ]
 }

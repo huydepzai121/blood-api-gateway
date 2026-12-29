@@ -46,7 +46,7 @@ pub fn State.preset_range(s: State, n: u64) -> (i64, i64) {
 
 /// What stands before the dot in `State.columns_off` for the open page.
 pub fn State.column_page(s: State) -> str {
-    match s.route { .Audit => "audit", .Drawings => "draw", .Tasks => "task", .Channels => "channel", .Keys => "key", .Users => "user", .Codes => "code", .Models => "model", .Vendors => "vendor", _ => "log" }
+    match s.route { .Audit => "audit", .Drawings => "draw", .Tasks => "task", .Channels => "channel", .Keys => "key", .Users => "user", .Codes => "code", .Models => "model", .Vendors => "vendor", .Deployments => "rig", _ => "log" }
 }
 
 // The tables whose columns can be hidden: what each column is called and how wide it is.
@@ -74,7 +74,7 @@ pub fn usual_columns_off() -> Vec<str> {
 }
 
 priv fn page_columns(page: str) -> Vec<(str, i64)> {
-    let all: [(str, i64)] = match page { "key" => KEY_COLUMNS, "user" => USER_COLUMNS, "code" => CODE_COLUMNS, "model" => MODEL_COLUMNS, "vendor" => VENDOR_COLUMNS, _ => [] }
+    let all: [(str, i64)] = match page { "key" => KEY_COLUMNS, "user" => USER_COLUMNS, "code" => CODE_COLUMNS, "model" => MODEL_COLUMNS, "vendor" => VENDOR_COLUMNS, "rig" => RIG_COLUMNS, _ => [] }
     let out: Vec<(str, i64)> = []
     for (name, w) in all { out.push((name.clone(), w)) }
     out
@@ -82,7 +82,7 @@ priv fn page_columns(page: str) -> Vec<(str, i64)> {
 
 /// How wide the columns that show are together, the boxes for marking rows included.
 priv fn State.columns_width(s: State, page: str) -> i64 {
-    let sum: i64 = 40
+    let sum: i64 = if page == "rig" { 0 } else { 40 }
     for (name, w) in page_columns(page) { if !s.hides_column(page, name) { sum += w } }
     sum
 }
@@ -92,7 +92,7 @@ pub fn State.table_style(s: State, page: str) -> str { "min-width: max(100%, ${s
 /// The share of each column that shows. The buttons of a row take what they need.
 pub fn State.column_widths(s: State, page: str) -> Vec<str> {
     let sum = s.columns_width(page).to_f64()
-    let out: Vec<str> = ["${40.0 / sum * 100.0}%"]
+    let out: Vec<str> = if page == "rig" { [] } else { ["${40.0 / sum * 100.0}%"] }
     let all = page_columns(page)
     for i in 0..all.len() {
         if page == "model" && i == 6 { out.push("1%") }
