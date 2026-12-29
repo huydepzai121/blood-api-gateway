@@ -41,6 +41,8 @@ priv struct AuditBody {
     mode: str = "",
     method: str = "",
     scope: str = "",
+    flow_token: str = "",
+    preview: bool = false,
     key: str = "",
     status: i64 = 0,
     count: i64 = 0,
@@ -97,9 +99,10 @@ pub fn Audit.of(req: http.Request, path: str) -> Option<Audit> needs { sql.Db, s
         agent: if agent.len() > 512 { std.text.from_utf8_lossy(std.bytes.of_str(agent)[0..512]) } else { agent },
         ip: caller_ip(req),
     }
-    if asked == "POST /api/user/login" || asked == "POST /api/user/login/2fa" {
+    let by_key = asked == "POST /api/user/login/passkey/finish" || asked == "POST /api/user/passkey/login/finish"
+    if by_key || asked == "POST /api/user/login" || asked == "POST /api/user/login/2fa" {
         a.kind = .Entry
-        a.action = if asked.ends_with("2fa") { "2fa" } else { "password" }
+        a.action = if by_key { "passkey" } else if asked.ends_with("2fa") { "2fa" } else { "password" }
         return .Some(a)
     }
     let .Some(me) = current_user(req) else { return .None }
@@ -132,6 +135,13 @@ pub fn Audit.of(req: http.Request, path: str) -> Option<Audit> needs { sql.Db, s
         "POST /api/user/2fa/enable" => a.own("user.2fa_enable", "Enabled two-factor authentication"),
         "POST /api/user/2fa/disable" => a.own("user.2fa_disable_self", "Disabled two-factor authentication"),
         "POST /api/user/2fa/backup_codes" => a.own("user.2fa_backup_codes", "Regenerated two-factor backup codes"),
+        "POST /api/user/passkey/register/finish" => a.own("user.passkey_register", "Registered a passkey"),
+        "DELETE /api/user/passkey" | "POST /api/user/passkey/remove" => a.own("user.passkey_delete", "Deleted a passkey"),
+        "POST /api/user/passkey/verify/finish" => {
+            a.own("user.security_verify", "Completed security verification")
+            a.params.push(("method", "\"passkey\""))
+            a.params.push(("scope", jstr(ceremony_scope(b.flow_token))))
+        },
         "POST /api/verify" => {
             a.own("user.security_verify", "Completed security verification")
             a.params.push(("method", jstr(b.method)))
@@ -166,6 +176,15 @@ pub fn Audit.of(req: http.Request, path: str) -> Option<Audit> needs { sql.Db, s
         },
         "PUT /api/user" => a.person("user.update", "Updated", id),
         "DELETE /api/user/:id" | "POST /api/user/:id/delete" => a.person("user.delete", "Deleted", id),
+        "DELETE /api/user/:id/reset_passkey" | "POST /api/user/:id/reset_passkey" => {
+            a.done("user.reset_passkey", "Reset the user passkey")
+            a.params.push(("target_user_id", "$id"))
+        },
+        "PUT /api/option/passkey/domains" => {
+            if b.preview { return .None }
+            a.done("option.update", "Updated system setting passkey.rp_id")
+            a.params.push(("key", "\"passkey.rp_id\""))
+        },
         "DELETE /api/user/:id/2fa" | "POST /api/user/:id/2fa/disable" => {
             a.done("user.2fa_disable", "Force-disabled two-factor authentication for the user")
             a.params.push(("target_user_id", "$id"))

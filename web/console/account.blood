@@ -2103,7 +2103,9 @@ pub fn draw_bind_email(s: State, mut v: web.View<Msg>) {
 }
 
 priv fn factor_card(s: State, steps: bool, mut v: web.View<Msg>) {
-    let on = steps && s.two.now.enabled
+    let on = if steps { s.two.now.enabled } else { s.pass.now.enabled }
+    let busy = s.pass.errand == PassErrand.Enroll
+    let off = busy || !s.pass.ready || !s.pass.able
     let hint = "Add an extra layer of security to your account"
     v.div { v =>
         v.class(PANEL)
@@ -2160,7 +2162,7 @@ priv fn factor_card(s: State, steps: bool, mut v: web.View<Msg>) {
                                         leaf(mut v, "span", "min-w-0 truncate leading-normal", "Disabled")
                                     }
                                 }
-                                if on && s.two.now.locked {
+                                if on && steps && s.two.now.locked {
                                     v.span { v =>
                                         v.class(CARD_BADGE_BAD)
                                         v.attr("data-slot", "status-badge")
@@ -2173,15 +2175,20 @@ priv fn factor_card(s: State, steps: bool, mut v: web.View<Msg>) {
                                     }
                                 }
                             }
-                            leaf(mut v, "p", "text-muted-foreground text-sm", if on { "Backup codes remaining: ${s.two.now.backup_codes_remaining}" } else if steps { hint } else { "Last used: Not used yet" })
+                            leaf(mut v, "p", "text-muted-foreground text-sm", if !steps { last_pass(s) } else if on { "Backup codes remaining: ${s.two.now.backup_codes_remaining}" } else { hint.clone() })
                         }
                     }
-                    if !steps {
+                    if !steps && !on {
                         v.button { v =>
                             v.class(WIDE_PRIMARY)
                             v.attr("type", "button")
+                            v.attr("id", "key-on")
                             v.attr("data-slot", "button")
-                            v.on_click(.Unavailable)
+                            v.disabled(off)
+                            v.on_click(.AskProof(.KeyOn))
+                            if busy {
+                                icon(mut v, "loader-circle", "24", "mr-2 h-4 w-4 animate-spin")
+                            }
                             v.text("Enable Passkey")
                         }
                     } else if !on {
@@ -2196,7 +2203,29 @@ priv fn factor_card(s: State, steps: bool, mut v: web.View<Msg>) {
                         }
                     }
                 }
-                if on {
+                if on && !steps {
+                    box(mut v, "flex flex-col gap-3 border-t pt-6 sm:flex-row xl:flex-col 2xl:flex-row") { v =>
+                        v.button { v =>
+                            v.class(STEP_DISABLE)
+                            v.attr("type", "button")
+                            v.attr("id", "key-off")
+                            v.attr("data-slot", "button")
+                            v.on_click(.AskDelete(.KeyOff))
+                            icon(mut v, "triangle-alert", "24", "mr-2 h-4 w-4")
+                            v.text("Remove Passkey")
+                        }
+                    }
+                }
+                if !on && !steps && !s.pass.able {
+                    box(mut v, "bg-muted/60 text-muted-foreground flex items-start gap-3 rounded-md p-4 text-sm") { v =>
+                        icon(mut v, "shield-alert", "24", "mt-0.5 h-4 w-4 flex-shrink-0 text-amber-500")
+                        box(mut v, "") { v =>
+                            leaf(mut v, "p", "text-foreground font-medium", "Passkey not supported on this device")
+                            leaf(mut v, "p", "", "Use a compatible browser or device with biometric authentication or a security key to register a Passkey.")
+                        }
+                    }
+                }
+                if on && steps {
                     box(mut v, "flex flex-col gap-3 border-t pt-6 sm:flex-row xl:flex-col 2xl:flex-row") { v =>
                         v.button { v =>
                             v.class(STEP_CODES)
@@ -2285,7 +2314,14 @@ pub fn device_name(agent: str) -> str {
     if system.is_empty() { browser } else { "$browser · $system" }
 }
 
-priv fn method_name(how: str) -> str { if how == "oauth" { "OAuth" } else { "Password" } }
+priv fn method_name(how: str) -> str { match how { "oauth" => "OAuth", "passkey" => "Passkey", _ => "Password" } }
+
+/// When the passkey last signed something.
+priv fn last_pass(s: State) -> str {
+    let .Some(at) = s.pass.now.last_used_at else { return "Last used: Not used yet" }
+    let .Some(t) = (try std.time.parse_rfc3339(at)).ok() else { return "Last used: Not used yet" }
+    "Last used: ${long_ago(s.now - t.ns / 1_000_000_000)}"
+}
 
 /// `44 minutes ago`.
 pub fn long_ago(gap: i64) -> str {

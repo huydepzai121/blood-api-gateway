@@ -36,11 +36,11 @@ const RUN=process.env.RUN||'.'; const w=(p,t=350)=>p.waitForTimeout(t); let bad=
  await go('/system-settings/operations/logs'); await p.click('#clean-logs');await w(p); await p.locator('[role=alertdialog] button, [role=dialog] button').filter({hasText:'Delete logs'}).click();await w(p,3500); ok('logs cleaned',(await body()).includes('Log cleanup progress'),(await body()).slice(-400));
  const T=(await post('/api/user/login',{username:'root',password:'rootpass123'})).data.access_token; const A={Authorization:'Bearer '+T};
  for(const [n,k] of [['good','sk-upstream'],['bad','sk-wrong']]) await post('/api/channel/',{mode:'single',channel:{type:1,name:n,key:k,base_url:'http://127.0.0.1:9100',models:'gpt-4o',group:'default'}},A);
- await go('/channels'); await p.screenshot({path:'n/chan.png'}); const row=n=>p.locator('main div').filter({has:p.getByLabel('Test Channel Connection')}).filter({hasText:n}).filter({hasNotText:n==='good'?'bad':'good'}).last();
+ await go('/channels'); await p.screenshot({path:(process.env.SHOTS||'/tmp')+'/chan.png'}); const row=n=>p.locator('main div').filter({has:p.getByLabel('Test Channel Connection')}).filter({hasText:n}).filter({hasNotText:n==='good'?'bad':'good'}).last();
  await row('good').getByLabel(/Test.*Connection/).first().click();await w(p,900); ok('good channel passes',/"good" test succeeded/.test(await body())); ok('response time shown',!(await row('good').innerText()).includes('Not tested'));
  await row('bad').getByLabel(/Test.*Connection/).first().click();await w(p,900); ok('bad channel says why',(await body()).includes('Incorrect API key provided'));
  await go('/system-settings/auth/basic-auth'); await p.getByRole('switch').filter({}).first().waitFor(); const rg=p.locator('[data-slot=form-item]').filter({hasText:'Registration'}).getByRole('switch').first(); await rg.click(); await p.click('#save-settings');await w(p,600); const st=await status(); ok('registration switch works',!st.register_enabled||!st.password_register_enabled,JSON.stringify([st.register_enabled,st.password_register_enabled]));
- await p.setViewportSize({width:390,height:844}); await go('/system-settings/site/system-info'); ok('no sideways scroll on a phone',await p.evaluate(()=>document.documentElement.scrollWidth)<=390); await p.screenshot({path:'n/m_set.png'});
- }catch(e){console.log('STOPPED',(''+e).slice(0,500));bad++;await p.screenshot({path:'n/sflow_stop.png'})}
+ await p.setViewportSize({width:390,height:844}); await go('/system-settings/site/system-info'); ok('no sideways scroll on a phone',await p.evaluate(()=>document.documentElement.scrollWidth)<=390); await p.screenshot({path:(process.env.SHOTS||'/tmp')+'/m_set.png'});
+ }catch(e){console.log('STOPPED',(''+e).slice(0,500));bad++;await p.screenshot({path:(process.env.SHOTS||'/tmp')+'/sflow_stop.png'})}
  ok('no page errors',!errs.length,errs.join('|')); console.log(bad?bad+' failed':'all ok'); await b.close(); S.kill();
 })();

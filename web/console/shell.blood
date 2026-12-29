@@ -39,6 +39,15 @@ priv fn draw_page(s: State, mut v: web.View<Msg>) {
         v.attr("hidden", "")
         v.attr("data-bw-hook", "open")
     }
+    v.span { v =>
+        v.attr("id", PASS_DEVICE)
+        v.attr("hidden", "")
+        v.attr("data-bw-hook", "passkey")
+    }
+    if s.menu == Menu.PassDomain && s.auth != Auth.In {
+        menu_backdrop(mut v)
+        draw_pass_domains(s, mut v)
+    }
 }
 
 priv fn draw_shell(s: State, mut v: web.View<Msg>) {
@@ -164,6 +173,10 @@ pub fn draw_layers(s: State, mut v: web.View<Msg>) {
         .StepCodes => draw_step_codes(s, mut v),
         .StepOff => draw_step_off(s, mut v),
         .ResetStep(id) => draw_reset_step(s, id, mut v),
+        .PassHelp => draw_pass_help(s, mut v),
+        .DomainChange => draw_domain_change(s, mut v),
+        .KeyOff => plain_confirm("Remove Passkey?", "Removing Passkey will require you to sign in with your password next time. You can re-register anytime.", "Remove", s.busy, mut v),
+        .ResetKey(id) => draw_reset_key(s, id, mut v),
         .Orders => draw_orders(s, mut v),
         .Transfer => draw_transfer(s, mut v),
         .CcSwitch => draw_cc_switch(s, mut v),
@@ -179,6 +192,7 @@ pub fn draw_layers(s: State, mut v: web.View<Msg>) {
             .SquareSort => draw_square_sorts(s, mut v),
             .SquareHead => draw_square_head(s, mut v),
             .OrdersSize => draw_order_sizes(s, mut v),
+            .PassDomain => draw_pass_domains(s, mut v),
             .PageSize => draw_page_sizes(s, mut v),
             .SideChat => draw_side_chats(s, mut v),
             .CcModel(i) => draw_cc_models(s, i, mut v),
@@ -239,6 +253,26 @@ pub fn page_title(title: str, mut v: web.View<Msg>, actions: (mut web.View<Msg>)
         box(mut v, TITLE_ROW) { v =>
             box(mut v, "min-w-0 flex-1") { v =>
                 leaf(mut v, "h2", "truncate text-base font-bold tracking-tight sm:text-lg", title)
+            }
+            box(mut v, TITLE_ACTIONS) { v =>
+                box(mut v, "flex flex-wrap gap-2", actions)
+            }
+        }
+    }
+}
+
+/// The same for a settings page, whose title sits in a line of its own and is a little higher.
+pub fn settings_title(title: str, mut v: web.View<Msg>, actions: (mut web.View<Msg>) -> ()) {
+    box(mut v, "shrink-0 px-3 pt-3 pb-2.5 sm:px-4 sm:pt-5 sm:pb-3") { v =>
+        box(mut v, TITLE_ROW) { v =>
+            box(mut v, "min-w-0 flex-1") { v =>
+                v.h2 { v =>
+                    v.class("truncate text-base font-bold tracking-tight sm:text-lg")
+                    v.span { v =>
+                        v.class("inline-flex max-w-full min-w-0 items-center gap-2 align-middle")
+                        leaf(mut v, "span", "truncate", title)
+                    }
+                }
             }
             box(mut v, TITLE_ACTIONS) { v =>
                 box(mut v, "flex flex-wrap gap-2", actions)

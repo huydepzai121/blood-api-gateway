@@ -239,6 +239,8 @@ priv fn number(move key: str, move label: str, move hint: str, move help: str) -
 priv fn counted(move key: str, move label: str, move unit: str, move help: str) -> Item { Item { part: .Counted, key, label, hint: unit, help } }
 priv fn secret(move key: str, move label: str, move hint: str, move help: str) -> Item { Item { part: .Secret, key, label, hint, help } }
 priv fn area(move key: str, move label: str, move hint: str, move help: str, rows: u32) -> Item { Item { part: .Area, key, label, hint, help, rows } }
+/// The same for a list that is saved with commas and typed line by line.
+priv fn lines(move key: str, move label: str, move hint: str, move help: str, rows: u32) -> Item { Item { part: .Area, key, label, hint, help, rows, options: "lines" } }
 priv fn json_box(move key: str, move label: str, move help: str) -> Item { Item { part: .Json, key, label, help } }
 /// The same with a lower box.
 priv fn json_low(move key: str, move label: str, move help: str) -> Item { Item { part: .Json, key, label, help, rows: 1 } }
@@ -462,13 +464,14 @@ priv fn auth_passkey() -> Vec<Item> {
         field("passkey.rp_display_name", "Passkey display name", "e.g. New API Console", "Human-readable name shown to users during Passkey prompts."),
         open("bg-muted/20 min-w-0 rounded-xl border grid items-start gap-4 space-y-0 p-4 lg:grid-cols-2"),
         words_of("h4", "text-sm font-medium lg:col-span-2", "Passkey domains"),
+        special("pass-domains"),
         field("passkey.rp_id", "Primary Passkey domain", "e.g. example.com", "Enter a domain such as example.com or localhost, without a protocol, port or path. Put addresses with ports in Allowed Passkey websites."),
-        area("passkey.legacy_rp_ids", "Compatible Passkey domains", "www.example.com", "Enter previous domains, one per line, without a protocol, port or path. Different ports on the same domain do not need compatible domains.", 3),
+        lines("passkey.legacy_rp_ids", "Compatible Passkey domains", "www.example.com", "Enter previous domains, one per line, without a protocol, port or path. Different ports on the same domain do not need compatible domains.", 3),
         end(),
         choice("passkey.user_verification", "User Verification", "required=Required|preferred=Recommended|discouraged=Discouraged", "Controls whether user verification (biometrics/PIN) is required during Passkey flows."),
         choice("passkey.attachment_preference", "Device Type Preference", "=Unlimited|platform=Built-in Device|cross-platform=External Device", "Built-in: phone fingerprint/face, or Windows Hello; External: USB security key"),
         toggle("passkey.allow_insecure_origin", "Allow Insecure Origins", "Permit Passkey registration on non-HTTPS origins (only recommended for development)"),
-        area("passkey.origins", "Allowed Passkey websites", "https://example.com", "Enter one website address per line, such as https://example.com. Do not include a page path.", 4),
+        lines("passkey.origins", "Allowed Passkey websites", "https://example.com", "Enter one website address per line, such as https://example.com. Do not include a page path.", 4),
         end(),
     ]
 }

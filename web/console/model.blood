@@ -83,6 +83,7 @@ pub enum KeyUse {
 @derive(Copy, Eq, Show)
 pub enum Menu {
     None
+    PassDomain
     Addresses
     ChatAttach
     ChatKnobs
@@ -197,6 +198,8 @@ pub enum Sheet {
 
 @derive(Copy, Eq, Show)
 pub enum Dialog {
+    PassHelp
+    DomainChange
     None
     /// The search over all pages.
     Hunt
@@ -259,6 +262,8 @@ pub enum Dialog {
     StepCodes
     StepOff
     ResetStep(i64)
+    KeyOff
+    ResetKey(i64)
     /// Moves invitation rewards into the balance.
     Transfer
     Orders
@@ -349,12 +354,16 @@ pub enum Proof {
     StepOff
     /// Switches it off for somebody else.
     ResetStep(i64)
+    /// Adds a passkey, removes it, and removes somebody else's.
+    KeyOn
+    KeyOff
+    ResetKey(i64)
 }
 
 /// The account a change is about, or 0.
 pub fn Proof.user(p: Proof) -> i64 {
     match p {
-        .Manage(id, _) | .DeleteUser(id) | .SaveUser(id) | .ResetStep(id) => id,
+        .Manage(id, _) | .DeleteUser(id) | .SaveUser(id) | .ResetStep(id) | .ResetKey(id) => id,
         _ => 0,
     }
 }
@@ -680,6 +689,12 @@ pub enum Msg {
     SubmitProof
     StepPage(u32)
     StepSure
+    UsePasskey
+    PickProof(Way)
+    PassDomains
+    PickPassDomain(u64)
+    PassHelp
+    FillPassDomain
     SubmitStep
     CopySecret
     CopyBackup
@@ -1049,10 +1064,37 @@ pub struct TwoStep {
 
 /// How the person can prove who they are.
 @derive(Copy, Eq, Show)
-pub enum Way { Asking, Password, Code, Shut }
+pub enum Way { Asking, Password, Code, Passkey, Shut }
+
+/// What a device is asked to sign for.
+@derive(Copy, Eq, Show)
+pub enum PassErrand { None, Enroll, Enter, Prove, Step }
+
+/// Passkeys: what the browser can do, the person's own, and the question a device is answering.
+pub struct PassDesk {
+    pub able: bool = true
+    pub ready: bool = false
+    pub now: PassStatus = PassStatus {}
+    pub errand: PassErrand = .None
+    pub flow: str = ""
+    /// The domain that worked last time, the one picked by hand, and the one being used.
+    pub hint: str = ""
+    pub picked: str = ""
+    pub using: str = ""
+    /// The domains the server offered for this passkey.
+    pub domains: Vec<str> = []
+    pub open: bool = false
+    /// The change of the domains waiting for a yes, and the other settings saved with it.
+    pub change: DomainChange = DomainChange {}
+    pub notice: str = ""
+    pub rest: str = ""
+}
 
 pub struct State {
     pub two: TwoStep = TwoStep {}
+    pub pass: PassDesk = PassDesk {}
+    /// The ways the server accepts, each with whether it can be used now.
+    pub ways: Vec<(Way, bool)> = []
     pub guard: Guard = Guard {}
     pub checkin: Checkin = Checkin {}
     /// The "Settings" card of the profile.
@@ -1280,6 +1322,7 @@ pub fn State.can_prove(s: State) -> bool {
     match s.way {
         .Password => !s.proof_password.is_empty(),
         .Code => s.proof_password.trim().len() >= 6,
+        .Passkey => true,
         _ => false,
     }
 }
@@ -1546,9 +1589,51 @@ pub fn State.is_admin(s: State) -> bool { s.user.role >= ROLE_ADMIN }
 /// The first page after signing in.
 pub fn State.option_text(s: State, i: u64) -> str { if i < s.option_values.len() { s.option_values[i].clone() } else { "" } }
 
+/// Lines or commas, without blanks and repeats, as the server keeps them.
+pub fn comma_list(text: str) -> str {
+    let out: Vec<str> = []
+    for line in text.split("\n") { for part in line.split(",") {
+        let one = part.trim().clone()
+        if !one.is_empty() && !out.contains(one.clone()) { out.push(one) }
+    } }
+    joined(out, ",")
+}
+
+/// What the main domain on the page would be, and whether this address fits it.
+pub fn State.shown_domain(s: State) -> str {
+    let typed = s.option_text(s.option_place("passkey.rp_id")).trim().lower()
+    if typed.is_empty() { s.site.passkey_rp_id.trim().lower() } else { typed }
+}
+
+pub fn State.domain_fits(s: State) -> bool {
+    let d = s.shown_domain()
+    let host = host_of(s.origin).lower()
+    !d.is_empty() && (host == d || host.ends_with(".$d"))
+}
+
+/// The domain the help offers to fill in: the one in use, or this address.
+pub fn State.offered_domain(s: State) -> (str, bool) {
+    let at = s.option_place("passkey.rp_id")
+    let saved = if at < s.option_saved.len() { s.option_saved[at].trim().clone() } else { "" }
+    if !saved.is_empty() { return (saved, true) }
+    if !s.site.passkey_rp_id.is_empty() { return (s.site.passkey_rp_id.clone(), true) }
+    (host_of(s.origin), false)
+}
+
+/// Browsers want a name behind https, or localhost.
+pub fn State.can_hold_passkeys(s: State) -> bool {
+    let host = host_of(s.origin)
+    let digits = true
+    for part in host.split(".") { if (std.num.parse_i64(part) ?? -1) < 0 { digits = false } }
+    !host.is_empty() && !digits && (s.origin.starts_with("https://") || host == "localhost")
+}
+
 /// The value line `i` would be saved with.
 pub fn State.option_now(s: State, i: u64) -> str {
-    if s.option_items[i].part is .Table { rows_json(columns(s.option_items[i]), s.option_rows) } else { s.option_text(i) }
+    let item = s.option_items[i]
+    if item.part is .Table { return rows_json(columns(item), s.option_rows) }
+    if item.part is .Area && item.options == "lines" { return comma_list(s.option_text(i)) }
+    s.option_text(i)
 }
 
 pub fn State.settings_changed(s: State) -> bool {
@@ -1668,6 +1753,33 @@ pub fn State.service_on(s: State, i: u32) -> bool {
 
 pub fn State.service_name(s: State, i: u32) -> str {
     if i == 2 && !s.site.oidc_display_name.trim().is_empty() { s.site.oidc_display_name.trim().clone() } else { SERVICES[i.to_u64()].1 }
+}
+
+/// The domains of passkeys that fit the address of this page.
+pub fn State.pass_domains(s: State) -> Vec<str> {
+    let host = host_of(s.origin).lower()
+    let out: Vec<str> = []
+    for d in if s.pass.domains.is_empty() { s.site.passkey_rp_ids.clone() } else { s.pass.domains.clone() } {
+        let one = d.lower()
+        if host == one || host.ends_with(".$one") { out.push(d.clone()) }
+    }
+    out
+}
+
+pub fn State.pass_domain(s: State) -> str {
+    let all = s.pass_domains()
+    for want in [s.pass.picked.clone(), s.pass.using.clone()] { if all.contains(want.clone()) { return want.clone() } }
+    if all.is_empty() { "" } else { all[0].clone() }
+}
+
+/// `example.com`, from an address.
+pub fn host_of(url: str) -> str {
+    let from = if (try url.find("://")).ok() is .Some(i) { i + 3 } else { 0 }
+    let rest = url[from..url.len()].clone()
+    let end = rest.find("/") ?? rest.len()
+    let host = rest[0..end].clone()
+    let port = host.find(":") ?? host.len()
+    host[0..port].clone()
 }
 
 /// Whether requests that Turnstile guards can go out now.

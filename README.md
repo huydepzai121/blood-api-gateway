@@ -7,6 +7,7 @@ It is a modified version, started in December 2026, and not an official New API 
 
 - First-run setup, sign in, sign up, sign out, session refresh, list of signed-in devices, consent to the user agreement and privacy policy.
 - E-mail through SMTP or Resend: codes for new accounts, password resets, changing the address, address rules. Sign-in through GitHub, Discord, LinuxDO and OpenID Connect, and binding them to an account.
+- Passkeys: sign-in, second step after a password, proof before a sensitive change, and a change of domain that keeps older passkeys working. Keys may be ES256, EdDSA or RS256.
 - Two-factor sign-in with backup codes, Turnstile, daily check-in, and menu entries an administrator hides.
 - The public home page and its footer, Rankings, and chat presets: pages inside the console, apps that open from an API key, CC Switch and AstrLink.
 - Overview and dashboards: balance, usage, charts by model and by user, announcements, API addresses, FAQ, Uptime Kuma status, model health.
@@ -30,8 +31,9 @@ It is a modified version, started in December 2026, and not an official New API 
 ## What does not work yet
 
 - Pages: Task and Drawing Logs, Deployments, Plugins, Request processing. System Info has no management of log files, and logs leave out request policy decisions.
-- Sign-in through Telegram, WeChat and custom OAuth providers, passkeys.
+- Sign-in through Telegram, WeChat and custom OAuth providers.
 - Payment through Creem or Waffo, and Epay with RSA signatures.
+- Passkey attestation is not checked, and domains are not compared with the public suffix list. Tested with Chromium's virtual authenticator, not with a real device.
 - E-mail needs a server with TLS 1.3 and a valid certificate; there is no way to skip the check, and no NTLM sign-in.
 - Exports of tables other than the usage logs, batch and tag modes of the channel list, upstream model updates, model and price sync.
 - Saved but without effect: drawing, worker proxy, io.net, Grok, disk cache and performance monitor, dashboard defaults (as in the original), model price table (prices are set under Models), log files.
@@ -74,10 +76,10 @@ python3 tools/billing.py                           # see its first lines
 RUN=folder node tools/settings-flow.cjs             # own database
 RUN=folder node tools/formats.mjs                   # official OpenAI, Claude and Gemini clients
 node tools/flow.cjs http://localhost:3000 shots     # empty database
-node tools/{account,auth,chat,playground,square,pay,stripe,twofa,checkin,audit,logs,system,plans,channels,notices,groups,cache,currency,look}-flow.cjs # a test server; the first lines of each say what it needs
+node tools/{account,auth,chat,playground,square,pay,stripe,twofa,passkey,checkin,audit,logs,system,plans,channels,notices,groups,cache,currency,look}-flow.cjs # a test server; the first lines of each say what it needs
 ```
 
-The browser tests need Playwright. They change settings and balances, so never run them against a real server.
+The browser tests need Playwright. Browsers allow passkeys on localhost only, so `tools/passkey-flow.cjs` wants `http://localhost:PORT`. They change settings and balances, so never run them against a real server.
 The texts in `web/public/locales` come from New API: `python3 tools/locales.py PATH_TO_NEW_API` renews them.
 
 ## Licence

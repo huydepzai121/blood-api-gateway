@@ -227,6 +227,45 @@
   };
   hooks.bar = { mounted(el) { el.previousElementSibling?.addEventListener("scroll", () => bar(el), { passive: true }); bar(el); }, updated: bar };
 
+  // Passkeys. Port message: {make, reply} with the server's answer, whose bytes are base64url, or {stop}.
+  // Answers: pass "<credential as JSON>", or pass-none "<why>", "cancelled" when the person closed the prompt.
+  // Once at the start: pass-able "no", or the domain that worked last time.
+  const bytes = (text) => Uint8Array.from(atob((text || "").replaceAll("-", "+").replaceAll("_", "/")), (c) => c.charCodeAt(0));
+  const text = (buffer) => buffer ? btoa(Array.from(new Uint8Array(buffer), (b) => String.fromCharCode(b)).join("")).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "") : null;
+  const listed = (all) => all?.map((one) => ({ ...one, id: bytes(one.id) }));
+  let asking = null;
+  hooks.passkey = {
+    mounted(_el, ctx) {
+      if (!window.PublicKeyCredential) return ctx.push("pass-able", "no");
+      let hint = "";
+      try { hint = localStorage.getItem("passkey:last-successful-rp-id") || ""; } catch { /* blocked storage */ }
+      if (hint && hint.length <= 253) ctx.push("pass-able", hint);
+    },
+    async onPort(_el, message, ctx) {
+      const { stop, make, reply } = JSON.parse(message);
+      asking?.abort();
+      if (stop) return;
+      const mine = asking = new AbortController();
+      const answer = (name, data) => { if (asking === mine && !mine.signal.aborted) ctx.push(name, data); };
+      try {
+        if (!navigator.credentials) throw new Error("Passkey is not available in this browser");
+        const o = reply.data.options.publicKey;
+        const publicKey = { ...o, challenge: bytes(o.challenge) };
+        if (o.user) publicKey.user = { ...o.user, id: bytes(o.user.id) };
+        if (o.excludeCredentials) publicKey.excludeCredentials = listed(o.excludeCredentials);
+        if (o.allowCredentials) publicKey.allowCredentials = listed(o.allowCredentials);
+        const got = await navigator.credentials[make ? "create" : "get"]({ publicKey, signal: mine.signal });
+        if (!got) return answer("pass-none", "cancelled");
+        const r = got.response, response = { clientDataJSON: text(r.clientDataJSON) };
+        if (make) Object.assign(response, { attestationObject: text(r.attestationObject), transports: r.getTransports?.() ?? [] });
+        else Object.assign(response, { authenticatorData: text(r.authenticatorData), signature: text(r.signature), userHandle: text(r.userHandle) });
+        answer("pass", JSON.stringify({ id: got.id, rawId: text(got.rawId), type: got.type, response, clientExtensionResults: {} }));
+      } catch (error) {
+        answer("pass-none", error?.name === "NotAllowedError" ? "cancelled" : error?.message || "");
+      }
+    },
+  };
+
   hooks.pay = {
     onPort(_el, message) {
       const { url, data } = JSON.parse(message);

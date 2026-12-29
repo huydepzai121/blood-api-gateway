@@ -27,6 +27,8 @@ pub const FILE_SAVER: str = "file-saver"
 /// Element that opens links to other programs.
 pub const LINK_OPENER: str = "link-opener"
 pub const PAY_FORM: str = "pay-form"
+pub const PASS_DEVICE: str = "pass-device"
+priv const PASS_HINT: str = "passkey:last-successful-rp-id"
 priv const TIMER_SECOND: u32 = 9
 priv const FETCH_WELL_KNOWN: u32 = 19
 priv const TIMER_THOUGHT: u32 = 800_000_000
@@ -79,6 +81,14 @@ pub enum Ask {
     StepCodes
     StepOff
     ResetStep
+    PassStatus
+    PassBegun(PassErrand)
+    PassEntered
+    PassKept
+    DomainsSeen
+    DomainsSaved
+    PassGone
+    ResetKey
     Catalog
     HealthAll
     Ranks
@@ -735,6 +745,7 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
             send(mut s, .Me, "GET", "/api/user/self", "", mut cmds)
             send(mut s, .Sessions, "GET", "/api/user/sessions", "", mut cmds)
             send(mut s, .StepStatus, "GET", "/api/user/2fa/status", "", mut cmds)
+            send(mut s, .PassStatus, "GET", "/api/user/passkey", "", mut cmds)
         }
         .Codes => {
             s.loading = true
@@ -953,6 +964,11 @@ priv fn chat_news(mut s: State, name: str, data: str, mut cmds: web.Cmds<Msg>) -
             keep_chat(s, mut cmds)
         }
         "data" => if s.play.busy { s.play.hear(ms, rest) } else { return false },
+        "pass-able" => {
+            if data == "no" { s.pass.able = false } else { s.pass.hint = data.clone() }
+        }
+        "pass" => if s.pass.errand == PassErrand.None { return false } else { answer_pass(mut s, data, mut cmds) },
+        "pass-none" => pass_failed(mut s, data, mut cmds),
         "person" => {
             s.guard.token = data.clone()
             if s.dialog == Dialog.HumanCheck { if data.is_empty() { s.guard.round += 1 } else { check_in(mut s, mut cmds) } }
@@ -2111,24 +2127,113 @@ priv fn ask_proof(mut s: State, p: Proof, mut cmds: web.Cmds<Msg>) {
     s.proof_problem = ""
     s.way = .Asking
     s.dialog = .Verify
+    fresh_pass(mut s)
     let (scope, _) = proof_scope(s)
     send(mut s, .ProofWays, "GET", "/api/verify/methods?scope=$scope", "", mut cmds)
 }
 
 /// After the password of an account with two-step sign-in.
-priv fn ask_code(mut s: State, flow: str, mut cmds: web.Cmds<Msg>) {
+priv fn ask_code(mut s: State, session: Session, mut cmds: web.Cmds<Msg>) {
     s.route = .Otp
     cmds.replace_state(s.path())
     s.menu = .None
     s.busy = false
     s.password = ""
-    s.door.flow = flow.clone()
+    s.door.flow = session.flow_token.clone()
     s.proof = .Enter
     s.proof_password = ""
     s.proof_problem = ""
-    s.way = .Code
     s.dialog = .Verify
+    fresh_pass(mut s)
+    offer_ways(mut s, session.methods)
     cmds.focus_sel("#proof")
+}
+
+/// Takes over the ways the server accepts and starts on the first that can be used.
+priv fn offer_ways(mut s: State, methods: Vec<ProofWay>) {
+    s.way = .Shut
+    s.ways = []
+    for m in methods {
+        let way = match m.method { "2fa" => Way.Code, "passkey" => Way.Passkey, "password" => Way.Password, _ => continue }
+        s.ways.push((way, m.available))
+        if m.available && s.way == Way.Shut { s.way = way }
+        if m.reason is .Some(why) { s.proof_problem = why.clone() }
+    }
+    if s.way != Way.Shut { s.proof_problem = "" }
+}
+
+/// Forgets the question a device was answering.
+priv fn fresh_pass(mut s: State) {
+    s.pass.errand = .None
+    s.pass.flow = ""
+    s.pass.picked = ""
+    s.pass.using = ""
+    s.pass.domains = []
+    s.pass.open = false
+}
+
+/// Asks the server what the device has to sign.
+priv fn start_pass(mut s: State, errand: PassErrand, wish: str, mut cmds: web.Cmds<Msg>) {
+    s.pass.errand = errand
+    s.pass.flow = ""
+    let domain: Vec<(str, str)> = if wish.is_empty() { [] } else { [("rp_id", json_text(wish))] }
+    let path = match errand {
+        .None => return,
+        .Enroll => "/api/user/passkey/register/begin",
+        .Enter => "/api/user/passkey/login/begin",
+        .Step => {
+            domain.push(("flow_token", json_text(s.door.flow)))
+            "/api/user/login/passkey/begin"
+        }
+        .Prove => {
+            let (scope, context) = proof_scope(s)
+            domain.push(("scope", json_text(scope)))
+            domain.push(("context", context))
+            "/api/user/passkey/verify/begin"
+        }
+    }
+    send(mut s, .PassBegun(errand), "POST", path, json_object(domain), mut cmds)
+}
+
+/// The domain to try first.
+priv fn State.pass_wish(s: State) -> str { if s.pass.picked.is_empty() { s.pass.hint.clone() } else { s.pass.picked.clone() } }
+
+/// Sends what the device answered back to the server.
+priv fn answer_pass(mut s: State, credential: str, mut cmds: web.Cmds<Msg>) {
+    let flow = json_text(s.pass.flow)
+    let body = json_object([("flow_token", flow), ("credential", credential.clone())])
+    match s.pass.errand {
+        .None => {},
+        .Enroll => send(mut s, .PassKept, "POST", "/api/user/passkey/register/finish", body, mut cmds),
+        .Enter => send(mut s, .PassEntered, "POST", "/api/user/passkey/login/finish", body, mut cmds),
+        .Prove => send(mut s, .Proved, "POST", "/api/user/passkey/verify/finish", body, mut cmds),
+        .Step => {
+            let both = json_object([("flow_token", json_text(s.door.flow)), ("passkey_flow_token", json_text(s.pass.flow)), ("credential", credential.clone())])
+            send(mut s, .Coded, "POST", "/api/user/login/passkey/finish", both, mut cmds)
+        }
+    }
+}
+
+/// Says why a device did not sign, where the person is looking.
+priv fn pass_failed(mut s: State, why: str, mut cmds: web.Cmds<Msg>) {
+    let errand = s.pass.errand
+    s.pass.errand = .None
+    s.busy = false
+    let left = why == "cancelled"
+    match errand {
+        .None => {},
+        // Someone who closes the prompt knows that they did.
+        .Enroll => if !left { toast(mut s, false, if why.is_empty() { "Failed to register Passkey" } else { why }, mut cmds) },
+        .Enter => toast(mut s, false, if left || why.is_empty() { "Passkey verification was cancelled or timed out" } else { why }, mut cmds),
+        .Prove | .Step => s.proof_problem = if left || why.is_empty() { "Passkey verification was cancelled or timed out" } else { why.clone() },
+    }
+}
+
+/// Remembers which domain worked, for the next time.
+priv fn keep_pass_domain(mut s: State, mut cmds: web.Cmds<Msg>) {
+    if s.pass.using.is_empty() || (s.pass.errand != PassErrand.Enter && s.way != Way.Passkey) { return }
+    s.pass.hint = s.pass.using.clone()
+    cmds.storage_set(PASS_HINT, s.pass.hint)
 }
 
 /// The name of the change being proved and what it is about, as the server wants them.
@@ -2145,6 +2250,9 @@ priv fn proof_scope(s: State) -> (str, str) {
         .StepOn => ("2fa.setup", "{}"),
         .StepCodes => ("2fa.backup_codes.regenerate", "{}"),
         .StepOff => ("2fa.disable", "{}"),
+        .KeyOn => ("passkey.register", "{}"),
+        .KeyOff => ("passkey.delete", "{}"),
+        .ResetKey(id) => ("admin.user.passkey.reset", "{\"user_id\":$id}"),
     }
 }
 
@@ -2152,6 +2260,16 @@ priv fn submit_proof(mut s: State, mut cmds: web.Cmds<Msg>) {
     if s.busy || !s.can_prove() { return }
     s.busy = true
     s.proof_problem = ""
+    if s.way == Way.Passkey {
+        if !s.pass.able {
+            s.busy = false
+            s.proof_problem = "Passkey is not supported on this device"
+            return
+        }
+        let wish = s.pass_wish()
+        start_pass(mut s, if s.proof == Proof.Enter { .Step } else { .Prove }, wish, mut cmds)
+        return
+    }
     let typed = json_text(s.proof_password.trim())
     if s.proof == Proof.Enter {
         send(mut s, .Coded, "POST", "/api/user/login/2fa", json_object([("flow_token", json_text(s.door.flow)), ("method", "\"2fa\""), ("code", typed)]), mut cmds)
@@ -2187,6 +2305,12 @@ priv fn proved(mut s: State, mut cmds: web.Cmds<Msg>) {
             send(mut s, .StepOff, "POST", "/api/user/2fa/disable", "", mut cmds)
         }
         .ResetStep(id) => send(mut s, .ResetStep, "POST", "/api/user/$id/2fa/disable", "", mut cmds),
+        .KeyOn => {
+            s.busy = true
+            start_pass(mut s, .Enroll, "", mut cmds)
+        }
+        .KeyOff => send(mut s, .PassGone, "POST", "/api/user/passkey/remove", "", mut cmds),
+        .ResetKey(id) => send(mut s, .ResetKey, "POST", "/api/user/$id/reset_passkey", "", mut cmds),
         .Manage(id, act) => send(mut s, .Acted(act), "POST", "/api/user/manage", "{\"id\":$id,\"action\":\"${act.word()}\"}", mut cmds),
         .DeleteUser(id) => send(mut s, .DropUser, "POST", "/api/user/$id/delete", "", mut cmds),
         .SaveUser(id) => send_user(mut s, id, mut cmds),
@@ -2415,6 +2539,28 @@ priv fn save_settings(mut s: State, mut cmds: web.Cmds<Msg>) {
         return
     }
     s.busy = true
+    // New passkey domains are looked at first: some passkeys may stop working.
+    if s.option_place("passkey.rp_id") < s.option_items.len() && s.option_items[s.option_place("passkey.rp_id")].key == "passkey.rp_id" {
+        let (moves, rest) = (false, "")
+        for i in 0..s.option_values.len() {
+            let value = s.option_now(i)
+            let key = s.option_items[i].option()
+            if key.is_empty() || value == s.option_saved[i] { continue }
+            if key == "passkey.rp_id" || key == "passkey.legacy_rp_ids" || key == "passkey.origins" {
+                moves = true
+            } else {
+                if !rest.is_empty() { rest.push(",") }
+                rest.push("{\"key\":${json_text(key)},\"value\":${json_text(value)}}")
+            }
+        }
+        if moves {
+            s.pass.rest = rest
+            s.pass.notice = ""
+            s.pass.change = DomainChange {}
+            send_domains(mut s, true, mut cmds)
+            return
+        }
+    }
     // A new discovery address first tells the other addresses.
     for i in 0..s.option_values.len() {
         let at = s.option_now(i).trim().clone()
@@ -2429,6 +2575,26 @@ priv fn save_settings(mut s: State, mut cmds: web.Cmds<Msg>) {
         }
     }
     send_options(mut s, list, mut cmds)
+}
+
+/// Asks what the domains on the page would change, or makes the change that was looked at.
+priv fn send_domains(mut s: State, look: bool, mut cmds: web.Cmds<Msg>) {
+    let fields: Vec<(str, str)> = []
+    for name in ["rp_id", "legacy_rp_ids", "origins"] { fields.push((name.clone(), json_text(s.option_now(s.option_place("passkey.$name"))))) }
+    fields.push(("preview", "$look"))
+    if !look { fields.push(("removal_confirmation", json_text(s.pass.change.removal_confirmation))) }
+    send(mut s, if look { .DomainsSeen } else { .DomainsSaved }, "PUT", "/api/option/passkey/domains", json_object(fields), mut cmds)
+}
+
+/// Reads the page again after a save, which stays as it was opened.
+priv fn settings_kept(mut s: State, mut cmds: web.Cmds<Msg>) {
+    let tab = s.option_tab
+    let desk = std.mem.replace(mut s.gp, GroupDesk {})
+    load(mut s, mut cmds)
+    s.option_tab = tab
+    s.gp = desk
+    send(mut s, .Site, "GET", "/api/status", "", mut cmds)
+    send(mut s, .Notice, "GET", "/api/notice", "", mut cmds)
 }
 
 @derive(std.Json)
@@ -2740,6 +2906,7 @@ priv fn menu_selector(m: Menu, s_mobile: bool) -> str {
         .Account => "#menu-account",
         .AccountPhone => "#menu-account-phone",
         .OrdersSize => "#menu-orders-size",
+        .PassDomain => "#menu-pass-domain",
         .Theme => "#menu-theme",
         .ThemePhone => "#menu-theme-phone",
         .SquareSort => "#menu-square-sort",
@@ -3416,6 +3583,10 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             }
             forget_passwords(mut s)
             s.cc = CcSwitch {}
+            if s.pass.errand != PassErrand.None {
+                cmds.port(PASS_DEVICE, "{\"stop\":true}")
+                s.pass.errand = .None
+            }
             // Giving up the identity check leads back to the address.
             let from = if s.dialog == Dialog.Verify { s.proof } else { Proof.None }
             s.dialog = match from {
@@ -3423,6 +3594,8 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                 .StepCodes => .StepCodes,
                 .StepOff => .StepOff,
                 .ResetStep(id) => .ResetStep(id),
+                .KeyOff => .KeyOff,
+                .ResetKey(id) => .ResetKey(id),
                 _ => .None,
             }
             s.busy = false
@@ -3465,6 +3638,10 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                 .StepCodes => ask_proof(mut s, .StepCodes, mut cmds),
                 .StepOff => if s.two.sure { ask_proof(mut s, .StepOff, mut cmds) } else { s.busy = false },
                 .ResetStep(id) => ask_proof(mut s, .ResetStep(id), mut cmds),
+                .KeyOff => ask_proof(mut s, .KeyOff, mut cmds),
+                .PassHelp => s.busy = false,
+                .DomainChange => send_domains(mut s, false, mut cmds),
+                .ResetKey(id) => ask_proof(mut s, .ResetKey(id), mut cmds),
                 .StepSetup => s.busy = false,
                 .DeleteCode(id) => send(mut s, .DropCode, "POST", "/api/redemption/$id/delete", "", mut cmds),
                 .SwitchPlan(id) => {
@@ -3649,6 +3826,33 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
         .AskProof(p) => ask_proof(mut s, p, mut cmds),
         .StepPage(n) => s.two.page = n,
         .StepSure => s.two.sure = !s.two.sure,
+        .UsePasskey => {
+            if s.busy || s.pass.errand != PassErrand.None { return false }
+            if !s.agree && (s.site.user_agreement_enabled || s.site.privacy_policy_enabled) { return false }
+            let wish = s.pass_wish()
+            start_pass(mut s, .Enter, wish, mut cmds)
+        }
+        .PickProof(way) => {
+            if s.busy { return false }
+            s.way = way
+            s.proof_password = ""
+            s.proof_problem = ""
+            if way != Way.Passkey { cmds.focus_sel("#proof") }
+        }
+        .PassHelp => s.dialog = .PassHelp,
+        .FillPassDomain => {
+            let (domain, _) = s.offered_domain()
+            s.option_values[s.option_place("passkey.rp_id")] = domain
+            let sites = s.option_place("passkey.origins")
+            if s.option_values[sites].trim().is_empty() { s.option_values[sites] = s.origin.clone() }
+            s.dialog = .None
+        }
+        .PassDomains => s.pass.open = !s.pass.open,
+        .PickPassDomain(i) => {
+            let all = s.pass_domains()
+            if i < all.len() { s.pass.picked = all[i].clone() }
+            s.menu = .None
+        }
         .SubmitStep => {
             if s.busy || s.two.code.trim().is_empty() { return false }
             s.busy = true
@@ -4349,7 +4553,7 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
             s.busy = false
             let got = (std.json.decode<SessionReply>(body) ?? SessionReply {}).data
             if got is .Some(session) && session.require_verification {
-                ask_code(mut s, session.flow_token, mut cmds)
+                ask_code(mut s, session.clone(), mut cmds)
             } else if got is .Some(session) {
                 s.password = ""
                 signed_in(mut s, session.clone(), mut cmds)
@@ -4391,7 +4595,7 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
         .Entered => {
             let got = (std.json.decode<SessionReply>(body) ?? SessionReply {}).data
             if got is .Some(session) && session.require_verification {
-                ask_code(mut s, session.flow_token, mut cmds)
+                ask_code(mut s, session.clone(), mut cmds)
                 return
             }
             if got is .Some(session) && !session.access_token.is_empty() {
@@ -4679,6 +4883,7 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
                 for o in got.data { if o.key == key { text = o.value.clone() } }
                 values.push(text)
             }
+            for i in 0..s.option_items.len() { if s.option_items[i].part is .Area && s.option_items[i].options == "lines" { values[i] = values[i].replace(",", "\n") } }
             s.option_values = values
             // Tokens are offered only where they were chosen before, as in the original.
             let coin = s.option_place("general_setting.quota_display_type")
@@ -4695,14 +4900,46 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
             let idle = idle_changes(s)
             let done = if idle.is_empty() { "Settings saved" } else { "Saved, but this version does not use these yet: $idle" }
             if worked(mut s, r, done, mut cmds) {
-                // The page stays as it was opened.
-                let tab = s.option_tab
-                let desk = std.mem.replace(mut s.gp, GroupDesk {})
-                load(mut s, mut cmds)
-                s.option_tab = tab
-                s.gp = desk
-                send(mut s, .Site, "GET", "/api/status", "", mut cmds)
-                send(mut s, .Notice, "GET", "/api/notice", "", mut cmds)
+                settings_kept(mut s, mut cmds)
+            }
+        }
+        .DomainsSeen => {
+            let got = std.json.decode<DomainChangeReply>(body) ?? DomainChangeReply {}
+            let .Some(c) = got.data else {
+                s.busy = false
+                toast(mut s, false, r.message, mut cmds)
+                return
+            }
+            s.pass.change = c.clone()
+            let at = s.option_place("passkey.rp_id")
+            let emptied = !s.option_saved[at].is_empty() && s.option_now(at).trim().is_empty()
+            if c.previous_rp_id != c.effective_rp_id || emptied || !c.removed_rp_ids.is_empty() || c.confirmation_required {
+                s.busy = false
+                s.dialog = .DomainChange
+            } else {
+                send_domains(mut s, false, mut cmds)
+            }
+        }
+        .DomainsSaved => {
+            let got = std.json.decode<DomainChangeReply>(body) ?? DomainChangeReply {}
+            if !r.success && got.data is .Some(c) {
+                // Someone added a passkey in between: look again.
+                s.busy = false
+                s.pass.change = c.clone()
+                s.pass.notice = r.message.clone()
+                s.dialog = .DomainChange
+                return
+            }
+            s.dialog = .None
+            if !r.success {
+                s.busy = false
+                toast(mut s, false, r.message, mut cmds)
+            } else if s.pass.rest.is_empty() {
+                let _ = worked(mut s, r, "Settings saved", mut cmds)
+                settings_kept(mut s, mut cmds)
+            } else {
+                let rest = s.pass.rest.clone()
+                send_options(mut s, rest, mut cmds)
             }
         }
         .CleanLogs => {
@@ -4916,6 +5153,8 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
             let got = (std.json.decode<ProofReply>(body) ?? ProofReply {}).data
             if s.dialog != Dialog.Verify { return }
             if got is .Some(proof) {
+                keep_pass_domain(mut s, mut cmds)
+                s.pass.errand = .None
                 s.proof_token = proof.proof_token.clone()
                 s.proof_password = ""
                 s.dialog = .None
@@ -4930,9 +5169,7 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
             let got = (std.json.decode<ProofWaysReply>(body) ?? ProofWaysReply {}).data
             s.way = .Shut
             if got is .Some(ways) && ways.methods.len() > 0 {
-                let one = ways.methods[0].clone()
-                if one.available { s.way = if one.method == "2fa" { .Code } else { .Password } }
-                s.proof_problem = (one.reason ?? "").clone()
+                offer_ways(mut s, ways.methods)
                 cmds.focus_sel("#proof")
             } else {
                 s.proof_problem = r.message.clone()
@@ -4943,6 +5180,8 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
             if s.proof != Proof.Enter || s.dialog != Dialog.Verify { return }
             let got = (std.json.decode<SessionReply>(body) ?? SessionReply {}).data
             if got is .Some(session) {
+                keep_pass_domain(mut s, mut cmds)
+                s.pass.errand = .None
                 s.dialog = .None
                 s.proof = .None
                 s.proof_password = ""
@@ -4995,6 +5234,50 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
             }
             toast(mut s, false, if r.message.is_empty() { "Check-in failed" } else { r.message }, mut cmds)
         }
+        .PassStatus => {
+            if (std.json.decode<PassStatusReply>(body) ?? PassStatusReply {}).data is .Some(now) {
+                s.pass.now = now.clone()
+                s.pass.ready = true
+            }
+        }
+        .PassBegun(errand) => {
+            if errand != s.pass.errand { return }
+            let got = std.json.decode<PassAskReply>(body) ?? PassAskReply {}
+            if got.data is .Some(ask) {
+                s.pass.flow = ask.flow_token.clone()
+                s.pass.using = ask.options.publicKey.rpId.clone()
+                if !ask.rp_ids.is_empty() { s.pass.domains = ask.rp_ids.clone() }
+                cmds.port(PASS_DEVICE, "{\"make\":${errand == PassErrand.Enroll},\"reply\":$body}")
+            } else if got.code == "PASSKEY_RP_ID_UNAVAILABLE" && s.pass.picked.is_empty() && !s.pass.hint.is_empty() && errand != PassErrand.Enroll {
+                // The domain that worked last time is no longer offered.
+                s.pass.hint = ""
+                cmds.storage_set(PASS_HINT, "")
+                start_pass(mut s, errand, "", mut cmds)
+            } else {
+                pass_failed(mut s, r.message, mut cmds)
+            }
+        }
+        .PassEntered => {
+            s.busy = false
+            let got = (std.json.decode<SessionReply>(body) ?? SessionReply {}).data
+            if got is .Some(session) {
+                keep_pass_domain(mut s, mut cmds)
+                s.pass.errand = .None
+                signed_in(mut s, session.clone(), mut cmds)
+                let to = s.after
+                visit(mut s, to, mut cmds)
+                cmds.replace_state(s.path())
+                toast(mut s, true, "Signed in with Passkey", mut cmds)
+            } else {
+                pass_failed(mut s, r.message, mut cmds)
+            }
+        }
+        .PassKept => {
+            s.pass.errand = .None
+            if worked(mut s, r, "Passkey registered successfully", mut cmds) { load(mut s, mut cmds) }
+        }
+        .PassGone => if worked(mut s, r, "Passkey removed successfully", mut cmds) { load(mut s, mut cmds) },
+        .ResetKey => if worked(mut s, r, "Passkey reset successfully", mut cmds) { load(mut s, mut cmds) },
         .StepStatus => {
             if (std.json.decode<StepStatusReply>(body) ?? StepStatusReply {}).data is .Some(now) {
                 s.two.now = now.clone()

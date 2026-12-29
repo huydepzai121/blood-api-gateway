@@ -103,7 +103,7 @@ priv fn section_at(n: u32) -> Section { SECTIONS[std.num.min(n.to_u64(), SECTION
 
 pub fn draw_settings(s: State, n: u32, mut v: web.View<Msg>) {
     let section = section_at(n)
-    page_title(section.title, mut v) { v =>
+    settings_title(section.title, mut v) { v =>
         if !section.reset.is_empty() {
             v.button { v =>
                 v.class(BTN_SMALL)
@@ -126,8 +126,13 @@ pub fn draw_settings(s: State, n: u32, mut v: web.View<Msg>) {
                 v.on_click(.SaveSettings)
                 if section.path != "billing/group-pricing" {
                     icon(mut v, "save", "24", "")
+                    v.span { v =>
+                        v.attr("data-icon", "inline-start")
+                        v.text(section.save)
+                    }
+                } else {
+                    leaf(mut v, "span", "", section.save)
                 }
-                leaf(mut v, "span", "", section.save)
             }
         }
     }
@@ -193,12 +198,21 @@ priv fn draw_item(s: State, item: Item, i: u64, mut v: web.View<Msg>) {
                     v.attr("id", id)
                     v.attr("name", item.key)
                     v.attr("rows", "${if item.rows > 0 { item.rows } else { 4 }}")
-                    v.attr("placeholder", item.hint)
+                    v.attr("placeholder", if item.key == "passkey.origins" { s.origin.clone() } else { item.hint.clone() })
                     v.attr("data-slot", "form-control")
                     v.prop_str("value", value)
                     v.on_input(.Type(.Option(i)))
                 }
-                option_help(s, item, value, mut v)
+                if item.key == "passkey.origins" && !value.trim().is_empty() && !",${comma_list(value)},".contains(",${s.origin},") {
+                    v.p { v =>
+                        v.class("text-sm text-amber-700 dark:text-amber-400")
+                        v.attr("data-slot", "form-description")
+                        v.attr("aria-live", "polite")
+                        v.text("This list does not include the current website. Add ${s.origin} if users sign in here.")
+                    }
+                } else {
+                    option_help(s, item, value, mut v)
+                }
             }
         }
         .Json => {
@@ -302,7 +316,20 @@ priv fn option_input(s: State, item: Item, i: u64, value: str, kind: str, unit: 
             v.text(if item.key == "USDExchangeRate" && s.option_text(s.option_place("general_setting.quota_display_type")) == "CNY" { "CNY per USD" } else { item.label })
         }
         if unit.is_empty() {
-            plain_input(item, i, value, kind, mut v)
+            if item.key == "passkey.rp_id" && !s.domain_fits() {
+                v.input { v =>
+                    v.class(PASS_AMBER)
+                    v.attr("id", "opt-$i")
+                    v.attr("name", item.key)
+                    v.attr("type", "text")
+                    v.attr("placeholder", item.hint)
+                    v.attr("data-slot", "form-control")
+                    v.prop_str("value", value)
+                    v.on_input(.Type(.Option(i)))
+                }
+            } else {
+                plain_input(item, i, value, kind, mut v)
+            }
         } else {
             box(mut v, "flex items-center gap-2") { v =>
                 plain_input(item, i, value, kind, mut v)
@@ -867,6 +894,9 @@ priv fn special_part(s: State, name: str, mut v: web.View<Msg>) {
                 }
             }
         }
+        "pass-domains" => {
+            pass_domains_note(s, mut v)
+        }
         "epay-reminder" => {
             v.div { v =>
                 v.class(ALERT_PLAIN)
@@ -1081,6 +1111,186 @@ priv fn special_part(s: State, name: str, mut v: web.View<Msg>) {
         }
         _ => {
             compliance_part(s, mut v)
+        }
+    }
+}
+
+/// Says whether the main passkey domain fits this address.
+priv fn pass_domains_note(s: State, mut v: web.View<Msg>) {
+    let fits = s.domain_fits()
+    v.div { v =>
+        v.class(if fits { PASS_NOTE } else { PASS_WARN })
+        v.attr("data-slot", "alert")
+        v.attr("role", "status")
+        v.div { v =>
+            v.class(PASS_NOTE_TEXT)
+            v.attr("data-slot", "alert-description")
+            leaf(mut v, "span", "", if s.shown_domain().is_empty() { "Set the website where users will use their Passkeys." } else if fits { "New Passkeys use the primary domain. Compatible domains keep existing Passkeys working." } else { "This domain does not match the current website. Passkeys may not work here." })
+            v.button { v =>
+                v.class(PASS_WHY)
+                v.attr("type", "button")
+                v.attr("data-slot", "dialog-trigger")
+                v.on_click(.PassHelp)
+                v.text("Why set this?")
+            }
+        }
+    }
+}
+
+pub fn draw_pass_help(s: State, mut v: web.View<Msg>) {
+    let (offered, known) = s.offered_domain()
+    let able = s.can_hold_passkeys()
+    v.div { v =>
+        v.class(OVERLAY_DIALOG)
+        if true { v.attr("data-open", "") }
+        v.attr("role", "presentation")
+        v.attr("data-slot", "dialog-overlay")
+        v.on_click(.CloseDialog)
+    }
+    v.div { v =>
+        v.class(DIALOG_STEPS)
+        if true { v.attr("data-open", "") }
+        v.attr("role", "dialog")
+        v.attr("aria-modal", "true")
+        v.attr("aria-label", "How to set up Passkey domains")
+        v.attr("tabindex", "-1")
+        v.attr("data-slot", "dialog-content")
+        v.attr("style", "--dialog-content-height: auto;")
+        dialog_head("", "How to set up Passkey domains", "New Passkeys use the primary domain. Compatible domains keep existing Passkeys working.", mut v)
+        box(mut v, "-mx-1 min-h-0 overflow-x-hidden overflow-y-auto overscroll-contain h-[var(--dialog-content-height)]") { v =>
+            box(mut v, PASS_BODY) { v =>
+                v.el("dl") { v =>
+                    v.class("grid gap-4")
+                    box(mut v, "") { v =>
+                        leaf(mut v, "dt", "font-medium", "Primary Passkey domain")
+                        leaf(mut v, "dd", "text-muted-foreground mt-1", "New Passkeys use this domain. Enter a domain without https://, a port or a path. An empty field uses the system website address.")
+                    }
+                    box(mut v, "") { v =>
+                        leaf(mut v, "dt", "font-medium", "Compatible Passkey domains")
+                        leaf(mut v, "dd", "text-muted-foreground mt-1", "Keep the domains used by existing Passkeys, one per line. If the primary domain changed from www.example.com to example.com, enter www.example.com here.")
+                    }
+                }
+                box(mut v, "bg-muted space-y-2 rounded-lg p-3 break-all") { v =>
+                    leaf(mut v, "p", "", "Current site: ${s.origin}")
+                    if !known {
+                        leaf(mut v, "p", "font-medium", "For this website, you can enter: $offered")
+                    }
+                    if !s.site.passkey_rp_id.is_empty() {
+                        leaf(mut v, "p", "text-muted-foreground", "The system currently uses: ${s.site.passkey_rp_id}")
+                    }
+                }
+                leaf(mut v, "p", "", "A Passkey created for www.example.com cannot be used on example.com. Keep the old website available so users can still verify there.")
+                leaf(mut v, "p", "", "When the primary domain changes, the previous domain is automatically kept in the compatible domains list.")
+                if !able {
+                    leaf(mut v, "p", "", "Use an HTTPS domain (or localhost for development) to configure Passkey.")
+                }
+                leaf(mut v, "p", "text-muted-foreground", "Review the compatible domains and allowed websites, then save changes on the settings page.")
+            }
+        }
+        v.div { v =>
+            v.class(DIALOG_BAR)
+            v.attr("data-slot", "dialog-footer")
+            v.button { v =>
+                v.class(BTN_OUTLINE)
+                v.attr("type", "button")
+                v.attr("data-slot", "button")
+                v.on_click(.CloseDialog)
+                v.text("Close")
+            }
+            v.button { v =>
+                v.class(BTN_PRIMARY)
+                v.attr("type", "button")
+                v.attr("data-slot", "button")
+                v.disabled(!able)
+                v.on_click(.FillPassDomain)
+                v.text(if known { "Keep existing domain" } else { "Fill in this website" })
+            }
+        }
+        v.button { v =>
+            v.class(DIALOG_X)
+            v.attr("type", "button")
+            v.attr("data-slot", "dialog-close")
+            v.on_click(.CloseDialog)
+            icon(mut v, "close", "24", "")
+            leaf(mut v, "span", "sr-only", "Close")
+        }
+    }
+}
+
+pub fn draw_domain_change(s: State, mut v: web.View<Msg>) {
+    let c = s.pass.change
+    let ends = !c.removed_rp_ids.is_empty()
+    let title = if ends { "Remove compatible Passkey domains?" } else { "Change the Passkey domain?" }
+    v.div { v =>
+        v.class(OVERLAY_DIALOG)
+        if true { v.attr("data-open", "") }
+        v.attr("role", "presentation")
+        v.attr("data-slot", "alert-dialog-overlay")
+        v.on_click(.CloseDialog)
+    }
+    v.div { v =>
+        v.class(DIALOG)
+        if true { v.attr("data-open", "") }
+        v.attr("role", "alertdialog")
+        v.attr("aria-modal", "true")
+        v.attr("aria-label", title)
+        v.attr("tabindex", "-1")
+        v.attr("data-slot", "alert-dialog-content")
+        v.attr("data-size", "default")
+        v.div { v =>
+            v.class(DIALOG_HEAD)
+            v.attr("data-slot", "alert-dialog-header")
+            v.h2 { v =>
+                v.class(DIALOG_TITLE)
+                v.attr("data-slot", "alert-dialog-title")
+                v.text(title)
+            }
+            v.div { v =>
+                v.class(DIALOG_TEXT)
+                v.attr("data-slot", "alert-dialog-description")
+                v.text(if ends { "Passkeys for removed domains will stop working. Confirm only if affected users can sign in another way." } else { "New Passkeys will use the new primary domain. The previous domain will be kept so existing Passkeys can still verify." })
+            }
+        }
+        box(mut v, "space-y-2 text-sm break-all") { v =>
+            if !s.pass.notice.is_empty() {
+                v.div { v =>
+                    v.class(ALERT_PLAIN)
+                    v.attr("data-slot", "alert")
+                    v.attr("role", "alert")
+                    v.div { v =>
+                        v.class(ALERT_TEXT)
+                        v.attr("data-slot", "alert-description")
+                        v.text(s.pass.notice)
+                    }
+                }
+            }
+            if ends {
+                leaf(mut v, "p", "", joined(c.removed_rp_ids, ", "))
+                leaf(mut v, "p", "", "Passkeys known to use removed domains: ${c.affected_credentials}")
+                leaf(mut v, "p", "", "Passkeys with an unknown domain that may be affected: ${c.unknown_credentials}")
+            }
+            leaf(mut v, "p", "", "Current domain: ${if c.previous_rp_id.is_empty() { s.tr("Unknown") } else { c.previous_rp_id.clone() }}")
+            leaf(mut v, "p", "", "New domain: ${if c.effective_rp_id.is_empty() { s.tr("Automatic from system website address") } else { c.effective_rp_id.clone() }}")
+        }
+        v.div { v =>
+            v.class(DIALOG_FOOT)
+            v.attr("data-slot", "alert-dialog-footer")
+            v.button { v =>
+                v.class(BTN_OUTLINE)
+                v.attr("type", "button")
+                v.attr("data-slot", "alert-dialog-cancel")
+                v.on_click(.CloseDialog)
+                v.text("Cancel")
+            }
+            v.button { v =>
+                v.class(if ends { BTN_DANGER } else { BTN_PRIMARY })
+                v.attr("type", "button")
+                v.attr("id", "confirm-delete")
+                v.attr("data-slot", "button")
+                v.disabled(s.busy)
+                v.on_click(.ConfirmDelete)
+                v.text(if ends { "Remove domains" } else { "Change domain" })
+            }
         }
     }
 }

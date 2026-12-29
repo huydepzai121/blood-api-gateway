@@ -434,7 +434,7 @@ pub fn draw_user_menu(s: State, id: i64, mut v: web.View<Msg>) {
                     menu_item(.Unavailable, "Manage Bindings", "link2", MENU_ITEM, mut v)
                     menu_item(.OpenSheet(.Subs(id)), "Manage Subscriptions", "credit-card", MENU_ITEM, mut v)
                     menu_line(mut v)
-                    menu_item_if(!root, .Unavailable, "Reset Passkey", "key-round", MENU_ITEM, mut v)
+                    menu_item_if(!root, .AskDelete(.ResetKey(id)), "Reset Passkey", "key-round", MENU_ITEM, mut v)
                     menu_item_if(!root, .AskDelete(.ResetStep(id)), "Reset 2FA", "shield-alert", MENU_ITEM, mut v)
                     menu_line(mut v)
                     menu_item_if(!root, .AskDelete(.DeleteUser(id)), "Delete", "trash2", MENU_DANGER, mut v)
@@ -1013,21 +1013,34 @@ pub fn draw_verify(s: State, mut v: web.View<Msg>) {
                                 v.attr("data-orientation", "horizontal")
                                 v.attr("data-slot", "tabs-list")
                                 v.attr("data-variant", "default")
-                                v.button { v =>
-                                    v.class(TAB)
-                                    v.attr("type", "button")
-                                    v.attr("role", "tab")
-                                    v.attr("aria-selected", "true")
-                                    if true { v.attr("data-active", "") }
-                                    v.attr("data-slot", "tabs-trigger")
-                                    v.text(if coded { "Authenticator code" } else { "Password" })
+                                for (way, open) in s.ways {
+                                    let label = match way { .Code => "Authenticator code", .Passkey => "Passkey", _ => "Password" }
+                                    let shut = !open || s.busy
+                                    v.button { v =>
+                                        v.class(TAB)
+                                        v.attr("type", "button")
+                                        v.attr("role", "tab")
+                                        v.attr("aria-selected", if way == s.way { "true" } else { "false" })
+                                        if way == s.way { v.attr("data-active", "") }
+                                        v.attr("data-slot", "tabs-trigger")
+                                        v.disabled(shut)
+                                        v.on_click(.PickProof(way))
+                                        v.text(label)
+                                    }
                                 }
                             }
                             v.div { v =>
-                                v.class("flex-1 text-sm outline-none space-y-2")
+                                v.class(if s.way == Way.Passkey { "flex-1 text-sm outline-none space-y-3" } else { "flex-1 text-sm outline-none space-y-2" })
                                 v.attr("role", "tabpanel")
                                 v.attr("data-slot", "tabs-content")
-                                if !coded {
+                                if s.way == Way.Passkey {
+                                    pass_domain_box(s, mut v)
+                                    v.p { v =>
+                                        v.class("text-muted-foreground flex items-center gap-2 text-sm")
+                                        icon(mut v, "key-round", "24", "size-5")
+                                        v.text("We will prompt your device to confirm using biometrics or your hardware key.")
+                                    }
+                                } else if !coded {
                                     v.label { v =>
                                         v.class(LABEL_LINE)
                                         v.attr("data-slot", "label")
@@ -1085,7 +1098,8 @@ priv fn proof_text(s: State) -> (str, str) {
         .AddAdmin => ("Verify to create administrator", "Confirm your identity before creating an administrator account."),
         .Enter => ("Complete sign-in", "Verify your identity to finish signing in."),
         .ResetStep(_) => ("Verify to reset 2FA", change),
-        .BindEmail | .Bind(_) | .StepOn | .StepCodes | .StepOff => ("Security verification", "Confirm your identity before accessing this sensitive action."),
+        .ResetKey(_) => ("Verify to reset passkey", change),
+        .BindEmail | .Bind(_) | .StepOn | .StepCodes | .StepOff | .KeyOn | .KeyOff => ("Security verification", "Confirm your identity before accessing this sensitive action."),
     }
 }
 
@@ -1093,6 +1107,14 @@ pub fn draw_reset_step(s: State, id: i64, mut v: web.View<Msg>) {
     for u in s.users {
         if u.id == id {
             plain_confirm("Reset Two-Factor Authentication", "Reset 2FA for ${u.username}? The user must set up 2FA again to continue using it.", "Reset 2FA", s.busy, mut v)
+        }
+    }
+}
+
+pub fn draw_reset_key(s: State, id: i64, mut v: web.View<Msg>) {
+    for u in s.users {
+        if u.id == id {
+            plain_confirm("Reset Passkey", "Reset Passkey for ${u.username}? The user will need to register a new Passkey before using passwordless login.", "Reset Passkey", s.busy, mut v)
         }
     }
 }

@@ -47,6 +47,9 @@ pub struct Site {
     pub oidc_client_id: str = ""
     pub oidc_authorization_endpoint: str = ""
     pub oidc_display_name: str = ""
+    pub passkey_login: bool = false
+    pub passkey_rp_id: str = ""
+    pub passkey_rp_ids: Vec<str> = []
     pub turnstile_check: bool = false
     pub turnstile_site_key: str = ""
     pub checkin_enabled: bool = false
@@ -217,7 +220,7 @@ pub struct GroupNote { pub desc: str = "" }
 
 @derive(std.Json)
 /// `require_verification` asks for a code before there is a session; `flow_token` goes with that code.
-pub struct Session { pub require_verification: bool = false, pub flow_token: str = "", pub access_token: str = "", pub user: User = User {} }
+pub struct Session { pub require_verification: bool = false, pub methods: Vec<ProofWay> = [], pub flow_token: str = "", pub access_token: str = "", pub user: User = User {} }
 
 @derive(std.Json)
 pub struct SessionReply { pub success: bool = false, pub message: str = "", pub data: Option<Session> = .None }
@@ -617,6 +620,41 @@ pub struct ProofWay { pub method: str = "", pub available: bool = false, pub rea
 
 @derive(std.Json)
 pub struct ProofWays { pub methods: Vec<ProofWay> = [] }
+
+/// The passkey of the person signed in.
+@derive(std.Json)
+pub struct PassStatus { pub enabled: bool = false, pub last_used_at: Option<str> = .None }
+
+@derive(std.Json)
+pub struct PassStatusReply { pub data: Option<PassStatus> = .None }
+
+/// What a device is asked for. The options themselves go to it as they came.
+@derive(std.Json)
+pub struct PassAsk { pub flow_token: str = "", pub rp_ids: Vec<str> = [], pub options: PassOptions = PassOptions {} }
+
+@derive(std.Json)
+pub struct PassOptions { pub publicKey: PassDomain = PassDomain {} }
+
+@derive(std.Json)
+pub struct PassDomain { pub rpId: str = "" }
+
+@derive(std.Json)
+pub struct PassAskReply { pub code: str = "", pub data: Option<PassAsk> = .None }
+
+/// What a change of the passkey domains does to the passkeys people have.
+@derive(std.Json)
+pub struct DomainChange {
+    pub previous_rp_id: str = ""
+    pub effective_rp_id: str = ""
+    pub removed_rp_ids: Vec<str> = []
+    pub affected_credentials: i64 = 0
+    pub unknown_credentials: i64 = 0
+    pub confirmation_required: bool = false
+    pub removal_confirmation: str = ""
+}
+
+@derive(std.Json)
+pub struct DomainChangeReply { pub success: bool = false, pub code: str = "", pub message: str = "", pub data: Option<DomainChange> = .None }
 
 @derive(std.Json)
 pub struct ProofWaysReply { pub data: Option<ProofWays> = .None }

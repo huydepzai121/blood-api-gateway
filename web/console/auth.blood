@@ -34,6 +34,26 @@ pub fn draw_sign_in(s: State, mut v: web.View<Msg>) {
                     v.form { v =>
                         v.class("grid gap-4")
                         v.on_submit(.SubmitSignIn)
+                        if s.site.passkey_login {
+                            let asking = s.pass.errand != PassErrand.None
+                            let shut = asking || !s.pass.able || (!s.agree && (s.site.user_agreement_enabled || s.site.privacy_policy_enabled))
+                            box(mut v, "mt-2 space-y-1") { v =>
+                                v.button { v =>
+                                    v.class(OAUTH_BUTTON)
+                                    v.attr("type", "button")
+                                    v.attr("id", "use-passkey")
+                                    v.attr("data-slot", "button")
+                                    v.disabled(shut)
+                                    v.on_click(.UsePasskey)
+                                    icon(mut v, if asking { "loader-circle" } else { "key-round" }, "24", if asking { "h-4 w-4 animate-spin" } else { "h-4 w-4" })
+                                    v.text("Sign in with Passkey")
+                                }
+                                pass_domain_box(s, mut v)
+                                if !s.pass.able {
+                                    leaf(mut v, "p", "text-muted-foreground text-xs", "Passkey is not supported on this device.")
+                                }
+                            }
+                        }
                         if s.any_service() {
                             service_buttons(s, "space-y-3", mut v)
                         }
@@ -185,6 +205,81 @@ pub fn draw_sign_up(s: State, mut v: web.View<Msg>) {
                         }
                     }
                     consent_note(s, "By creating an account, you agree to our", mut v)
+                }
+            }
+        }
+    }
+}
+
+/// Picks the domain a passkey was made for, where more than one fits this address.
+pub fn pass_domain_box(s: State, mut v: web.View<Msg>) {
+    let all = s.pass_domains()
+    if all.len() > 1 {
+        let asking = s.pass.errand != PassErrand.None
+        box(mut v, "space-y-2 text-sm") { v =>
+            v.button { v =>
+                v.class(PASS_LINK)
+                v.attr("type", "button")
+                v.attr("data-slot", "button")
+                v.attr("aria-expanded", if s.pass.open { "true" } else { "false" })
+                v.attr("aria-controls", "pass-domains")
+                v.disabled(asking)
+                v.on_click(.PassDomains)
+                v.text("Use a Passkey from another website")
+            }
+            if s.pass.open {
+                v.div { v =>
+                    v.class("space-y-2")
+                    v.attr("id", "pass-domains")
+                    v.label { v =>
+                        v.class(LABEL_LINE)
+                        v.attr("data-slot", "label")
+                        v.attr("for", "menu-pass-domain")
+                        v.text("Passkey website domain")
+                    }
+                    v.button { v =>
+                        v.class(SELECT_FIT)
+                        v.attr("type", "button")
+                        v.attr("id", "menu-pass-domain")
+                        v.attr("role", "combobox")
+                        v.attr("aria-label", "Passkey website domain")
+                        v.attr("aria-expanded", if s.menu == Menu.PassDomain { "true" } else { "false" })
+                        v.attr("data-slot", "select-trigger")
+                        v.attr("data-size", "default")
+                        v.disabled(asking)
+                        v.on_click(.OpenMenu(.PassDomain))
+                        v.span { v =>
+                            v.class("flex flex-1 text-left")
+                            v.attr("data-slot", "select-value")
+                            v.text(s.pass_domain())
+                        }
+                        icon(mut v, "caret", "24", "text-muted-foreground pointer-events-none size-4")
+                    }
+                    leaf(mut v, "p", "text-muted-foreground", "Choose the domain used when this Passkey was created, then try again.")
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_pass_domains(s: State, mut v: web.View<Msg>) {
+    let all = s.pass_domains()
+    let now = s.pass_domain()
+    v.div { v =>
+        v.class("isolate z-50")
+        v.attr("style", s.popup_style(false, false))
+        v.div { v =>
+            v.class(SELECT_POPUP)
+            if true { v.attr("data-open", "") }
+            v.attr("role", "presentation")
+            v.attr("data-slot", "select-content")
+            v.attr("data-side", "bottom")
+            v.div { v =>
+                v.class("scroll-my-1 p-1")
+                v.attr("role", "listbox")
+                v.attr("aria-label", "Passkey website domain")
+                for i in 0..all.len() {
+                    select_row(.PickPassDomain(i), all[i], all[i] == now, mut v)
                 }
             }
         }

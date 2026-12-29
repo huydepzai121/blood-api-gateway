@@ -23,32 +23,43 @@ priv struct ProofForm {
 }
 
 /// One spelling for each change a proof can cover.
-priv fn ProofContext.text(c: ProofContext) -> str { "user=${c.user_id} action=${c.action} role=${c.role} provider=${jstr(c.provider)} email=${jstr(c.email)}" }
+pub fn ProofContext.text(c: ProofContext) -> str { "user=${c.user_id} action=${c.action} role=${c.role} provider=${jstr(c.provider)} email=${jstr(c.email)}" }
 
 priv fn is_scope(scope: str) -> bool {
     match scope {
         "account.binding.bind" => true,
         "admin.user.create" | "admin.user.update" | "admin.user.delete" | "admin.user.manage" | "admin.user.2fa.disable" => true,
+        "admin.user.passkey.reset" | "passkey.register" | "passkey.delete" => true,
         "2fa.setup" | "2fa.disable" | "2fa.backup_codes.regenerate" => true,
         _ => false,
     }
 }
 
-/// `GET /api/verify/methods`: someone with two-step sign-in needs a code, everyone else their password.
+/// `GET /api/verify/methods`: someone with two-step sign-in or a passkey needs that, everyone else their password.
 pub fn proof_methods(me: User, query: str) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let scope = query_value(query, "scope")
     if !is_scope(scope) { return flow_problem("SECURITY_PROOF_SCOPE_MISMATCH", "Verification does not match this action.") }
     let coded = has_two_step(me.id)?
     if scope == "2fa.setup" && coded { return flow_problem("TWOFA_ALREADY_ENABLED", "Two-factor authentication is already enabled.") }
     if (scope == "2fa.disable" || scope == "2fa.backup_codes.regenerate") && !coded { return flow_problem("TWOFA_NOT_ENABLED", "Two-factor authentication is not enabled.") }
-    let way = if !coded {
-        "{\"method\":\"password\",\"available\":true}"
-    } else if two_step_locked(me.id)? {
-        "{\"method\":\"2fa\",\"available\":false,\"reason\":\"Two-factor authentication is temporarily locked.\"}"
-    } else {
-        "{\"method\":\"2fa\",\"available\":true}"
+    let ways = second_steps(me.id)?
+    if ways.is_empty() && scope != "passkey.delete" { ways.push("{\"method\":\"password\",\"available\":true}") }
+    if scope == "passkey.register" && !setting_on("passkey.enabled") {
+        for i in 0..ways.len() { ways[i] = ways[i].replace("\"available\":true", "\"available\":false,\"reason\":\"$PASSKEYS_OFF\"") }
     }
-    ok_data("{\"scope\":${jstr(scope)},\"methods\":[$way],\"oauth_providers\":[],\"password_encryption_enabled\":false}")
+    ok_data("{\"scope\":${jstr(scope)},\"methods\":${jlist(ways)},\"oauth_providers\":[],\"password_encryption_enabled\":false}")
+}
+
+/// The ways besides the password that someone has set up, and whether each works now.
+pub fn second_steps(user: i64) -> Vec<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let out: Vec<str> = []
+    if has_two_step(user)? {
+        out.push(if two_step_locked(user)? { "{\"method\":\"2fa\",\"available\":false,\"reason\":\"Two-factor authentication is temporarily locked.\"}" } else { "{\"method\":\"2fa\",\"available\":true}" })
+    }
+    if has_passkey(user)? {
+        out.push(if setting_on("passkey.enabled") { "{\"method\":\"passkey\",\"available\":true}" } else { "{\"method\":\"passkey\",\"available\":false,\"reason\":\"$PASSKEYS_OFF\"}" })
+    }
+    out
 }
 
 /// Names the caller's session. Unlike the access token, it stays the same for as long as they are signed in.
@@ -62,18 +73,24 @@ pub fn verify_person(user: User, req: http.Request) -> http.Response needs { sql
     let f = std.json.decode_bytes<ProofForm>(req.body_bytes()) ?? return refuse("Invalid parameters")
     if !is_scope(f.scope) { return flow_problem("SECURITY_PROOF_SCOPE_MISMATCH", "Verification does not match this action.") }
     let coded = has_two_step(user.id)?
-    if f.method != (if coded { "2fa" } else { "password" }) { return flow_problem("SECURITY_PROOF_METHOD_MISMATCH", "This verification method is not allowed for this action.") }
+    if f.method == "passkey" { return flow_problem("SECURITY_VERIFICATION_FLOW_REQUIRED", "This verification method requires its dedicated verification flow.") }
+    if f.method != (if coded { "2fa" } else if has_passkey(user.id)? { "passkey" } else { "password" }) { return flow_problem("SECURITY_PROOF_METHOD_MISMATCH", "This verification method is not allowed for this action.") }
     if coded {
         if wrong_code(user.id, f.code, f.scope == "2fa.backup_codes.regenerate")? is .Some(no) { return no }
     } else if !password_matches(f.password, user.password) {
         return flow_problem("SECURITY_VERIFICATION_FAILED", "Verification failed. Please try again.")
     }
+    hand_out_proof(req, f.method, f.scope, f.context.text())?
+}
+
+/// A proof for the caller's session, good for one change.
+priv fn hand_out_proof(req: http.Request, method: str, scope: str, context: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let proof = random_text(48)
     let now = now_s()
     let ends = now + PROOF_SECONDS
     let _ = sql"DELETE FROM security_proofs WHERE expires_at <= $now".exec()?
-    let _ = sql"INSERT INTO security_proofs(hash, session_hash, scope, context, expires_at) VALUES(${digest(proof)}, ${session_hash(req)}, ${f.scope}, ${f.context.text()}, $ends)".exec()?
-    ok_data("{\"proof_token\":${jstr(proof)},\"expires_at\":$ends,\"method\":${jstr(f.method)},\"scope\":${jstr(f.scope)}}")
+    let _ = sql"INSERT INTO security_proofs(hash, session_hash, scope, context, expires_at) VALUES(${digest(proof)}, ${session_hash(req)}, $scope, $context, $ends)".exec()?
+    ok_data("{\"proof_token\":${jstr(proof)},\"expires_at\":$ends,\"method\":${jstr(method)},\"scope\":${jstr(scope)}}")
 }
 
 /// Uses up the request's proof. `Some` holds the refusal when there is no proof for this very change.
