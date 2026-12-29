@@ -63,6 +63,7 @@ pub struct Site {
     pub usd_exchange_rate: f64 = 1.0
     pub server_address: str = ""
     pub default_collapse_sidebar: bool = false
+    pub default_use_auto_group: bool = false
     pub hidden: Vec<str> = []
     pub chat_presets: Vec<Preset> = []
     pub announcements: Vec<Announcement> = []
@@ -239,6 +240,8 @@ pub struct KeyRow {
     pub allow_ips: Option<str> = .None
     pub used_quota: i64 = 0
     pub group: str = ""
+    pub auto_groups: Option<Vec<str>> = .None
+    pub cross_group_retry: bool = false
 }
 
 @derive(std.Json)
@@ -422,6 +425,7 @@ pub struct ModelPrice {
     pub input: f64 = 0.0
     pub output: f64 = 0.0
     pub cache_read: f64 = 0.0
+    pub cache_write: f64 = 0.0
     /// Set by an administrator rather than built in.
     pub own: bool = false
 }
@@ -645,6 +649,16 @@ pub struct LogExtra {
     pub group_ratio: f64 = 1.0
     pub cache_ratio: f64 = 1.0
     pub cache_tokens: i64 = 0
+    pub cache_creation_ratio: f64 = 1.0
+    pub cache_creation_ratio_5m: f64 = 0.0
+    pub cache_creation_ratio_1h: f64 = 0.0
+    pub cache_creation_ratio_12h: f64 = 0.0
+    pub cache_creation_tokens: i64 = 0
+    pub cache_creation_tokens_5m: i64 = 0
+    pub cache_creation_tokens_1h: i64 = 0
+    pub cache_creation_tokens_12h: i64 = 0
+    /// The ratio this user's group pays for the used group, or -1 without such a rule.
+    pub user_group_ratio: f64 = -1.0
     pub claude: bool = false
     pub request_path: str = ""
     pub request_conversion: Vec<str> = []

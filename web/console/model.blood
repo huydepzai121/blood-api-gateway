@@ -103,6 +103,9 @@ pub enum Menu {
     /// The models offered for a line of the CC Switch dialog.
     CcModel(u64)
     KeyStatus
+    /// In the form of a key: its group, and one more group for its own auto order.
+    KeyGroup
+    KeyAuto
     ChannelRow(i64)
     ChannelStatus
     ChannelSort
@@ -132,6 +135,8 @@ pub enum Menu {
     CodeStatus
     PlanSort(u32)
     /// Choices in the form of a plan.
+    /// The menus of the Group Pricing page.
+    Group(GroupMenu)
     PlanUp
     PlanDown
     PlanUnit
@@ -180,6 +185,9 @@ pub enum Sheet {
     Model
     /// Vendor being edited, or 0 for a new one.
     Vendor(i64)
+    /// On the Group Pricing page: all about the group `GroupDesk.detail`, and the guide.
+    GroupDetail
+    GroupGuide
     SquareFilters
     /// The model named in `Square.open`.
     SquareModel
@@ -223,6 +231,9 @@ pub enum Dialog {
     DashPrefs
     DeleteModel(i64)
     DeleteVendor(i64)
+    /// On the Group Pricing page: special ratios for one more group, and one special ratio.
+    RateSet
+    Rate
     CleanLogs
     CleanTasks
     DropNode(u64)
@@ -373,6 +384,7 @@ pub enum Field {
     KeyQuota
     KeyCount
     KeyModels
+    KeyGroupWord
     KeyIps
     ChannelName
     ChannelOrg
@@ -450,6 +462,7 @@ pub enum Field {
     PriceInput
     PriceOutput
     PriceCache
+    PriceWrite
     PriceCall
     FilterVendor
     VendorName
@@ -457,6 +470,7 @@ pub enum Field {
     VendorIcon
     Option(u64)
     OptionCell(u64, u64)
+    Group(GroupField)
 }
 
 @derive(Copy, Eq, Show)
@@ -570,6 +584,12 @@ pub enum Msg {
     /// Opens the service that was asked for in a new window.
     BindGo
     OptionTab(u32)
+    Groups(GroupStep)
+    /// A step in the auto order of the settings, or with `true` in that of the key in the form.
+    Order(bool, Shift)
+    KeyGroup(u64)
+    KeyOwnOrder
+    KeyCross
     /// Copies the callback address (true) or the address of this site.
     CopyGuide(bool)
     SignOut
@@ -720,6 +740,7 @@ pub enum Msg {
     PriceByCall(bool)
     PriceOutputOn
     PriceCacheOn
+    PriceWriteOn
     SavePrice
     ResetPrice
     VendorModels(i64)
@@ -774,6 +795,12 @@ pub struct KeyForm {
     pub models: str = ""
     pub ips: str = ""
     pub group: str = ""
+    /// For the group "auto": whether the key has its own order, and that order.
+    pub own_order: bool = false
+    pub order: Vec<str> = []
+    pub order_error: str = ""
+    /// Whether a request goes on to the next group when one fails.
+    pub cross: bool = false
     pub unlimited: bool = true
     pub advanced: bool = false
     pub expiry: Expiry = .Never
@@ -899,6 +926,8 @@ pub struct PriceForm {
     pub output_on: bool = false
     pub cache: str = ""
     pub cache_on: bool = false
+    pub write: str = ""
+    pub write_on: bool = false
     pub problem: str = ""
 }
 
@@ -1022,6 +1051,7 @@ pub struct State {
     pub ticking: bool = false
     /// The open tab of the settings for sign-in services.
     pub option_tab: u32 = 0
+    pub gp: GroupDesk = GroupDesk {}
     /// Interface language, and its texts by their English wording (empty for English).
     pub lang: str = "en"
     pub texts: Map<str, str> = Map.new()
@@ -1070,6 +1100,7 @@ pub struct State {
     pub key_text: str = ""
     pub key_status: i64 = 0
     pub key_form: KeyForm = KeyForm {}
+    pub key_groups: KeyGroups = KeyGroups {}
     /// Key just copied, shown with a tick.
     pub copied: i64 = 0
 

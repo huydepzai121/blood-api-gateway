@@ -28,6 +28,8 @@ pub struct Flight {
     body: Vec<u8> = [],
     /// Channels not asked yet, best priority first.
     rest: Vec<Channel> = [],
+    /// The groups to go on with when this one fails, with their channels.
+    later: Vec<(str, Vec<Channel>)> = [],
     /// How many more channels may be asked.
     tries: i64 = 1,
     /// Upstream statuses that move the request on, as `500-503,429`.
@@ -333,10 +335,21 @@ priv fn wants_usage(root: std.json.Cursor) -> bool {
     match options { .Some(o) => o.bool_or("include_usage", false) ?? false, .None => false }
 }
 
+/// Whether another channel may still answer.
+pub fn Flight.may_go_on(f: Flight) -> bool { (f.tries > 0 && !f.rest.is_empty()) || !f.later.is_empty() }
+
 /// Picks the next channel and makes its call; the error tells why the last one tried was unusable.
 pub fn Flight.next_call(mut f: Flight, roll: u64) -> Result<http.ClientRequest, str> needs { sql.Db } {
     let why = "No channel left to ask"
-    while f.tries > 0 && !f.rest.is_empty() {
+    while true {
+        if f.tries <= 0 || f.rest.is_empty() {
+            let next = f.later.remove(0) catch { _ => return .Err(why) }
+            let (group, channels) = move next
+            f.group = group
+            f.rest = channels
+            f.tries = 1 + setting_int("RetryTimes")
+            continue
+        }
         f.tries -= 1
         let c = f.rest.remove(choose(f.rest, roll)) catch { _ => return .Err(why) }
         match f.call_to(c) {
@@ -398,9 +411,17 @@ pub fn relay_token(req: http.Request, request_id: str) -> Result<(Token, User), 
     .Ok((token, user))
 }
 
-/// The groups a key may be served by: one, or for "auto" the list of the settings, in order.
+/// The groups a key may be served by: one, or for "auto" the key's own list or that of the settings, in order.
 priv fn groups_of(token: Token, user: User) -> Vec<str> needs { sql.Db } {
-    if token.grp == "auto" { auto_groups(user.grp) } else if token.grp.is_empty() { [user.grp.clone()] } else { [token.grp.clone()] }
+    if token.grp == "auto" {
+        let own = token.own_groups()
+        if own.is_empty() { return auto_groups(user.grp) }
+        // The key keeps its list, but only what the person may use today counts.
+        let open = usable_groups(user.grp)
+        let out: Vec<str> = []
+        for name in own { for g in open { if g.name == name && out.len().to_i64() < setting_int("MaxTokenAutoGroups") { out.push(name.clone()) } } }
+        out
+    } else if token.grp.is_empty() { [user.grp.clone()] } else { [token.grp.clone()] }
 }
 
 /// The channels for `model`, or for what is left of a name such as `gpt-5-high` without its ending.
@@ -505,6 +526,16 @@ priv fn playground_caller(req: http.Request, request_id: str) -> Result<(Token, 
     .Ok((Token { user_id: user.id, name: "playground-$grp", unlimited_quota: true, grp }, user))
 }
 
+/// The channels that can answer a call to `path` in the caller's format.
+priv fn able(found: Vec<Channel>, way: Speech, path: str) -> Vec<Channel> {
+    let out: Vec<Channel> = []
+    for c in found {
+        // Only chat can be translated; the other paths need a channel that speaks the caller's format.
+        if c.speech() is .Some(own) { if own == way || !(way is .OpenAi) || path == "/v1/chat/completions" || (own is .Gemini && path == "/v1/embeddings") { out.push(c.clone_row()) } }
+    }
+    out
+}
+
 pub fn plan_relay(req: http.Request, asked_path: str, request_id: str) -> Planned
     needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error }
 {
@@ -535,15 +566,22 @@ pub fn plan_relay(req: http.Request, asked_path: str, request_id: str) -> Planne
         }
     }
     if over_limit(user.id, group)? is .Some(why) { return .Refuse(relay_refusal(way, 429, "rate_limit_exceeded", why, request_id)) }
-    let options: Vec<Channel> = []
-    for c in found {
-        // Only chat can be translated; the other paths need a channel that speaks the caller's format.
-        if c.speech() is .Some(own) { if own == way || !(way is .OpenAi) || path == "/v1/chat/completions" || (own is .Gemini && path == "/v1/embeddings") { options.push(c.clone_row()) } }
-    }
+    let options = able(found, way, path)
     let tie = binding_of(path, model, group, root)
     if !tie.apply(mut options)? { return .Refuse(relay_refusal(way, 503, "strict_session_binding_unavailable", "The channel of this session is not available", request_id)) }
     if options.is_empty() {
         return .Refuse(relay_refusal(way, 404, "model_not_found", "Model $model is not configured for any group available to this request", request_id))
+    }
+    let later: Vec<(str, Vec<Channel>)> = []
+    if token.cross_group_retry && token.grp == "auto" {
+        let past = false
+        for g in groups {
+            if past {
+                let more = able(channels_for_name(model, g)?, way, path)
+                if !more.is_empty() { later.push((g.clone(), more)) }
+            }
+            if g == group { past = true }
+        }
     }
     let price = price_in_force(model)
     if price.is_none() && option_value("SelfUseModeEnabled", "false") != "true" && !user.wishes().accept_unset_model_ratio_model {
@@ -561,7 +599,7 @@ pub fn plan_relay(req: http.Request, asked_path: str, request_id: str) -> Planne
         stream, started_ns: std.sys.Clock.now(),
         prompt_guess, token, hold, way, heard: way, beta: req.header("anthropic-beta") ?? "",
         voice: Voice { way, stream, model: model.clone(), created: now_s(), id: "chatcmpl-$request_id", tell_usage: wants_usage(root) },
-        body: body.to_vec(), rest: options, tries: 1 + setting_int("RetryTimes"), retry_on: setting("AutomaticRetryStatusCodes"), session: tie.key.clone(),
+        body: body.to_vec(), rest: options, later, tries: 1 + setting_int("RetryTimes"), retry_on: setting("AutomaticRetryStatusCodes"), session: tie.key.clone(),
     }
     match flight.next_call(std.rand.below(1_000_000_007) ?? 0) {
         .Ok(upstream) => .Send { flight, upstream },

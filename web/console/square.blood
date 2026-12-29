@@ -1453,15 +1453,14 @@ priv fn model_overview(s: State, o: Offer, mut v: web.View<Msg>) {
                         base_box(s, o, 0, "Input", mut v)
                         base_box(s, o, 1, "Output", mut v)
                     }
-                    if o.cache_ratio is .Some(_) {
+                    if o.cache_ratio is .Some(_) || o.create_cache_ratio is .Some(_) {
                         box(mut v, "bg-muted/20 mt-3 rounded-lg border px-3 py-2.5") { v =>
                             box(mut v, "space-y-1.5") { v =>
-                                box(mut v, "flex items-baseline justify-between gap-4") { v =>
-                                    leaf(mut v, "span", "text-muted-foreground/70 text-sm", "Cached input")
-                                    span(mut v, "text-muted-foreground font-mono text-sm tabular-nums") { v =>
-                                        v.text("$$${s.price_at(o, 2, 1.0)}")
-                                        unit_note(s, mut v)
-                                    }
+                                if o.cache_ratio is .Some(_) {
+                                    cache_line(s, o, 2, "Cached input", mut v)
+                                }
+                                if o.create_cache_ratio is .Some(_) {
+                                    cache_line(s, o, 4, "Cache write", mut v)
                                 }
                             }
                         }
@@ -1519,6 +1518,16 @@ priv fn num_cell(class: str, text: str, mut v: web.View<Msg>) {
     }
 }
 
+priv fn cache_line(s: State, o: Offer, kind: u32, label: str, mut v: web.View<Msg>) {
+    box(mut v, "flex items-baseline justify-between gap-4") { v =>
+        leaf(mut v, "span", "text-muted-foreground/70 text-sm", label)
+        span(mut v, "text-muted-foreground font-mono text-sm tabular-nums") { v =>
+            v.text("$$${s.price_at(o, kind, 1.0)}")
+            unit_note(s, mut v)
+        }
+    }
+}
+
 priv fn group_prices(s: State, o: Offer, mut v: web.View<Msg>) {
     let q = s.square
     let chain: Vec<str> = []
@@ -1527,7 +1536,13 @@ priv fn group_prices(s: State, o: Offer, mut v: web.View<Msg>) {
             chain.push(g.clone())
         }
     }
-    let kinds: Vec<u32> = if !o.by_token() { [3u32] } else if o.cache_ratio is .Some(_) { [0u32, 1u32, 2u32] } else { [0u32, 1u32] }
+    let kinds: Vec<u32> = if o.by_token() { [0u32, 1u32] } else { [3u32] }
+    if o.by_token() && o.cache_ratio is .Some(_) {
+        kinds.push(2u32)
+    }
+    if o.by_token() && o.create_cache_ratio is .Some(_) {
+        kinds.push(4u32)
+    }
     v.section { v =>
         leaf(mut v, "h2", TITLE_SMALL, "Pricing by Group")
         if !chain.is_empty() {
@@ -1568,7 +1583,7 @@ priv fn group_prices(s: State, o: Offer, mut v: web.View<Msg>) {
                                 v.th { v =>
                                     v.class(PLAIN_TH_END)
                                     v.attr("data-slot", "table-head")
-                                    v.text(match k { 0 => "Input", 1 => "Output", 2 => "Cache", _ => "Price" })
+                                    v.text(match k { 0 => "Input", 1 => "Output", 2 => "Cache", 4 => "Cache Write", _ => "Price" })
                                 }
                             }
                         }

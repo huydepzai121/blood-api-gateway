@@ -45,6 +45,13 @@ priv fn details_text(s: State, l: LogRow) -> str {
     "Standard · $$${trim_decimal(input, 4)} / $$${trim_decimal(input * x.completion_ratio, 4)}/M"
 }
 
+/// Whether the details hold cache prices too, which the list counts as "+1".
+priv fn has_cache_prices(l: LogRow) -> bool {
+    if l.kind != 2 { return false }
+    let x = log_extra(l)
+    x.model_price <= 0.0 && x.model_ratio > 0.0 && x.cached() && (x.cache_ratio != 1.0 || x.cache_creation_ratio != 1.0 || x.cache_creation_ratio_1h != 0.0 || x.cache_creation_ratio_12h != 0.0)
+}
+
 /// Which provider mark to show beside a model name.
 priv fn model_icon(model: str) -> str {
     let m = std.text.ascii_lower_str(model)
@@ -531,7 +538,17 @@ priv fn log_row(s: State, i: u64, admin: bool, mut v: web.View<Msg>) {
                 v.attr("data-slot", "table-cell")
                 if l.prompt_tokens > 0 || l.completion_tokens > 0 {
                     box(mut v, "flex flex-col gap-0.5") { v =>
-                        leaf(mut v, "span", "font-mono text-xs font-medium tabular-nums", "${l.prompt_tokens} / ${l.completion_tokens}")
+                        leaf(mut v, "span", "font-mono text-xs font-medium tabular-nums", "${grouped(l.prompt_tokens)} / ${grouped(l.completion_tokens)}")
+                        if x.cache_tokens + x.written() > 0 {
+                            box(mut v, "flex items-center gap-1 text-[11px]") { v =>
+                                if x.cache_tokens > 0 {
+                                    leaf(mut v, "span", "text-muted-foreground/60", "${s.tr("Cache")}↓ ${grouped(x.cache_tokens)}")
+                                }
+                                if x.written() > 0 {
+                                    leaf(mut v, "span", "text-muted-foreground/60", "↑ ${grouped(x.written())}")
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -572,7 +589,12 @@ priv fn log_row(s: State, i: u64, admin: bool, mut v: web.View<Msg>) {
                     v.attr("type", "button")
                     v.attr("title", "Click to view full details")
                     v.on_click(.AskDelete(.LogDetails(i)))
-                    leaf(mut v, "span", if l.kind == 4 || l.kind == 5 { "text-muted-foreground truncate group-hover:underline" } else { "truncate leading-snug group-hover:underline text-foreground" }, details_text(s, l))
+                    span(mut v, if l.kind == 4 || l.kind == 5 { "text-muted-foreground truncate group-hover:underline" } else { "truncate leading-snug group-hover:underline text-foreground" }) { v =>
+                        v.text(details_text(s, l))
+                        if has_cache_prices(l) {
+                            leaf(mut v, "span", "text-muted-foreground/40 ml-0.5", "+1")
+                        }
+                    }
                 }
             }
         }
@@ -800,17 +822,26 @@ priv fn log_card(s: State, i: u64, mut v: web.View<Msg>) {
                             }
                         }
                     }
+                    if l.kind == 2 && x.group_ratio != 1.0 && !l.token_name.is_empty() && s.shows_log("Token", true) {
+                        leaf(mut v, "div", "text-muted-foreground col-span-2 [overflow-wrap:anywhere]", "${s.tr("Group Ratio")}: ${trim_decimal(x.group_ratio, 6)}×")
+                    }
                 }
             }
             if l.prompt_tokens > 0 || l.completion_tokens > 0 {
                 box(mut v, CARD_TOKENS) { v =>
                     span(mut v, "") { v =>
                         v.text("Input ")
-                        leaf(mut v, "span", "text-foreground tabular-nums", "${l.prompt_tokens}")
+                        leaf(mut v, "span", "text-foreground tabular-nums", "${grouped(l.prompt_tokens)}")
                     }
                     span(mut v, "") { v =>
                         v.text("Output ")
-                        leaf(mut v, "span", "text-foreground tabular-nums", "${l.completion_tokens}")
+                        leaf(mut v, "span", "text-foreground tabular-nums", "${grouped(l.completion_tokens)}")
+                    }
+                    if x.cache_tokens > 0 {
+                        leaf(mut v, "span", "", "${s.tr("Cache")} ↓ ${grouped(x.cache_tokens)}")
+                    }
+                    if x.written() > 0 {
+                        leaf(mut v, "span", "", "${s.tr("Cache")} ↑ ${grouped(x.written())}")
                     }
                 }
             }
@@ -821,7 +852,12 @@ priv fn log_card(s: State, i: u64, mut v: web.View<Msg>) {
                         v.attr("type", "button")
                         v.attr("title", "Click to view full details")
                         v.on_click(.AskDelete(.LogDetails(i)))
-                        leaf(mut v, "span", if l.kind == 4 || l.kind == 5 { "text-muted-foreground truncate group-hover:underline" } else { "truncate leading-snug group-hover:underline text-foreground" }, details_text(s, l))
+                        span(mut v, if l.kind == 4 || l.kind == 5 { "text-muted-foreground truncate group-hover:underline" } else { "truncate leading-snug group-hover:underline text-foreground" }) { v =>
+                            v.text(details_text(s, l))
+                            if has_cache_prices(l) {
+                                leaf(mut v, "span", "text-muted-foreground/40 ml-0.5", "+1")
+                            }
+                        }
                     }
                     icon(mut v, "chevron-right", "24", "text-primary pointer-events-none absolute top-4 right-0 size-4")
                 }

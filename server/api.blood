@@ -102,6 +102,7 @@ priv fn respond(req: http.Request, path: str, web_dir: str, started: i64, rid: s
             return ok_data(names(models_for(if group.is_empty() { user.grp.clone() } else { group })?))
         },
         "GET /api/token" | "GET /api/token/search" => return list_tokens(user, query)?,
+        "GET /api/token/auto-groups" => return token_auto_groups(user),
         "POST /api/token" => return add_token(user, req)?,
         "PUT /api/token" => return update_token(user, req, !query_value(query, "status_only").is_empty())?,
         "GET /api/log/self" => return if too_long(query) is .Some(why) { refuse(why) } else { list_logs(query, .Some(user.id))? },
@@ -293,7 +294,7 @@ priv fn chats_of(presets: str) -> str {
 }
 
 /// Settings this version cannot change yet, at New API's defaults.
-priv const STATUS_DEFAULTS: str = "\"custom_currency_exchange_rate\":1,\"custom_currency_symbol\":\"¤\",\"default_use_auto_group\":false,\"enable_batch_update\":false,\"enable_drawing\":true,\"enable_task\":true,\"mj_notify_enabled\":false,\"passkey_allow_insecure\":false,\"passkey_attachment\":\"\",\"passkey_display_name\":\"New API\",\"passkey_rp_id\":\"localhost\",\"passkey_rp_ids\":[\"localhost\"],\"passkey_user_verification\":\"preferred\",\"telegram_bot_name\":\"\",\"telegram_oauth_configured\":false,\"wechat_qrcode\":\"\""
+priv const STATUS_DEFAULTS: str = "\"custom_currency_exchange_rate\":1,\"custom_currency_symbol\":\"¤\",\"enable_batch_update\":false,\"enable_drawing\":true,\"enable_task\":true,\"mj_notify_enabled\":false,\"passkey_allow_insecure\":false,\"passkey_attachment\":\"\",\"passkey_display_name\":\"New API\",\"passkey_rp_id\":\"localhost\",\"passkey_rp_ids\":[\"localhost\"],\"passkey_user_verification\":\"preferred\",\"telegram_bot_name\":\"\",\"telegram_oauth_configured\":false,\"wechat_qrcode\":\"\""
 
 /// A list setting as JSON, or an empty list while its switch is off.
 priv fn shown_list(key: str, on: str) -> str needs { sql.Db } { if setting_on(on) { setting(key) } else { "[]" } }
@@ -323,6 +324,7 @@ priv fn status(started: i64) -> http.Response needs { sql.Db } {
     out.push("\"hidden\":${jlist(hidden)},")
     let presets = setting("list.chats")
     out.push("\"chat_presets\":$presets,\"chats\":${chats_of(presets)},")
+    out.push("\"default_use_auto_group\":${setting_on("DefaultUseAutoGroup")},")
     out.push(STATUS_DEFAULTS)
     out.push("}")
     ok_data(out)

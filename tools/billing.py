@@ -11,6 +11,8 @@ class Upstream(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         raw = json.loads(self.rfile.read(int(self.headers.get('Content-Length', 0))))
         seen.append((self.path, raw))
+        if '/fail/' in self.path or self.path.startswith('/fail'):
+            self.send_response(500); self.send_header('Content-Length', '2'); self.end_headers(); self.wfile.write(b'{}'); return
         if 'batchEmbed' in self.path: body = {'embeddings': [{'values': [0.25, 1]} for _ in raw['requests']]}
         elif '/messages' in self.path: body = {'id': 'm', 'type': 'message', 'role': 'assistant', 'content': [{'type': 'text', 'text': 'hi'}], 'stop_reason': 'end_turn', 'usage': usage.get('c', {'input_tokens': 5, 'output_tokens': 2})}
         elif ':generate' in self.path: body = {'candidates': [{'content': {'role': 'model', 'parts': [{'text': 'hi'}]}, 'finishReason': 'STOP'}], 'usageMetadata': {'promptTokenCount': 5, 'candidatesTokenCount': 2}}
@@ -127,6 +129,31 @@ try:
     check('visibility rules hide and show groups', 'vip' not in g and g['svip']['desc'] == 'For friends', g)
     call('POST', '/v1/messages', {'model': 'claude-sonnet-4-5', 'max_tokens': 90, 'messages': says}, A)
     check('auto follows them', last()['group'] == 'svip', last()['group'])
+
+    # An auto order of the key itself
+    put(**{'group_ratio_setting__group_special_usable_group': {}}, GroupGroupRatio={}, AutoGroups=['vip', 'default'], MaxTokenAutoGroups='2')
+    r = call('GET', '/api/token/auto-groups', head=R)['data']
+    check('the order of the settings is told', r == {'groups': ['vip', 'default'], 'max_count': 2}, r)
+    new = lambda groups, **more: call('POST', '/api/token', {'name': 'own ' + '-'.join(groups), 'unlimited_quota': True, 'expired_time': -1, 'remain_quota': 0, 'group': 'auto', 'auto_groups': groups, **more}, R)
+    check('a key lists no group twice', not new(['vip', 'vip'])['success'])
+    check('nor more than allowed', not new(['vip', 'default', 'x'])['success'])
+    check('nor one of others', 'unavailable' in new(['svip'])['message'])
+    def own(groups, **more):
+        assert new(groups, **more)['success']
+        t = call('GET', '/api/token', head=R)['data']['items'][0]
+        k = call('POST', f"/api/token/{t['id']}/key", head=R)['data']
+        return t, {'Authorization': 'Bearer sk-' + (k['key'] if isinstance(k, dict) else k).removeprefix('sk-')}
+    channel(1, 'both', 'default'); channel(1, 'both', 'vip', base_url=f'http://127.0.0.1:{UP}/fail')
+    ask = lambda k: call('POST', '/v1/chat/completions', {'model': 'both', 'messages': says}, k)
+    t, k = own(['default', 'vip'])
+    check('a key keeps its order', t['auto_groups'] == ['default', 'vip'] and not t['cross_group_retry'], t)
+    r = ask(k); check('and is served by it', 'choices' in r and last()['group'] == 'default', r)
+    t, k = own(['vip', 'default']); r = ask(k)
+    check('a failing group ends the request', r.get('status') == 500, r)
+    t, k = own(['vip', 'default'], cross_group_retry=True); r = ask(k); l = last()
+    check('unless the key goes on to the next', 'choices' in r and l['group'] == 'default', r)
+    r = call('PUT', '/api/token', {**t, 'group': 'vip'}, R)['data']
+    check('another group forgets the order', r['auto_groups'] is None and not r['cross_group_retry'], r)
 finally:
     server.terminate()
 print('all ok' if not bad else f'{bad} failed'); sys.exit(bool(bad))

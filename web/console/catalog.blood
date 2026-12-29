@@ -14,6 +14,7 @@ pub struct Offer {
     pub model_price: f64 = 0.0
     pub completion_ratio: f64 = 1.0
     pub cache_ratio: Option<f64> = .None
+    pub create_cache_ratio: Option<f64> = .None
     pub enable_groups: Vec<str> = []
     pub supported_endpoint_types: Vec<str> = []
 }
@@ -209,13 +210,14 @@ priv fn Square.shown_ratio(q: Square, o: Offer) -> f64 {
     if best < 0.0 { 1.0 } else { best }
 }
 
-/// Kinds of price: 0 input, 1 output, 2 cached input, 3 one request.
+/// Kinds of price: 0 input, 1 output, 2 cached input, 3 one request, 4 input written to the cache.
 priv fn base_price(o: Offer, kind: u32) -> f64 {
     let input = o.model_ratio * 2.0
     match kind {
         0 => input,
         1 => input * o.completion_ratio,
         2 => input * (o.cache_ratio ?? 1.0),
+        4 => input * (o.create_cache_ratio ?? 1.0),
         _ => o.model_price,
     }
 }

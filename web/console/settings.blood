@@ -24,8 +24,9 @@ pub fn columns(item: Item) -> Vec<(str, str)> {
 pub fn Item.option(item: Item) -> str {
     match item.part {
         .Open | .End | .Rule | .Words => "",
-        .Special => if item.key == "compliance" { "payment_setting.compliance_confirmed" } else { "" },
-        _ => item.key.clone(),
+        .Special => if item.key == "compliance" { "payment_setting.compliance_confirmed" } else if item.key == "groups" { "list.groups" } else { "" },
+        // A name with `=` is a view of other settings and is never saved itself.
+        _ => if item.key.starts_with("=") { "" } else { item.key.clone() },
     }
 }
 
@@ -49,6 +50,7 @@ priv fn add_name(item: Item) -> str { item.options[0..(try item.options.find("|"
 
 /// Whether the part of the page that `item` opens belongs to the chosen tab, or to the chosen value of a setting.
 priv fn State.shows_part(s: State, item: Item) -> bool {
+    if item.key == "groups-json" { return s.gp.json }
     if item.key == "tab" { return item.label == "${s.option_tab}" }
     for i in 0..s.option_items.len() { if s.option_items[i].key == item.key && !(s.option_items[i].part is .When) { return s.option_text(i) == item.label } }
     false
@@ -120,7 +122,9 @@ pub fn draw_settings(s: State, n: u32, mut v: web.View<Msg>) {
                 v.attr("data-slot", "button")
                 v.disabled(s.busy)
                 v.on_click(.SaveSettings)
-                icon(mut v, "save", "24", "")
+                if section.path != "billing/group-pricing" {
+                    icon(mut v, "save", "24", "")
+                }
                 leaf(mut v, "span", "", section.save)
             }
         }
@@ -235,7 +239,9 @@ priv fn draw_item(s: State, item: Item, i: u64, mut v: web.View<Msg>) {
             option_table(s, item, i, mut v)
         }
         .Special => {
-            if item.key.starts_with("guide-") {
+            if item.key == "groups" {
+                draw_groups(s, mut v)
+            } else if item.key.starts_with("guide-") {
                 setup_guide(s, item.key.replace("guide-", ""), mut v)
             } else {
                 special_part(s, item.key, mut v)
@@ -461,7 +467,7 @@ priv fn json_editor(s: State, item: Item, i: u64, value: str, mut v: web.View<Ms
                     }
                 }
             }
-            box(mut v, CODE_AREA) { v =>
+            box(mut v, if item.rows == 1 { CODE_AREA_LOW } else { CODE_AREA }) { v =>
                 v.div { v =>
                     v.class("json-code-editor-yace text-foreground h-full font-mono text-xs leading-5")
                     v.attr("style", "position: relative; box-sizing: border-box; overflow: auto; font-size: 0.75rem; font-family: Menlo, Consolas, 'Liberation Mono', Monaco, monospace; line-height: 1.25rem; min-height: 100%; padding: 0.5rem 0.75rem 0.5rem 2ch;")

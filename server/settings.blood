@@ -16,6 +16,7 @@ pub fn default_of(key: str) -> str {
         "DataExportInterval" => "5",
         "DefaultCollapseSidebar" => "false",
         "DefaultUseAutoGroup" => "false",
+        "MaxTokenAutoGroups" => "5",
         "DisplayInCurrencyEnabled" => "true",
         "DisplayTokenStatEnabled" => "true",
         "DrawingEnabled" => "true",
@@ -213,6 +214,7 @@ priv fn setting_problem(o: Setting) -> Option<str> {
     if o.key == "fetch_setting.allowed_ports" && !ports_problem(v).is_empty() { return .Some(ports_problem(v)) }
     if o.key == "fetch_setting.ip_list" && !ips_problem(v).is_empty() { return .Some(ips_problem(v)) }
     if o.key == "list.groups" { return groups_problem(v) }
+    if o.key == "MaxTokenAutoGroups" && (std.num.parse_i64(v) ?? 0) < 1 { return .Some("MaxTokenAutoGroups must be a positive integer") }
     if o.key == "AutoGroups" && (try std.json.decode<Vec<str>>(v)).is_err() { return .Some("${o.key} is not valid JSON") }
     if o.key == "group_ratio_setting.group_special_usable_group" && (try std.json.decode<std.Map<str, std.Map<str, str>>>(v)).is_err() { return .Some("${o.key} is not valid JSON") }
     if o.key == "GroupGroupRatio" {
@@ -347,7 +349,7 @@ pub fn may_use_group(user: User, name: str) -> bool needs { sql.Db } {
 pub fn groups_json(user: User) -> str needs { sql.Db } {
     let out: Vec<str> = []
     for g in usable_groups(user.grp) {
-        out.push("${jstr(g.name)}:{\"desc\":${jstr(if g.description.is_empty() { g.name } else { g.description })},\"ratio\":${jnum(special_factor(user.grp, g.name) ?? g.factor())}}")
+        out.push("${jstr(g.name)}:{\"desc\":${jstr(if g.description.is_empty() { g.name } else { g.description })},\"ratio\":${if g.name == "auto" { "\"auto\"" } else { jnum(special_factor(user.grp, g.name) ?? g.factor()) }}}")
     }
     let list = jlist(out)
     "{${list[1..list.len() - 1]}}"

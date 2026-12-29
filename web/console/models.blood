@@ -1375,6 +1375,7 @@ priv fn model_prices(s: State, mut v: web.View<Msg>) {
                                         }
                                         price_part(f.output_on, "Completion price", "Output token price for generated tokens.", .PriceOutputOn, f.output, .PriceOutput, "price-output", "15", mut v)
                                         price_part(f.cache_on, "Cache read price", "Token price for cache reads.", .PriceCacheOn, f.cache, .PriceCache, "price-cache", "0.3", mut v)
+                                        price_part(f.write_on, "Cache write price", "Token price for creating cache entries.", .PriceWriteOn, f.write, .PriceWrite, "price-write", "3.75", mut v)
                                     }
                                 }
                             }
@@ -1394,6 +1395,7 @@ priv fn model_prices(s: State, mut v: web.View<Msg>) {
                                 preview_line("Input price", f.input, true, mut v)
                                 preview_line("Completion price", f.output, f.output_on, mut v)
                                 preview_line("Cache read price", f.cache, f.cache_on, mut v)
+                                preview_line("Cache write price", f.write, f.write_on, mut v)
                             }
                         }
                     }

@@ -56,6 +56,9 @@ priv const REFRESH_MS: u32 = 600_000
 
 @derive(Copy, Eq, Show)
 pub enum Ask {
+    /// The groups this person may put on a key, and what "auto" tries.
+    KeyGroups
+    KeyAuto
     ProofWays
     Coded
     CheckinDays(i64)
@@ -587,6 +590,7 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
             chat_models(mut s, mut cmds)
         }
         .Keys => {
+            send(mut s, .KeyGroups, "GET", "/api/user/self/groups", "", mut cmds)
             s.loading = true
             let name = web.percent_encode(s.key_name.trim())
             let key = web.percent_encode(s.key_text.trim())
@@ -675,6 +679,7 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
             }
             s.option_items = items
             s.option_tab = 0
+            s.gp = GroupDesk {}
             s.option_values = []
             s.option_saved = []
             s.option_rows = []
@@ -1075,6 +1080,7 @@ pub fn State.field_text(s: State, field: Field) -> str {
         .KeyQuota => s.key_form.quota.clone(),
         .KeyCount => s.key_form.count.clone(),
         .KeyModels => s.key_form.models.clone(),
+        .KeyGroupWord => s.key_groups.word.clone(),
         .KeyIps => s.key_form.ips.clone(),
         .ChannelName => s.channel_form.name.clone(),
         .ChannelOrg => s.channel_form.org.clone(),
@@ -1153,6 +1159,7 @@ pub fn State.field_text(s: State, field: Field) -> str {
         .PriceInput => s.price_form.input.clone(),
         .PriceOutput => s.price_form.output.clone(),
         .PriceCache => s.price_form.cache.clone(),
+        .PriceWrite => s.price_form.write.clone(),
         .PriceCall => s.price_form.call.clone(),
         .FilterVendor => s.vendor_word.clone(),
         .VendorName => s.vendor_form.name.clone(),
@@ -1160,6 +1167,15 @@ pub fn State.field_text(s: State, field: Field) -> str {
         .VendorIcon => s.vendor_form.icon.clone(),
         .Option(i) => s.option_text(i),
         .OptionCell(row, col) => s.option_rows[row][col].clone(),
+        .Group(f) => match f {
+            .Find => s.gp.find.clone(),
+            .Name(i) => s.gp.lines[i].name.clone(),
+            .Ratio(i) => s.gp.lines[i].ratio.clone(),
+            .Topup(i) => s.gp.lines[i].topup.clone(),
+            .Words(i) => s.gp.lines[i].words.clone(),
+            .RuleWords(i) => s.gp.rules[i].words.clone(),
+            .Rate => s.gp.ratio.clone(),
+        },
     }
 }
 
@@ -1267,6 +1283,10 @@ priv fn typed(mut s: State, field: Field, move text: str, mut cmds: web.Cmds<Msg
             s.price_form.cache = text
             s.price_form.problem = ""
         }
+        .PriceWrite => {
+            s.price_form.write = text
+            s.price_form.problem = ""
+        }
         .PriceCall => {
             s.price_form.call = text
             s.price_form.problem = ""
@@ -1281,8 +1301,12 @@ priv fn typed(mut s: State, field: Field, move text: str, mut cmds: web.Cmds<Msg
         }
         .VendorText => s.vendor_form.description = text,
         .VendorIcon => s.vendor_form.icon = text,
-        .Option(i) => if i < s.option_values.len() { s.option_values[i] = text },
+        .Option(i) => if i < s.option_values.len() {
+            s.option_values[i] = text
+            groups_from_text(mut s, i)
+        },
         .OptionCell(row, col) => if row < s.option_rows.len() { s.option_rows[row][col] = text },
+        .Group(f) => type_group(mut s, f, text),
         .KeyName => {
             s.key_form.name = text
             s.key_form.name_error = ""
@@ -1293,6 +1317,7 @@ priv fn typed(mut s: State, field: Field, move text: str, mut cmds: web.Cmds<Msg
         }
         .KeyCount => s.key_form.count = text,
         .KeyModels => s.key_form.models = text,
+        .KeyGroupWord => s.key_groups.word = text,
         .KeyIps => s.key_form.ips = text,
         .ChannelName => {
             s.channel_form.name = text
@@ -1542,11 +1567,37 @@ priv fn key_form_of(k: KeyRow) -> KeyForm {
         models: joined(words(k.model_limits), ", "),
         ips: (k.allow_ips ?? "").clone(),
         group: k.group.clone(),
+        own_order: !(k.auto_groups ?? []).is_empty(),
+        order: (k.auto_groups ?? []).clone(),
+        cross: k.cross_group_retry,
         unlimited: k.unlimited_quota,
         advanced: k.model_limits_enabled || !(k.allow_ips ?? "").is_empty(),
         expiry: if k.expired_time < 0 { .Never } else { .Keep },
         expires_at: k.expired_time,
     }
+}
+
+/// Says what is wrong with the key's own auto order.
+priv fn check_order(mut s: State) {
+    s.key_form.order_error = if s.key_form.group == "auto" && s.key_form.own_order && s.key_form.order.is_empty() { "Select at least one Auto group or restore global Auto." } else { "" }
+}
+
+/// Takes a line of the open list of groups in the form of a key.
+priv fn pick_key_group(mut s: State, i: u64) {
+    let for_auto = s.menu == Menu.KeyAuto
+    s.menu = .None
+    let all = s.key_groups.offers(for_auto, s.key_form.order)
+    if i >= all.len() { return }
+    let name = all[i].name.clone()
+    if for_auto {
+        if s.key_form.order.len().to_i64() >= s.key_groups.most { return }
+        s.key_form.own_order = true
+        s.key_form.order.push(name)
+    } else {
+        s.key_form.cross = name == "auto"
+        s.key_form.group = name
+    }
+    check_order(mut s)
 }
 
 priv fn save_key(mut s: State, mut cmds: web.Cmds<Msg>) {
@@ -1561,6 +1612,8 @@ priv fn save_key(mut s: State, mut cmds: web.Cmds<Msg>) {
         s.key_form.quota_error = "Please enter a valid amount"
         ok = false
     }
+    check_order(mut s)
+    if !s.key_form.order_error.is_empty() { ok = false }
     if !ok {
         toast(mut s, false, "Please fix the highlighted fields before saving", mut cmds)
         return
@@ -1583,11 +1636,13 @@ priv fn send_key(mut s: State, id: i64, left: i64, batch: bool, mut cmds: web.Cm
     }
     let quota = if f.unlimited { 0 } else { parse_dollars(f.quota) ?? 0 }
     let name = if batch { "${f.name.trim()}-$left" } else { f.name.trim() }
+    let order: Vec<str> = []
+    if f.group == "auto" && f.own_order { for g in f.order { order.push(json_text(g)) } }
     let body = json_object([
         ("id", "$id"), ("status", "${s.key_status_of(id)}"), ("name", json_text(name)), ("remain_quota", "$quota"),
         ("expired_time", "$expires"), ("unlimited_quota", "${f.unlimited}"), ("model_limits_enabled", "${!models.is_empty()}"),
         ("model_limits", json_text(joined(models, ","))), ("allow_ips", json_text(joined(words(f.ips), "\n"))),
-        ("group", json_text(f.group)),
+        ("group", json_text(f.group)), ("auto_groups", "[${joined(order, ",")}]"), ("cross_group_retry", "${f.group == "auto" && f.cross}"),
     ])
     let ask: Ask = if id == 0 { .MoreKeys(left - 1) } else { .SaveKey(id) }
     send(mut s, ask, if id == 0 { "POST" } else { "PUT" }, "/api/token/", body, mut cmds)
@@ -2220,7 +2275,9 @@ priv fn price_form_of(m: ModelRow) -> PriceForm {
     if p.per_call is .Some(x) { return PriceForm { by_call: true, call: trim_decimal(x, 6) } }
     PriceForm {
         input: trim_decimal(p.input, 6), output: trim_decimal(p.output, 6), output_on: true, cache: trim_decimal(p.cache_read, 6),
-        cache_on: p.cache_read < p.input,
+        cache_on: p.cache_read < p.input, write: trim_decimal(p.cache_write, 6),
+        // Without a price of its own, writing costs a quarter more than plain input.
+        write_on: trim_decimal(p.cache_write, 6) != trim_decimal(p.input * 1.25, 6),
     }
 }
 
@@ -2246,7 +2303,7 @@ priv fn save_price(mut s: State, mut cmds: web.Cmds<Msg>) {
     let body = "{\"model_name\":${json_text(s.model_form.row_name)}"
     let bad = false
     let parts: Vec<(str, str, bool)> = if f.by_call { [("per_call", f.call.clone(), true)] } else {
-        [("input", f.input.clone(), true), ("output", f.output.clone(), f.output_on), ("cache_read", f.cache.clone(), f.cache_on)]
+        [("input", f.input.clone(), true), ("output", f.output.clone(), f.output_on), ("cache_read", f.cache.clone(), f.cache_on), ("cache_write", f.write.clone(), f.write_on)]
     }
     for (name, text, on) in parts {
         if on {
@@ -2275,6 +2332,7 @@ priv fn save_settings(mut s: State, mut cmds: web.Cmds<Msg>) {
                 toast(mut s, false, "${s.option_items[i].label} is not valid JSON", mut cmds)
                 return
             } }
+            if s.option_items[i].option().is_empty() { continue }
             if !list.is_empty() { list.push(",") }
             list.push("{\"key\":${json_text(s.option_items[i].option())},\"value\":${json_text(value)}}")
         }
@@ -2339,12 +2397,246 @@ priv fn works(key: str) -> bool {
     false
 }
 
+// ── Group Pricing ────────────────────────────────────────────────────────────
+
+/// Fills the desk of the Group Pricing page from the settings just read.
+priv fn read_groups(mut s: State) {
+    let old = std.mem.replace(mut s.gp, GroupDesk {})
+    s.gp.json = old.json
+    s.gp.find = old.find.clone()
+    s.gp.folded = old.folded.clone()
+    if s.option_items.is_empty() || s.option_items[0].key != "groups" { return }
+    s.gp.lines = group_lines(s.option_text(0), s.option_text(s.option_place("TopupGroupRatio")))
+    s.gp.sets = rate_sets(s.option_text(s.option_place("GroupGroupRatio")))
+    for i in 0..s.gp.sets.len() { for was in old.sets { if was.group == s.gp.sets[i].group { s.gp.sets[i].shown = was.shown } } }
+    s.gp.rules = see_rules(s.option_text(s.option_place("group_ratio_setting.group_special_usable_group")))
+    s.gp.auto = std.json.decode<Vec<str>>(s.option_text(s.option_place("AutoGroups"))) ?? []
+    write_groups(mut s, "")
+}
+
+/// Puts the desk back into the settings the page saves, all but the one whose text is being typed.
+priv fn write_groups(mut s: State, but: str) {
+    let auto: Vec<str> = []
+    for g in s.gp.auto { auto.push(json_text(g)) }
+    let texts = [
+        ("groups", s.gp.list()), ("=GroupRatio", pretty_json(s.gp.map("ratio"))), ("=UserUsableGroups", pretty_json(s.gp.map("open"))),
+        ("TopupGroupRatio", pretty_json(s.gp.map("topup"))), ("GroupGroupRatio", pretty_json(s.gp.rates())),
+        ("group_ratio_setting.group_special_usable_group", pretty_json(s.gp.sights())), ("AutoGroups", pretty_json("[${joined(auto, ",")}]")),
+    ]
+    for (key, text) in texts { if key != but { s.option_values[s.option_place(key)] = text.clone() } }
+}
+
+/// Takes the JSON just typed for one of the settings to the desk; half-typed JSON waits.
+priv fn groups_from_text(mut s: State, i: u64) {
+    if s.option_items[0].key != "groups" || !(s.option_items[i].part is .Json) || !is_json(s.option_text(i)) { return }
+    let key = s.option_items[i].key.clone()
+    let text = s.option_text(i)
+    match key {
+        "GroupGroupRatio" => s.gp.sets = rate_sets(text),
+        "AutoGroups" => s.gp.auto = std.json.decode<Vec<str>>(text) ?? [],
+        "group_ratio_setting.group_special_usable_group" => s.gp.rules = see_rules(text),
+        _ => s.gp.lines = mapped_lines(
+            s.option_text(s.option_place("=GroupRatio")), s.option_text(s.option_place("=UserUsableGroups")), s.option_text(s.option_place("TopupGroupRatio")),
+        ),
+    }
+    write_groups(mut s, key)
+}
+
+priv fn type_group(mut s: State, field: GroupField, move text: str) {
+    match field {
+        .Find => s.gp.find = text,
+        .Name(i) => if i < s.gp.lines.len() { s.gp.lines[i].name = text },
+        .Ratio(i) => if i < s.gp.lines.len() { s.gp.lines[i].ratio = text },
+        .Topup(i) => if i < s.gp.lines.len() { s.gp.lines[i].topup = text },
+        .Words(i) => if i < s.gp.lines.len() { s.gp.lines[i].words = text },
+        .RuleWords(i) => if i < s.gp.rules.len() { s.gp.rules[i].words = text },
+        .Rate => s.gp.ratio = text,
+    }
+    if field != GroupField.Find && field != GroupField.Rate { write_groups(mut s, "") }
+}
+
+/// Takes what was picked in one of the page's menus.
+priv fn pick_group(mut s: State, n: u64) {
+    let .Group(menu) = s.menu else { return }
+    s.menu = .None
+    let all = s.gp.offers(menu)
+    if n >= all.len() { return }
+    let name = all[n].clone()
+    match menu {
+        .Whose => s.gp.whose = name,
+        .Target => s.gp.target = name,
+        .Rule(i) => if i < s.gp.rules.len() { s.gp.rules[i].target = name },
+        .NewRules => s.gp.rules.push(SeeRule { group: name }),
+        .NewAuto => s.gp.auto.push(name),
+        _ => {},
+    }
+}
+
+/// The list after a step: a move by one, a line taken out, or one dragged over another.
+priv fn shifted(list: Vec<str>, step: Shift, drag: i64) -> Vec<str> {
+    let (from, to): (i64, i64) = match step {
+        .Move(i, up) => if up { (i.to_i64(), i.to_i64() - 1) } else { (i.to_i64(), i.to_i64() + 1) },
+        .Over(i) => (drag, i.to_i64()),
+        .Drop(i) => (i.to_i64(), -1),
+        _ => return list.clone(),
+    }
+    let n = list.len().to_i64()
+    if from < 0 || from >= n || to >= n || (to < 0 && !(step is .Drop(_))) { return list.clone() }
+    let name = list[from.to_u64()].clone()
+    let out: Vec<str> = []
+    for i in 0..n {
+        if i == from { continue }
+        if i == to && to < from { out.push(name.clone()) }
+        out.push(list[i.to_u64()].clone())
+        if i == to && to > from { out.push(name.clone()) }
+    }
+    if from == to { list.clone() } else { out }
+}
+
+priv fn order(mut s: State, own: bool, step: Shift) {
+    let drag = s.gp.drag
+    if own {
+        s.key_form.order = shifted(s.key_form.order, step, drag)
+        check_order(mut s)
+    } else {
+        s.gp.auto = shifted(s.gp.auto, step, drag)
+        write_groups(mut s, "")
+    }
+    match step {
+        .Hold(i) => s.gp.drag = i.to_i64(),
+        .LetGo => s.gp.drag = -1,
+        .Over(i) => if drag >= 0 { s.gp.drag = i.to_i64() },
+        _ => {},
+    }
+}
+
+test "an order can be changed" {
+    let list: Vec<str> = ["a", "b", "c"]
+    assert joined(shifted(list, .Move(1, true), -1), "") == "bac"
+    assert joined(shifted(list, .Move(1, false), -1), "") == "acb"
+    assert joined(shifted(list, .Move(2, false), -1), "") == "abc"
+    assert joined(shifted(list, .Move(0, true), -1), "") == "abc"
+    assert joined(shifted(list, .Drop(0), -1), "") == "bc"
+    assert joined(shifted(list, .Over(2), 0), "") == "bca"
+    assert joined(shifted(list, .Over(2), -1), "") == "abc"
+    assert joined(shifted(list, .Over(1), 1), "") == "abc"
+}
+
+priv fn step_group(mut s: State, step: GroupStep, mut cmds: web.Cmds<Msg>) {
+    match step {
+        .Guide => {
+            s.gp.help = -1
+            s.sheet = .GroupGuide
+        }
+        .Help(n) => s.gp.help = if s.gp.help == n { -1 } else { n },
+        .Json => s.gp.json = !s.gp.json,
+        .Add => {
+            s.gp.find = ""
+            let lines = [GroupLine { name: s.gp.fresh_name() }].to_vec()
+            for g in s.gp.lines { lines.push(g.clone()) }
+            s.gp.lines = lines
+        }
+        .Drop(i) => { let _ = try s.gp.lines.remove(i) },
+        .Open(i) => if i < s.gp.lines.len() { s.gp.lines[i].open = !s.gp.lines[i].open },
+        .Detail(i) => {
+            s.gp.detail = s.gp.lines[i].name.trim().clone()
+            s.sheet = .GroupDetail
+        }
+        .ClearFind => {
+            s.gp.find = ""
+            cmds.focus_sel("#gp-find")
+        }
+        .NewSet => {
+            s.gp.whose = ""
+            s.dialog = .RateSet
+        }
+        .SaveSet => {
+            if s.gp.whose.is_empty() { return }
+            let there = false
+            for set in s.gp.sets { if set.group == s.gp.whose { there = true } }
+            if !there { s.gp.sets.push(RateSet { group: s.gp.whose.clone() }) }
+            s.dialog = .None
+        }
+        .DropSet(i) => { let _ = try s.gp.sets.remove(i) },
+        .ShowSet(i) => if i < s.gp.sets.len() { s.gp.sets[i].shown = !s.gp.sets[i].shown },
+        .NewRate(i) => {
+            s.gp.whose = s.gp.sets[i].group.clone()
+            s.gp.old = ""
+            s.gp.target = ""
+            s.gp.ratio = ""
+            s.dialog = .Rate
+        }
+        .EditRate(i, j) => {
+            s.gp.whose = s.gp.sets[i].group.clone()
+            s.gp.old = s.gp.sets[i].lines[j].target.clone()
+            s.gp.target = s.gp.sets[i].lines[j].target.clone()
+            s.gp.ratio = s.gp.sets[i].lines[j].ratio.clone()
+            s.dialog = .Rate
+        }
+        .DropRate(i, j) => {
+            s.menu = .None
+            let _ = try s.gp.sets[i].lines.remove(j)
+            if s.gp.sets[i].lines.is_empty() { let _ = try s.gp.sets.remove(i) }
+        }
+        .SaveRate => {
+            let ratio = std.num.parse_f64(s.gp.ratio.trim()) ?? -1.0
+            if s.gp.target.is_empty() || ratio < 0.0 { return }
+            save_rate(mut s, trim_decimal(ratio, 6))
+            s.dialog = .None
+        }
+        .Pick(n) => pick_group(mut s, n),
+        .Fold(g) => {
+            let name = s.gp.ruled()[g].clone()
+            let at = (try s.gp.folded.index_of(name)).ok()
+            if at is .Some(i) { let _ = try s.gp.folded.remove(i) } else { s.gp.folded.push(name) }
+        }
+        .AddRule(g) => {
+            let name = s.gp.ruled()[g].clone()
+            let at = (try s.gp.folded.index_of(name)).ok()
+            if at is .Some(i) { let _ = try s.gp.folded.remove(i) }
+            s.gp.rules.push(SeeRule { group: name })
+        }
+        .DropRules(g) => {
+            let name = s.gp.ruled()[g].clone()
+            let left: Vec<SeeRule> = []
+            for r in s.gp.rules { if r.group != name { left.push(r.clone()) } }
+            s.gp.rules = left
+        }
+        .DropRule(i) => { let _ = try s.gp.rules.remove(i) },
+        .See(i, seen) => {
+            s.menu = .None
+            if i < s.gp.rules.len() && s.gp.rules[i].seen != seen {
+                s.gp.rules[i].seen = seen
+                s.gp.rules[i].words = if seen { "" } else { "remove" }
+            }
+        }
+    }
+    write_groups(mut s, "")
+}
+
+/// Puts the special ratio of the form in the place of the old one.
+priv fn save_rate(mut s: State, move ratio: str) {
+    for i in 0..s.gp.sets.len() {
+        if s.gp.sets[i].group != s.gp.whose { continue }
+        let lines: Vec<RateLine> = []
+        let placed = false
+        for r in s.gp.sets[i].lines {
+            if r.target == s.gp.target {
+                lines.push(RateLine { target: r.target.clone(), ratio: ratio.clone() })
+                placed = true
+            } else if r.target != s.gp.old { lines.push(r.clone()) }
+        }
+        if !placed { lines.push(RateLine { target: s.gp.target.clone(), ratio: ratio.clone() }) }
+        s.gp.sets[i].lines = lines
+    }
+}
+
 /// Names of the settings that were just changed and that nothing uses yet.
 priv fn idle_changes(s: State) -> str {
     let out: Vec<str> = []
     for i in 0..s.option_values.len() {
         let key = s.option_items[i].option()
-        let used = key.starts_with("nav.") || key.starts_with("side.") || works(key)
+        let used = key.is_empty() || key.starts_with("nav.") || key.starts_with("side.") || works(key)
         if !used && s.option_now(i) != s.option_saved[i] { out.push(s.option_items[i].label.clone()) }
     }
     joined(out, ", ")
@@ -2384,6 +2676,8 @@ priv fn menu_selector(m: Menu, s_mobile: bool) -> str {
         .SideChat => "#menu-side-chat",
         .CcModel(i) => "#menu-cc-$i",
         .KeyStatus => "#menu-key-status",
+        .KeyGroup => "#menu-key-group",
+        .KeyAuto => "#menu-key-auto",
         .ChannelRow(id) => "#menu-channel-$id",
         .ChannelStatus => "#menu-channel-status",
         .ChannelSort => "#menu-sort",
@@ -2409,6 +2703,15 @@ priv fn menu_selector(m: Menu, s_mobile: bool) -> str {
         .CodeRow(id) => "#menu-code-$id",
         .CodeStatus => "#menu-code-status",
         .PlanSort(n) => "#menu-plan-sort-$n",
+        .Group(m) => match m {
+            .Whose => "#menu-gp-whose",
+            .Target => "#menu-gp-target",
+            .Rate(i, j) => "#menu-gp-rate-$i-$j",
+            .Kind(i) => "#menu-gp-kind-$i",
+            .Rule(i) => "#menu-gp-rule-$i",
+            .NewRules => "#menu-gp-new-rules",
+            .NewAuto => "#menu-gp-new-auto",
+        },
         .PlanUp => "#menu-plan-up",
         .PlanDown => "#menu-plan-down",
         .PlanUnit => "#menu-plan-unit",
@@ -2600,12 +2903,14 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
         },
         .OpenMenu(m) => {
             s.key_chat = false
+            s.key_groups.word = ""
             if s.menu == m {
                 s.menu = .None
             } else {
                 s.menu = m
                 s.anchor = Anchor {}
                 cmds.measure(MEASURE_ID, menu_selector(m, s.mobile))
+                if m == Menu.KeyGroup || m == Menu.KeyAuto { cmds.focus_sel("#key-group-word") }
                 if m == Menu.Dates || m == Menu.ExportDates {
                     let (from, until) = if m == Menu.ExportDates { (s.export_from, s.export_until) } else if s.route == Route.Audit { (s.audit.from, s.audit.until) } else { (s.log.from, s.log.until) }
                     s.dates_from = date_field(s, from)
@@ -2814,6 +3119,15 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             cmds.port(LINK_OPENER, "{\"link\":{\"url\":${json_text(s.service_url(i, s.binding.state))},\"state\":${json_text(s.binding.state)}}}")
         }
         .OptionTab(n) => s.option_tab = n,
+        .Groups(step) => step_group(mut s, step, mut cmds),
+        .Order(own, step) => order(mut s, own, step),
+        .KeyGroup(i) => pick_key_group(mut s, i),
+        .KeyOwnOrder => {
+            s.key_form.own_order = false
+            s.key_form.order = []
+            check_order(mut s)
+        }
+        .KeyCross => s.key_form.cross = !s.key_form.cross,
         .CopyGuide(back) => {
             let names = ["github", "discord", "oidc", "telegram", "linuxdo", "wechat"]
             cmds.clipboard_write(if back { "${s.server()}/oauth/${names[s.option_tab.to_u64()]}" } else { s.server() })
@@ -3025,7 +3339,7 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             if s.busy { return false }
             s.busy = true
             match s.dialog {
-                .CcSwitch | .HumanCheck | .AuditEntry(_) | .AuditFilters | .LogDetails(_) | .ExportLogs => {},
+                .CcSwitch | .HumanCheck | .AuditEntry(_) | .AuditFilters | .LogDetails(_) | .ExportLogs | .RateSet | .Rate => {},
                 .ClearChat => {
                     s.play.log.clear()
                     s.play.editing = 0
@@ -3505,6 +3819,7 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
         }
         .PriceOutputOn => s.price_form.output_on = !s.price_form.output_on,
         .PriceCacheOn => s.price_form.cache_on = !s.price_form.cache_on,
+        .PriceWriteOn => s.price_form.write_on = !s.price_form.write_on,
         .SavePrice => {
             cmds.prevent_default()
             save_price(mut s, mut cmds)
@@ -3623,6 +3938,14 @@ priv fn open_sheet(mut s: State, sheet: Sheet, mut cmds: web.Cmds<Msg>) {
         .Key(id) => {
             s.key_form = KeyForm {}
             for k in s.keys { if k.id == id { s.key_form = key_form_of(k) } }
+            if id == 0 && s.site.default_use_auto_group && s.key_groups.get("auto").is_some() {
+                s.key_form.group = "auto"
+                s.key_form.cross = true
+            }
+            // Groups the person may no longer use drop out of the list.
+            let order: Vec<str> = []
+            for g in s.key_form.order { if s.key_groups.get(g).is_some() { order.push(g.clone()) } }
+            s.key_form.order = order
             cmds.focus_sel("[role=dialog]")
         }
         .Channel(id) => {
@@ -3677,7 +4000,7 @@ priv fn open_sheet(mut s: State, sheet: Sheet, mut cmds: web.Cmds<Msg>) {
             }
             cmds.focus_sel("#name")
         }
-        .Model | .SquareFilters | .SquareModel | .None => {},
+        .Model | .SquareFilters | .SquareModel | .GroupDetail | .GroupGuide | .None => {},
     }
     s.sheet = sheet
 }
@@ -4228,6 +4551,7 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
                 values.push(text)
             }
             s.option_values = values
+            read_groups(mut s)
             for i in 0..s.option_items.len() {
                 if s.option_items[i].part is .Table { s.option_rows = rows_of(columns(s.option_items[i]), s.option_values[i]) }
             }
@@ -4239,7 +4563,12 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
             let idle = idle_changes(s)
             let done = if idle.is_empty() { "Settings saved" } else { "Saved, but this version does not use these yet: $idle" }
             if worked(mut s, r, done, mut cmds) {
+                // The page stays as it was opened.
+                let tab = s.option_tab
+                let desk = std.mem.replace(mut s.gp, GroupDesk {})
                 load(mut s, mut cmds)
+                s.option_tab = tab
+                s.gp = desk
                 send(mut s, .Site, "GET", "/api/status", "", mut cmds)
                 send(mut s, .Notice, "GET", "/api/notice", "", mut cmds)
             }
@@ -4277,6 +4606,11 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
             if ok { load(mut s, mut cmds) }
         }
         .KeepLang => {},
+        .KeyGroups => {
+            s.key_groups.read(body)
+            send(mut s, .KeyAuto, "GET", "/api/token/auto-groups", "", mut cmds)
+        }
+        .KeyAuto => s.key_groups.read_auto(body),
         .ChatGroups => {
             let got = std.json.decode<GroupsReply>(body) ?? GroupsReply {}
             s.play.groups = got.data.keys()

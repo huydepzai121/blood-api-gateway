@@ -70,7 +70,13 @@ pub const SECTIONS: [Section; 39] = [
 ]
 
 /// Settings the gateway or the console acts on. The others are kept, and used by nothing yet.
-pub const WORKING: [str; 142] = [
+pub const WORKING: [str; 148] = [
+    "TopupGroupRatio",
+    "MaxTokenAutoGroups",
+    "DefaultUseAutoGroup",
+    "GroupGroupRatio",
+    "AutoGroups",
+    "group_ratio_setting.group_special_usable_group",
     "fetch_setting.enable_ssrf_protection",
     "fetch_setting.allow_private_ip",
     "fetch_setting.domain_filter_mode",
@@ -229,6 +235,8 @@ priv fn counted(move key: str, move label: str, move unit: str, move help: str) 
 priv fn secret(move key: str, move label: str, move hint: str, move help: str) -> Item { Item { part: .Secret, key, label, hint, help } }
 priv fn area(move key: str, move label: str, move hint: str, move help: str, rows: u32) -> Item { Item { part: .Area, key, label, hint, help, rows } }
 priv fn json_box(move key: str, move label: str, move help: str) -> Item { Item { part: .Json, key, label, help } }
+/// The same with a lower box.
+priv fn json_low(move key: str, move label: str, move help: str) -> Item { Item { part: .Json, key, label, help, rows: 1 } }
 priv fn choice(move key: str, move label: str, move options: str, move help: str) -> Item { Item { part: .Choice, key, label, options, help } }
 priv fn radios(move key: str, move label: str, move options: str, move help: str, cards: u32) -> Item { Item { part: .Radios, key, label, options, help, rows: cards } }
 /// A list edited line by line. `add` names the button, `none` is shown for an empty list.
@@ -513,8 +521,17 @@ priv fn billing_model_pricing() -> Vec<Item> {
 
 priv fn billing_group_pricing() -> Vec<Item> {
     [
-        words_of("p", "text-muted-foreground text-sm", "Manage pricing, visibility and automatic routing for your groups."),
-        table("list.groups", "Pricing groups", "All group names live here. Ratio applies when calls are billed as this group.", "Add group", "name=Group name|ratio=Ratio|selectable=User selectable|description=Description", ""),
+        special("groups"),
+        when("groups-json", "", "mt-2 grid min-w-0 gap-x-5 gap-y-6 lg:grid-cols-2 lg:[&>*:not([data-slot=form-item])]:col-span-2 lg:[&>[data-settings-form-span=full]]:col-span-2 lg:[&>[data-slot=alert]]:col-span-2 [&>[data-slot=form-item]]:min-w-0 lg:[&>[data-slot=form-item]:has(textarea)]:col-span-2 lg:[&>[data-slot=form-item]:has([data-slot=switch])]:col-span-2"),
+        json_box("=GroupRatio", "Group ratios", "JSON map of group → ratio applied when the user selects the group explicitly."),
+        json_low("TopupGroupRatio", "Top-up group ratios", "Optional multiplier per user group used when calculating recharge pricing. Provide a JSON object such as { \"default\": 1, \"vip\": 1.2 }."),
+        json_low("=UserUsableGroups", "Selectable groups", "JSON map of group → description exposed when users create API keys."),
+        json_box("GroupGroupRatio", "Inter-group overrides", "Nested JSON: source group → { targetGroup: ratio } to override billing when a user in one group uses a token of another group."),
+        json_low("AutoGroups", "Auto group order", "Priority order for tokens in the auto group. The system tries groups from top to bottom."),
+        number("MaxTokenAutoGroups", "Maximum custom groups per token", "", "Limits only token-specific Auto snapshots. Global Auto inheritance remains unlimited."),
+        json_box("group_ratio_setting.group_special_usable_group", "Special usable group rules", "Nested JSON defining per-group rules for adding (+:), removing (-:), or appending usable groups."),
+        toggle("DefaultUseAutoGroup", "Default to auto groups", "If default auto group is enabled, newly created tokens start with auto instead of an empty group."),
+        end(),
     ]
 }
 

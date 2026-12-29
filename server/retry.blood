@@ -103,11 +103,12 @@ priv fn keeps_back(flights: std.sync.Shared<std.sync.Mutex<Map<u64, Flight>>>, i
     std.sync.Shared.with_mutex(flights, { mut all =>
         let back = false
         let _ = all.modify(id, { mut f =>
-            back = f.is_test || f.errand.is_some() || (f.tries > 0 && !f.rest.is_empty() && code_in(f.retry_on, status))
+            back = f.is_test || f.errand.is_some() || (f.may_go_on() && code_in(f.retry_on, status))
             if !back {
                 // This reply is final, so the request is not needed again.
                 f.body = []
                 f.rest = []
+                f.later = []
             }
         })
         back
@@ -167,12 +168,15 @@ priv fn decide(flights: std.sync.Shared<std.sync.Mutex<Map<u64, Flight>>>, react
             let _ = try headers.set("Content-Type", "application/json; charset=utf-8")
         } else if code_in(f.retry_on, status) {
             let failed = f.channel_id
+            let group = f.group.clone()
             if f.next_call(std.rand.below(1_000_000_007) ?? 0) is .Ok(upstream) {
                 let next = f.channel_id
                 f.channel_id = failed
+                let next_group = std.mem.replace(mut f.group, group)
                 let _ = try f.tried.pop()
                 note_failure(f, status, text) catch { e => std.sys.Stdio.eprintln("a failure of channel $failed was not recorded: $e") }
                 f.channel_id = next
+                f.group = next_group
                 f.tried.push(next)
                 std.sync.Shared.with_mutex(flights, { mut all => all.insert(id, move f) })
                 if http.PipeLane.enqueue(reactor_id, h.conn, h.meta, move upstream, http.FlightId.new(id), h.head_only, h.minor) { return }

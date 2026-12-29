@@ -228,7 +228,7 @@ priv fn key_row(s: State, k: KeyRow, mut v: web.View<Msg>) {
             box(mut v, "block min-w-0 truncate max-w-50") { v =>
                 box(mut v, "truncate") { v =>
                     span(mut v, "inline-flex max-w-full min-w-0 items-center text-sm gap-3") { v =>
-                        key_group(k, mut v)
+                        key_group(s, k, mut v)
                     }
                 }
             }
@@ -336,15 +336,23 @@ priv fn quota_bar(k: KeyRow, mut v: web.View<Msg>) {
     }
 }
 
-priv fn key_group(k: KeyRow, mut v: web.View<Msg>) {
+priv fn key_group(s: State, k: KeyRow, mut v: web.View<Msg>) {
     span(mut v, "max-w-full min-w-0 overflow-hidden") { v =>
-        badge(GROUP_TEXT, if k.group.is_empty() { "User Group" } else { k.group.clone() }, mut v)
+        if k.group == "auto" {
+            badge(CARD_BADGE_INFO, "Cross-group", mut v)
+        } else {
+            badge(GROUP_TEXT, if k.group.is_empty() { "User Group" } else { k.group.clone() }, mut v)
+        }
     }
-    v.span { v =>
-        v.class(GROUP_RATIO)
-        v.attr("data-slot", "badge")
-        v.attr("data-variant", "outline")
-        leaf(mut v, "span", "", if k.group.is_empty() { "Inherited" } else { "1x" })
+    if k.group.is_empty() {
+        v.span { v =>
+            v.class(GROUP_RATIO)
+            v.attr("data-slot", "badge")
+            v.attr("data-variant", "outline")
+            leaf(mut v, "span", "", "Inherited")
+        }
+    } else {
+        ratio_badge((s.key_groups.get(k.group) ?? GroupChoice {}).ratio, mut v)
     }
 }
 
@@ -437,7 +445,7 @@ priv fn key_card(s: State, k: KeyRow, mut v: web.View<Msg>) {
                 box(mut v, "block max-w-full min-w-0 truncate w-full") { v =>
                     box(mut v, "truncate") { v =>
                         span(mut v, KEY_CARD_GROUP) { v =>
-                            key_group(k, mut v)
+                            key_group(s, k, mut v)
                         }
                     }
                 }
@@ -687,6 +695,252 @@ pub fn help_text(text: str, mut v: web.View<Msg>) {
     }
 }
 
+priv fn ratio_badge(ratio: str, mut v: web.View<Msg>) {
+    if ratio == "auto" {
+        v.span { v =>
+            v.class(RATIO_AUTO)
+            v.attr("data-slot", "badge")
+            v.attr("data-variant", "outline")
+            leaf(mut v, "span", "", "Auto")
+        }
+    } else if !ratio.is_empty() {
+        let x = std.num.parse_f64(ratio) ?? 1.0
+        v.span { v =>
+            v.class(if x < 1.0 { RATIO_LESS.clone() } else if x > 1.0 { RATIO_EVEN.replace("border-muted-foreground/30 bg-muted text-muted-foreground", "border-warning/30 bg-warning/10 text-warning") } else { RATIO_EVEN.clone() })
+            v.attr("data-slot", "badge")
+            v.attr("data-variant", "outline")
+            leaf(mut v, "span", "", "${ratio}x")
+        }
+    }
+}
+
+priv fn key_order(s: State, mut v: web.View<Msg>) {
+    let f = s.key_form
+    let g = s.key_groups
+    let full = f.order.len().to_i64() >= g.most
+    let none = KeyGroups { all: g.all.clone() }.offers(true, f.order).is_empty()
+    let stuck = full || none
+    v.div { v =>
+        v.class("grid gap-2")
+        v.attr("data-slot", "form-item")
+        v.label { v =>
+            v.class(LABEL)
+            v.attr("data-slot", "form-label")
+            v.text("Auto group order")
+        }
+        v.p { v =>
+            v.class("text-muted-foreground text-sm")
+            v.attr("data-slot", "form-description")
+            v.text("Choose and order the groups this API key will try.")
+        }
+        v.div { v =>
+            v.class("flex flex-col gap-3")
+            v.attr("data-slot", "form-control")
+            v.attr("role", "group")
+            v.attr("aria-label", "Auto group order")
+            v.attr("aria-invalid", if f.order_error.is_empty() { "false" } else { "true" })
+            box(mut v, "flex items-center justify-between gap-3") { v =>
+                v.p { v =>
+                    v.class("text-muted-foreground text-xs")
+                    v.attr("aria-live", "polite")
+                    v.text(if f.own_order { s.say("{{count}} / {{max}} groups selected", [("count", "${f.order.len()}"), ("max", "${g.most}")]) } else { s.say("Using the complete global Auto order ({{count}} groups)", [("count", "${g.auto.len()}")]) })
+                }
+                v.button { v =>
+                    v.class(BTN_SMALL)
+                    v.attr("type", "button")
+                    v.attr("data-slot", "button")
+                    v.disabled(!f.own_order)
+                    v.on_click(.KeyOwnOrder)
+                    v.text("Restore global Auto")
+                }
+            }
+            v.button { v =>
+                v.class(GROUP_PICKER)
+                v.attr("id", "menu-key-auto")
+                v.attr("type", "button")
+                v.attr("data-slot", "popover-trigger")
+                v.attr("role", "combobox")
+                v.attr("aria-label", "Add Auto group")
+                v.disabled(stuck)
+                v.on_click(.OpenMenu(.KeyAuto))
+                span(mut v, GROUP_PICKER_TEXT) { v =>
+                    span(mut v, "min-w-0") { v =>
+                        leaf(mut v, "span", "block truncate font-medium", if full { s.say("Maximum {{max}} groups selected", [("max", "${g.most}")]) } else { "Add Auto group" })
+                    }
+                }
+                icon(mut v, "chevrons-up-down", "24", "size-4 shrink-0 opacity-50")
+            }
+            if f.own_order && !f.order.is_empty() {
+                v.ul { v =>
+                    v.class("flex flex-col gap-2")
+                    v.attr("style", "overflow-anchor: none;")
+                    v.on_pointer_up(.Order(true, .LetGo))
+                    v.on_pointer_leave(.Order(true, .LetGo))
+                    for i in 0..f.order.len() {
+                        order_line(s, f.order[i], i, f.order.len(), true, mut v)
+                    }
+                }
+            } else if f.own_order {
+                order_none("Auto group order", "No valid custom Auto groups remain. Add a group or restore global Auto.", mut v)
+            } else if g.auto.is_empty() {
+                order_none("Inherit global Auto order", "No available groups in the global Auto order.", mut v)
+            } else {
+                v.ol { v =>
+                    v.class("flex max-h-24 flex-wrap content-start gap-1.5 overflow-y-auto")
+                    v.attr("data-slot", "global-auto-order")
+                    v.attr("aria-label", "Inherit global Auto order")
+                    for i in 0..g.auto.len() {
+                        let one = g.get(g.auto[i]) ?? GroupChoice {}
+                        v.li { v =>
+                            v.class("flex min-w-0 items-center gap-1")
+                            if i > 0 {
+                                icon(mut v, "chevron-right", "24", "text-muted-foreground size-3.5 shrink-0")
+                            }
+                            v.span { v =>
+                                v.class("bg-muted/30 flex min-w-0 items-center gap-1.5 rounded-md border px-2 py-1")
+                                v.attr("title", one.about)
+                                v.span { v =>
+                                    v.class(ORDER_CHIP)
+                                    v.attr("aria-hidden", "true")
+                                    v.text("${i + 1}")
+                                }
+                                v.span { v =>
+                                    v.class("max-w-40 truncate text-xs font-medium")
+                                    v.attr("translate", "no")
+                                    v.text(one.name)
+                                }
+                                ratio_badge(one.ratio, mut v)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        field_error(f.order_error, mut v)
+    }
+}
+
+priv fn order_none(title: str, text: str, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class(ORDER_NONE)
+        v.attr("data-slot", "empty")
+        v.div { v =>
+            v.class("flex max-w-sm flex-col items-center gap-2")
+            v.attr("data-slot", "empty-header")
+            v.div { v =>
+                v.class("text-sm font-medium tracking-tight")
+                v.attr("data-slot", "empty-title")
+                v.text(title)
+            }
+            v.div { v =>
+                v.class("text-muted-foreground [&>a:hover]:text-primary text-sm/relaxed [&>a]:underline [&>a]:underline-offset-4")
+                v.attr("data-slot", "empty-description")
+                v.text(text)
+            }
+        }
+    }
+}
+
+/// The lists of groups in the form of a key.
+pub fn draw_key_groups(s: State, mut v: web.View<Msg>) {
+    let for_auto = s.menu == Menu.KeyAuto
+    let all = s.key_groups.offers(for_auto, s.key_form.order)
+    v.div { v =>
+        v.class("isolate z-50")
+        v.attr("style", s.popup_style(false, false))
+        v.div { v =>
+            v.class(PICK_POPUP)
+            if true { v.attr("data-open", "") }
+            v.attr("data-side", "bottom")
+            v.attr("data-align", "center")
+            v.attr("role", "dialog")
+            v.attr("aria-label", "Group")
+            v.attr("data-slot", "popover-content")
+            v.div { v =>
+                v.class(COMMAND)
+                v.attr("data-slot", "command")
+                v.div { v =>
+                    v.class("p-1 pb-0")
+                    v.attr("data-slot", "command-input-wrapper")
+                    v.div { v =>
+                        v.class(COMMAND_BOX)
+                        v.attr("data-slot", "input-group")
+                        v.attr("role", "group")
+                        v.input { v =>
+                            v.class(COMMAND_INPUT)
+                            v.attr("id", "key-group-word")
+                            v.attr("type", "text")
+                            v.attr("autocomplete", "off")
+                            v.attr("placeholder", "Search...")
+                            v.attr("aria-label", "Search")
+                            v.attr("data-slot", "command-input")
+                            v.prop_str("value", s.key_groups.word)
+                            v.on_input(.Type(.KeyGroupWord))
+                        }
+                        v.div { v =>
+                            v.class(COMMAND_ICON)
+                            v.attr("role", "group")
+                            v.attr("data-slot", "input-group-addon")
+                            v.attr("data-align", "inline-start")
+                            icon(mut v, "find", "24", "size-4 shrink-0 opacity-50")
+                        }
+                    }
+                }
+                v.div { v =>
+                    v.class("no-scrollbar scroll-py-1 overflow-x-hidden overflow-y-auto outline-none max-h-[360px]")
+                    v.attr("role", "listbox")
+                    v.attr("aria-label", "Group")
+                    v.attr("data-slot", "command-list")
+                    if all.is_empty() {
+                        v.div { v =>
+                            v.class("py-6 text-center text-sm")
+                            v.attr("role", "presentation")
+                            v.attr("data-slot", "command-empty")
+                            v.text("No group found.")
+                        }
+                    } else {
+                        v.div { v =>
+                            v.class(COMMAND_GROUP)
+                            v.attr("role", "presentation")
+                            v.attr("data-slot", "command-group")
+                            for i in 0..all.len() {
+                                group_choice(all[i], !for_auto && all[i].name == s.key_form.group, i, mut v)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn group_choice(g: GroupChoice, on: bool, i: u64, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class(if g.ratio == "auto" { PICK_ROW_AUTO } else { PICK_ROW })
+        v.attr("role", "option")
+        v.attr("aria-selected", if on { "true" } else { "false" })
+        v.attr("data-slot", "command-item")
+        v.on_click(.KeyGroup(i))
+        icon(mut v, "check", "24", if on { "mt-0.5 size-4 opacity-100" } else { "mt-0.5 size-4 opacity-0" })
+        span(mut v, "min-w-0 flex-1") { v =>
+            if g.name.is_empty() {
+                leaf(mut v, "span", "block truncate font-medium", "Follow user group")
+            } else {
+                v.span { v =>
+                    v.class("block truncate font-medium")
+                    v.attr("translate", "no")
+                    v.text(g.name)
+                }
+                if !g.about.is_empty() {
+                    leaf(mut v, "span", "text-muted-foreground block truncate text-xs", g.about)
+                }
+            }
+        }
+        ratio_badge(g.ratio, mut v)
+        icon(mut v, "tick", "24", "ml-auto opacity-0")
+    }
+}
+
 pub fn draw_key_sheet(s: State, id: i64, mut v: web.View<Msg>) {
     let f = s.key_form
     v.div { v =>
@@ -735,18 +989,65 @@ pub fn draw_key_sheet(s: State, id: i64, mut v: web.View<Msg>) {
                         v.attr("data-slot", "form-label")
                         v.text("Group")
                     }
+                    let auto = f.group == "auto"
+                    let about = (s.key_groups.get(f.group) ?? GroupChoice {}).about.clone()
                     v.button { v =>
-                        v.class(GROUP_PICKER)
+                        v.class(if auto { GROUP_PICKER_AUTO } else { GROUP_PICKER })
+                        v.attr("id", "menu-key-group")
                         v.attr("type", "button")
                         v.attr("data-slot", "popover-trigger")
                         v.attr("role", "combobox")
-                        v.on_click(.Unavailable)
+                        v.attr("aria-label", "Group")
+                        v.on_click(.OpenMenu(.KeyGroup))
                         span(mut v, GROUP_PICKER_TEXT) { v =>
                             span(mut v, "min-w-0") { v =>
-                                leaf(mut v, "span", "block truncate font-medium", if f.group.is_empty() { "Follow user group" } else { f.group.clone() })
+                                if f.group.is_empty() {
+                                    leaf(mut v, "span", "block truncate font-medium", "Follow user group")
+                                } else {
+                                    v.span { v =>
+                                        v.class("block truncate font-medium")
+                                        v.attr("translate", "no")
+                                        v.text(f.group)
+                                    }
+                                    if !about.is_empty() {
+                                        leaf(mut v, "span", "text-muted-foreground block truncate text-[11px] sm:text-xs", about)
+                                    }
+                                }
+                            }
+                            if !f.group.is_empty() {
+                                span(mut v, "hidden sm:block") { v =>
+                                    ratio_badge((s.key_groups.get(f.group) ?? GroupChoice {}).ratio, mut v)
+                                }
                             }
                         }
                         icon(mut v, "chevrons-up-down", "24", "size-4 shrink-0 opacity-50")
+                    }
+                }
+                if f.group == "auto" {
+                    key_order(s, mut v)
+                    v.div { v =>
+                        v.class(SWITCH_ROW)
+                        v.attr("data-slot", "form-item")
+                        box(mut v, "flex flex-col gap-0.5") { v =>
+                            v.label { v =>
+                                v.class(SWITCH_LABEL)
+                                v.attr("data-slot", "form-label")
+                                v.text("Cross-group retry")
+                            }
+                            v.p { v =>
+                                v.class("text-muted-foreground line-clamp-2 text-xs sm:line-clamp-none")
+                                v.attr("data-slot", "form-description")
+                                v.text("When enabled, if channels in the current group fail, it will try channels in the next group in order.")
+                                if s.user.role >= ROLE_ROOT {
+                                    v.a("/system-settings/request-policies/routing") { v =>
+                                        v.class("text-primary ml-1 underline underline-offset-4")
+                                        v.attr("target", "_blank")
+                                        v.text("Request policies")
+                                    }
+                                }
+                            }
+                        }
+                        switch(f.cross, "Cross-group retry", .KeyCross, mut v)
                     }
                 }
                 v.div { v =>
