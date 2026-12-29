@@ -1,7 +1,7 @@
 /// Channels: the upstream accounts that relay requests are sent to.
 namespace server
 
-priv const CHANNEL_COLUMNS: str = "id, type AS kind, key, status, name, weight, created_time, test_time, response_time, base_url, models, \"group\" AS grp, used_quota, model_mapping, priority, auto_ban, tag, remark, test_model, openai_organization, balance, balance_updated_time, balance_error, plugin, settings"
+priv const CHANNEL_COLUMNS: str = "id, type AS kind, key, status, name, weight, created_time, test_time, response_time, base_url, models, \"group\" AS grp, used_quota, model_mapping, priority, auto_ban, tag, remark, test_model, openai_organization, balance, balance_updated_time, balance_error, plugin, settings, setting"
 
 pub const CHANNEL_ENABLED: i64 = 1
 /// Turned off by the gateway itself.
@@ -19,6 +19,8 @@ pub struct Channel {
     pub plugin: str,
     /// See `Watch`.
     pub settings: str,
+    /// Its own rules as the original keeps them, of which the request plugins it asks for count here.
+    pub setting: str,
 }
 
 /// The fields a console may send. A missing field keeps the stored value on update.
@@ -41,6 +43,7 @@ pub struct ChannelForm {
     test_model: Option<str> = .None,
     openai_organization: Option<str> = .None,
     settings: Option<str> = .None,
+    setting: Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -54,7 +57,7 @@ pub fn Channel.json(c: Channel) -> str {
     out.push("\"base_url\":${jstr(c.base_url)},\"other\":\"\",\"balance\":${jnum(c.balance)},\"balance_updated_time\":${c.balance_updated_time},\"balance_detail\":${c.detail_json()},\"models\":${jstr(c.models)},")
     out.push("\"group\":${jstr(c.grp)},\"used_quota\":${c.used_quota},\"model_mapping\":${jopt(c.model_mapping)},")
     out.push("\"status_code_mapping\":\"\",\"priority\":${c.priority},\"auto_ban\":${c.auto_ban},\"other_info\":\"\",\"tag\":${jopt(c.tag)},")
-    out.push("\"setting\":null,\"param_override\":null,\"header_override\":null,\"remark\":${jopt(c.remark)},")
+    out.push("\"setting\":${if c.setting.is_empty() { "null" } else { jstr(c.setting) }},\"param_override\":null,\"header_override\":null,\"remark\":${jopt(c.remark)},")
     out.push("\"channel_info\":{\"is_multi_key\":false,\"multi_key_size\":0,\"multi_key_status_list\":null,\"multi_key_polling_index\":0,\"multi_key_mode\":\"\"},\"settings\":${jstr(c.settings)}}")
     out
 }
@@ -71,7 +74,7 @@ pub fn Channel.blank(kind: i64, key: str, base_url: str) -> Channel {
     Channel {
         id: 0, kind, key: key.clone(), status: 1, name: "", weight: 0, created_time: 0, test_time: 0, response_time: 0, base_url: base_url.clone(),
         models: "", grp: "default", used_quota: 0, model_mapping: .None, priority: 0, auto_ban: 1, tag: .None, remark: .None,
-        test_model: .None, openai_organization: .None, balance: 0.0, balance_updated_time: 0, balance_error: "", plugin: "", settings: "",
+        test_model: .None, openai_organization: .None, balance: 0.0, balance_updated_time: 0, balance_error: "", plugin: "", settings: "", setting: "",
     }
 }
 
@@ -271,7 +274,7 @@ pub fn add_channel(req: http.Request) -> http.Response needs { sql.Db, std.sys.C
     for raw in keys {
         let key = raw.trim()
         if !key.is_empty() {
-            let id = sql"INSERT INTO channels(type, key, status, name, weight, created_time, base_url, models, \"group\", model_mapping, priority, auto_ban, tag, remark, test_model, openai_organization, settings) VALUES(${f.kind ?? 1}, $key, ${f.status ?? 1}, $name, ${f.weight ?? 0}, $now, $base, $models, $group_or_default, ${f.model_mapping}, ${f.priority ?? 0}, ${f.auto_ban ?? 1}, ${f.tag}, ${f.remark}, ${f.test_model}, ${f.openai_organization}, ${Watch.edited(f.settings ?? "", "")}) RETURNING id".scalar<i64>()?
+            let id = sql"INSERT INTO channels(type, key, status, name, weight, created_time, base_url, models, \"group\", model_mapping, priority, auto_ban, tag, remark, test_model, openai_organization, setting, settings) VALUES(${f.kind ?? 1}, $key, ${f.status ?? 1}, $name, ${f.weight ?? 0}, $now, $base, $models, $group_or_default, ${f.model_mapping}, ${f.priority ?? 0}, ${f.auto_ban ?? 1}, ${f.tag}, ${f.remark}, ${f.test_model}, ${f.openai_organization}, ${whole_setting(f.setting ?? "")}, ${Watch.edited(f.settings ?? "", "")}) RETURNING id".scalar<i64>()?
             results.push("{\"channel_id\":$id,\"input_index\":${ids.len()}}")
             ids.push("$id")
         }
@@ -298,10 +301,14 @@ pub fn update_channel(req: http.Request) -> http.Response needs { sql.Db } fails
     let remark = f.remark ?? (old.remark ?? "")
     let test_model = f.test_model ?? (old.test_model ?? "")
     let settings = if f.settings is .Some(sent) { Watch.edited(sent, old.settings) } else { old.settings.clone() }
-    let _ = sql"UPDATE channels SET type = ${f.kind ?? old.kind}, key = $key, name = $name, weight = ${f.weight ?? old.weight}, base_url = $base, models = $models, \"group\" = $group, model_mapping = nullif($mapping, ''), priority = ${f.priority ?? old.priority}, auto_ban = ${f.auto_ban ?? old.auto_ban}, tag = nullif($tag, ''), remark = nullif($remark, ''), test_model = nullif($test_model, ''), settings = $settings WHERE id = ${old.id}".exec()?
+    let setting = whole_setting(f.setting ?? old.setting)
+    let _ = sql"UPDATE channels SET type = ${f.kind ?? old.kind}, key = $key, name = $name, weight = ${f.weight ?? old.weight}, base_url = $base, models = $models, \"group\" = $group, model_mapping = nullif($mapping, ''), priority = ${f.priority ?? old.priority}, auto_ban = ${f.auto_ban ?? old.auto_ban}, tag = nullif($tag, ''), remark = nullif($remark, ''), test_model = nullif($test_model, ''), setting = $setting, settings = $settings WHERE id = ${old.id}".exec()?
     let .Some(now) = Channel.find(old.id) else { return refuse("Channel not found") }
     ok_data(now.json())
 }
+
+/// The rules of a channel if they are what they should be, a JSON object.
+priv fn whole_setting(text: str) -> str { match try js.Tree.read(text) { .Ok(t) => if t.shape == .Dict { text.clone() } else { "" }, .Err(_) => "" } }
 
 pub fn delete_channel(id: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
     let n = sql"DELETE FROM channels WHERE id = $id".exec()?
@@ -350,7 +357,7 @@ pub fn copy_channel(id: i64, query: str) -> http.Response needs { sql.Db, std.sy
     let suffix = if query.contains("suffix=") { query_value(query, "suffix") } else { "_copy" }
     let keep = match query_value(query, "reset_balance") { "false" | "0" | "f" | "F" | "FALSE" | "False" => true, _ => false }
     let name = "${c.name}$suffix"
-    let made = sql"INSERT INTO channels(type, key, status, name, weight, created_time, base_url, models, \"group\", model_mapping, priority, auto_ban, tag, remark, test_model, openai_organization, settings, balance, balance_updated_time, balance_error, used_quota) SELECT type, key, status, $name, weight, ${now_s()}, base_url, models, \"group\", model_mapping, priority, auto_ban, tag, remark, test_model, openai_organization, settings, CASE WHEN $keep THEN balance ELSE 0 END, balance_updated_time, balance_error, CASE WHEN $keep THEN used_quota ELSE 0 END FROM channels WHERE id = $id RETURNING id".scalar<i64>()?
+    let made = sql"INSERT INTO channels(type, key, status, name, weight, created_time, base_url, models, \"group\", model_mapping, priority, auto_ban, tag, remark, test_model, openai_organization, setting, settings, balance, balance_updated_time, balance_error, used_quota) SELECT type, key, status, $name, weight, ${now_s()}, base_url, models, \"group\", model_mapping, priority, auto_ban, tag, remark, test_model, openai_organization, setting, settings, CASE WHEN $keep THEN balance ELSE 0 END, balance_updated_time, balance_error, CASE WHEN $keep THEN used_quota ELSE 0 END FROM channels WHERE id = $id RETURNING id".scalar<i64>()?
     ok_data("{\"id\":$made}")
 }
 

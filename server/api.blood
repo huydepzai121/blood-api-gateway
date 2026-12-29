@@ -236,6 +236,10 @@ priv fn respond(req: http.Request, path: str, web_dir: str, started: i64, rid: s
         if user.role != ROLE_ROOT { return forbidden() }
         return plugin_page(req, route, parts, query)?
     }
+    if parts.len() == 4 && parts[2] == "request_plugin" {
+        if user.role < ROLE_ADMIN || (user.role != ROLE_ROOT && route != "GET /api/request_plugin/instances") { return forbidden() }
+        return sieve_page(req, route, user)?
+    }
     let admin_only = parts.len() >= 3 && match parts[2] {
         "channel" | "log" | "group" | "user" | "redemption" | "data" | "option" | "models" | "vendors" => true,
         _ => false,

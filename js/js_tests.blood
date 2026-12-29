@@ -89,3 +89,38 @@ test "exports and hooks" {
     assert p.call("protocols.v.go", ["{\"q\":2}", "{\"n\":3}"])? == "{\"r\":5}"
     assert p.call("parseIt", [""])? == ""
 }
+
+test "json patch" {
+    let doc = Tree.read("{\"a\":[1,{\"b\":1.50}],\"n\":12345678901234567890,\"x/y\":\"q\\u00e9\"}")?
+    for op in ["{\"op\":\"add\",\"path\":\"/a/1\",\"value\":\"new\"}", "{\"op\":\"replace\",\"path\":\"/a/2/b\",\"value\":[]}", "{\"op\":\"move\",\"from\":\"/x~1y\",\"path\":\"/z\"}", "{\"op\":\"copy\",\"from\":\"/a/0\",\"path\":\"/a/-\"}", "{\"op\":\"remove\",\"path\":\"/a/0\"}", "{\"op\":\"test\",\"path\":\"/z\",\"value\":\"qé\"}"] { doc.patch(Tree.read(op)?)? }
+    assert doc.write() == "{\"a\":[\"new\",{\"b\":[]},1],\"n\":12345678901234567890,\"z\":\"q\\u00e9\"}"
+    let missing = try doc.patch(Tree.read("{\"op\":\"remove\",\"path\":\"/none\"}")?)
+    assert missing.is_err()
+    assert (try Tree.read("{\"a\":}")).is_err() && (try Tree.read("[1,2")).is_err() && (try Tree.read("{} x")).is_err()
+}
+
+test "parameter overrides" {
+    let body = "{\"model\":\"m\",\"temperature\":0.7,\"messages\":[{\"role\":\"system\",\"content\":\"Hi\"},{\"role\":\"user\",\"content\":\"Go  \",\"type\":\"x\"}]}"
+    let cases: Vec<(str, str)> = [
+        ("{\"temperature\":1,\"a.b\":2}", "{\"model\":\"m\",\"temperature\":1,\"messages\":[{\"role\":\"system\",\"content\":\"Hi\"},{\"role\":\"user\",\"content\":\"Go  \",\"type\":\"x\"}],\"a.b\":2}"),
+        ("{\"operations\":[{\"mode\":\"delete\",\"path\":\"messages\"},{\"mode\":\"set\",\"path\":\"thinking.type\",\"value\":\"on\"},{\"mode\":\"set\",\"path\":\"temperature\",\"value\":0,\"keep_origin\":true},{\"mode\":\"move\",\"from\":\"temperature\",\"to\":\"t\"}]}", "{\"model\":\"m\",\"thinking\":{\"type\":\"on\"},\"t\":0.7}"),
+        ("{\"operations\":[{\"mode\":\"trim_space\",\"path\":\"messages.-1.content\"},{\"mode\":\"regex_replace\",\"path\":\"messages.*.content\",\"from\":\"(?i)^(.)\",\"to\":\"<$1>\"},{\"mode\":\"delete\",\"path\":\"temperature\",\"conditions\":[{\"path\":\"group\",\"mode\":\"full\",\"value\":\"vip\"}]}]}", "{\"model\":\"m\",\"messages\":[{\"role\":\"system\",\"content\":\"<H>i\"},{\"role\":\"user\",\"content\":\"<G>o\",\"type\":\"x\"}]}"),
+        ("{\"operations\":[{\"mode\":\"prune_objects\",\"path\":\"messages\",\"value\":\"x\"},{\"mode\":\"append\",\"path\":\"messages\",\"value\":{\"role\":\"z\"}},{\"mode\":\"set\",\"path\":\"no\",\"value\":1,\"conditions\":[{\"path\":\"temperature\",\"mode\":\"gt\",\"value\":0.7}]}]}", "{\"model\":\"m\",\"temperature\":0.7,\"messages\":[{\"role\":\"system\",\"content\":\"Hi\"},{\"role\":\"z\"}]}"),
+    ]
+    for (rules, want) in cases {
+        let got = param_override(body, rules, "{\"group\":\"vip\"}")?
+        assert got == "{\"body\":$want}"
+    }
+    let stop = param_override(body, "{\"operations\":[{\"mode\":\"set_header\",\"path\":\"X-A\",\"value\":\"1\"},{\"mode\":\"return_error\",\"value\":{\"message\":\"no\",\"code\":\"Too Bad\"}}]}", "")?
+    assert stop == "{\"reject\":{\"code\":\"param_override\",\"message\":\"no\"}}"
+    let head = param_override("{}", "{\"operations\":[{\"mode\":\"set_header\",\"path\":\"X-A\",\"value\":\"a, b\"},{\"mode\":\"set_header\",\"path\":\"x-a\",\"value\":{\"a\":null,\"$$append\":\"c\"}}]}", "")?
+    assert head == "{\"body\":{},\"headers\":{\"set\":{\"x-a\":\"b,c\"}}}"
+    assert (try param_override(body, "{\"operations\":[{\"mode\":\"fly\"}]}", "")).is_err()
+}
+
+test "word lists" {
+    let l = WordList.of("keywords", "Secret plan\n\n 内部 \nab\nSecret plan")
+    assert l.words.len() == 3 && l.longest == 11
+    assert l.find("the SECRET PLAN and 内部使用", false) == ["Secret plan", "内部"]
+    assert l.find("the SECRET PLAN, AB ab", true) == ["ab"]
+}

@@ -132,8 +132,8 @@ pub layer Exchange.Gateway(web_dir: str, started: i64, flights: std.sync.Shared<
             if all.get_view(meta.request_id) is .Some(_) {
                 let status = head.status
                 let _ = all.modify(meta.request_id, { mut f =>
-                    f.status = status
-                    if f.heard != f.way { head.headers.remove("content-length") }
+                    if !f.ready { f.status = status }
+                    if f.heard != f.way || f.sieves.ear.is_some() { head.headers.remove("content-length") }
                     if f.through is .Some(t) { if t.is_fine(status) { t.clean(mut head) } }
                     if status == 200 && !f.session.is_empty() { done = (f.session.clone(), f.tried[0], f.channel_id) }
                 })
@@ -155,6 +155,8 @@ pub layer Exchange.Gateway(web_dir: str, started: i64, flights: std.sync.Shared<
         if ended is .Some(f) {
             if f.errand is .Some(e) { e.give_up() catch { e => std.sys.Stdio.eprintln("what request ${f.request_id} had set aside was not given back: $e") } }
             if f.is_test || f.errand.is_some() || f.through.is_some() { return }
+            let f = f
+            f.sieves.close_ear()
             settle(f) catch { e => std.sys.Stdio.eprintln("usage of request ${f.request_id} was not recorded: $e") }
         }
     }

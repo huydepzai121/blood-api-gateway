@@ -36,6 +36,8 @@ pub struct Machine {
     pub steps: u64, pub most_bytes: u64, pub used: u64, pub now: i64, pub log: Vec<str>, top: Map<u64, u64>, globals: Map<u64, Val>,
     /// Random text from the host, which `utils.uuid` draws on.
     pub seed: str, drawn: u64,
+    /// What a request processing hook runs for, as JSON, and the lists of words of its settings.
+    pub about: str, pub lists: Vec<WordList>,
 }
 
 /// How much one call may do: about five seconds of work, and memory.
@@ -43,7 +45,7 @@ pub const MOST_STEPS: u64 = 60_000_000
 pub const MOST_BYTES: u64 = 256_000_000
 
 pub fn Machine.new(move texts: Texts, now: i64) -> Machine {
-    let m = Machine { texts, objects: [], scopes: [], patterns: [], thrown: .Undef, result: .Undef, made: 0, deep: 0, steps: MOST_STEPS, most_bytes: MOST_BYTES, used: 0, now, log: [], top: Map.new(), globals: Map.new(), seed: "", drawn: 0 }
+    let m = Machine { texts, objects: [], scopes: [], patterns: [], thrown: .Undef, result: .Undef, made: 0, deep: 0, steps: MOST_STEPS, most_bytes: MOST_BYTES, used: 0, now, log: [], top: Map.new(), globals: Map.new(), seed: "", drawn: 0, about: "", lists: [] }
     m.scopes.push(Scope { up: NONE, names: [], vals: [], fixed: 0 })
     m.fill_globals()
     m

@@ -215,6 +215,8 @@ pub fn create_schema() needs { sql.Db } fails { sql.Error } {
     if priced.is_err() { sql.exec_script("ALTER TABLE model_prices ADD COLUMN cache_write REAL NOT NULL DEFAULT 1.25")? }
     let grouped = try sql"SELECT auto_groups FROM tokens LIMIT 1".scalar_opt<str>()
     if grouped.is_err() { sql.exec_script("ALTER TABLE tokens ADD COLUMN auto_groups TEXT NOT NULL DEFAULT ''; ALTER TABLE tokens ADD COLUMN cross_group_retry INTEGER NOT NULL DEFAULT 0")? }
+    let set = try sql"SELECT setting FROM channels LIMIT 1".scalar_opt<str>()
+    if set.is_err() { sql.exec_script("ALTER TABLE channels ADD COLUMN setting TEXT NOT NULL DEFAULT ''")? }
     let plugged = try sql"SELECT plugin FROM channels LIMIT 1".scalar_opt<str>()
     if plugged.is_err() { sql.exec_script("ALTER TABLE channels ADD COLUMN plugin TEXT NOT NULL DEFAULT ''")? }
     let kept = try sql"SELECT state FROM tasks LIMIT 1".scalar_opt<str>()

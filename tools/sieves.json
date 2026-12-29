@@ -1,0 +1,3495 @@
+{
+ "claude filter stops": {
+  "got": {
+   "error": {
+    "message": "Request rejected by policy (code: request_filtered) (request id: R)",
+    "type": "new_api_error"
+   },
+   "type": "error"
+  },
+  "log": null,
+  "sent": [],
+  "status": 400
+ },
+ "claude redacts": {
+  "got": {
+   "content": [
+    {
+     "text": "A calm answer that nobody has to look at twice, really.",
+     "type": "text"
+    }
+   ],
+   "id": "m",
+   "model": "sv-c",
+   "role": "assistant",
+   "stop_reason": "end_turn",
+   "type": "message",
+   "usage": {
+    "input_tokens": 5,
+    "output_tokens": 7
+   }
+  },
+  "log": {
+   "admin": [
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 1,
+     "findings": [
+      {
+       "category": "email",
+       "count": 1,
+       "rule": "email"
+      },
+      {
+       "category": "ipv4",
+       "count": 1,
+       "rule": "ipv4"
+      }
+     ],
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "reply",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "reply",
+     "version": "1.0.0"
+    }
+   ],
+   "own": [
+    {
+     "changes": [
+      {
+       "op": "replace",
+       "path": "messages[0].content",
+       "value": "write to [REDACTED] or [REDACTED]"
+      }
+     ],
+     "findings": [
+      {
+       "category": "email",
+       "count": 1
+      },
+      {
+       "category": "ipv4",
+       "count": 1
+      }
+     ],
+     "name": {
+      "en": "Request redaction",
+      "zh": "请求脱敏"
+     },
+     "plugin": "request-redact",
+     "stage": "ingress"
+    }
+   ]
+  },
+  "sent": [
+   {
+    "body": {
+     "max_tokens": 90,
+     "messages": [
+      {
+       "content": "write to [REDACTED] or [REDACTED]",
+       "role": "user"
+      }
+     ],
+     "model": "sv-c",
+     "stream": false
+    },
+    "x": {}
+   }
+  ],
+  "status": 200
+ },
+ "claude stream masked": {
+  "got": {
+   "errors": [],
+   "full": [],
+   "kinds": [
+    "message_start",
+    "content_block_start",
+    "content_block_stop",
+    "message_stop"
+   ],
+   "text": "Ask *** for more. She answers from *** in the evening, mostly."
+  },
+  "log": {
+   "admin": [
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "reply",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 2,
+     "findings": [
+      {
+       "category": "email",
+       "count": 1,
+       "rule": "email"
+      },
+      {
+       "category": "ipv4",
+       "count": 1,
+       "rule": "ipv4"
+      }
+     ],
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "reply",
+     "version": "1.0.0"
+    }
+   ],
+   "own": [
+    {
+     "findings": [
+      {
+       "category": "email",
+       "count": 1
+      },
+      {
+       "category": "ipv4",
+       "count": 1
+      }
+     ],
+     "masked": 2,
+     "name": {
+      "en": "Request redaction",
+      "zh": "请求脱敏"
+     },
+     "plugin": "request-redact",
+     "stage": "reply"
+    }
+   ]
+  },
+  "sent": [
+   {
+    "body": {
+     "max_tokens": 90,
+     "messages": [
+      {
+       "content": "hello",
+       "role": "user"
+      }
+     ],
+     "model": "sv-c",
+     "stream": true
+    },
+    "x": {}
+   }
+  ],
+  "status": 200
+ },
+ "claude stream stopped": {
+  "got": {
+   "errors": [
+    {
+     "message": "Response stopped by policy (code: request_filtered) (request id: R)",
+     "type": "new_api_error"
+    }
+   ],
+   "full": [],
+   "kinds": [
+    "message_start",
+    "content_block_start",
+    "error"
+   ],
+   "text": ""
+  },
+  "log": {
+   "admin": [
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "stop",
+     "duration_ms": 0,
+     "effects": 0,
+     "findings": [
+      {
+       "count": 1,
+       "rule": "rule-2"
+      }
+     ],
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "reply",
+     "version": "1.0.0"
+    }
+   ],
+   "own": [
+    {
+     "findings": [
+      {
+       "count": 1
+      }
+     ],
+     "name": {
+      "en": "Request filter",
+      "zh": "请求过滤"
+     },
+     "plugin": "request-filter",
+     "rejected": {
+      "code": "request_filtered"
+     },
+     "stage": "reply"
+    }
+   ]
+  },
+  "sent": [
+   {
+    "body": {
+     "max_tokens": 90,
+     "messages": [
+      {
+       "content": "hello",
+       "role": "user"
+      }
+     ],
+     "model": "sv-c",
+     "stream": true
+    },
+    "x": {}
+   }
+  ],
+  "status": 200
+ },
+ "claude whole masked": {
+  "got": {
+   "content": [
+    {
+     "text": "Ask *** for more. She answers from *** in the evening, mostly.",
+     "type": "text"
+    }
+   ],
+   "id": "m",
+   "model": "sv-c",
+   "role": "assistant",
+   "stop_reason": "end_turn",
+   "type": "message",
+   "usage": {
+    "input_tokens": 5,
+    "output_tokens": 7
+   }
+  },
+  "log": {
+   "admin": [
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "reply",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 2,
+     "findings": [
+      {
+       "category": "email",
+       "count": 1,
+       "rule": "email"
+      },
+      {
+       "category": "ipv4",
+       "count": 1,
+       "rule": "ipv4"
+      }
+     ],
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "reply",
+     "version": "1.0.0"
+    }
+   ],
+   "own": [
+    {
+     "findings": [
+      {
+       "category": "email",
+       "count": 1
+      },
+      {
+       "category": "ipv4",
+       "count": 1
+      }
+     ],
+     "masked": 2,
+     "name": {
+      "en": "Request redaction",
+      "zh": "请求脱敏"
+     },
+     "plugin": "request-redact",
+     "stage": "reply"
+    }
+   ]
+  },
+  "sent": [
+   {
+    "body": {
+     "max_tokens": 90,
+     "messages": [
+      {
+       "content": "hello",
+       "role": "user"
+      }
+     ],
+     "model": "sv-c",
+     "stream": false
+    },
+    "x": {}
+   }
+  ],
+  "status": 200
+ },
+ "claude whole stopped": {
+  "got": {
+   "error": {
+    "message": "Response stopped by policy (code: request_filtered) (request id: R)",
+    "type": "new_api_error"
+   },
+   "type": "error"
+  },
+  "log": {
+   "admin": [
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "stop",
+     "duration_ms": 0,
+     "effects": 0,
+     "findings": [
+      {
+       "count": 1,
+       "rule": "rule-2"
+      }
+     ],
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "reply",
+     "version": "1.0.0"
+    }
+   ],
+   "own": [
+    {
+     "findings": [
+      {
+       "count": 1
+      }
+     ],
+     "name": {
+      "en": "Request filter",
+      "zh": "请求过滤"
+     },
+     "plugin": "request-filter",
+     "rejected": {
+      "code": "request_filtered"
+     },
+     "stage": "reply"
+    }
+   ]
+  },
+  "sent": [
+   {
+    "body": {
+     "max_tokens": 90,
+     "messages": [
+      {
+       "content": "hello",
+       "role": "user"
+      }
+     ],
+     "model": "sv-c",
+     "stream": false
+    },
+    "x": {}
+   }
+  ],
+  "status": 400
+ },
+ "dry all saved": {
+  "data": {
+   "body": {
+    "input": "mail [REDACTED]",
+    "model": "sv-o",
+    "stream": false
+   },
+   "failed": null,
+   "headers": {
+    "remove": [],
+    "set": {}
+   },
+   "reasoning_effort_before": "",
+   "record": [
+    {
+     "changes": [
+      {
+       "op": "replace",
+       "path": "input",
+       "value": "mail [REDACTED]"
+      }
+     ],
+     "findings": [
+      {
+       "category": "email",
+       "count": 1
+      }
+     ],
+     "name": {
+      "en": "Request redaction",
+      "zh": "请求脱敏"
+     },
+     "plugin": "request-redact",
+     "stage": "ingress"
+    },
+    {
+     "findings": [
+      {
+       "category": "email",
+       "count": 1
+      }
+     ],
+     "masked": 1,
+     "name": {
+      "en": "Request redaction",
+      "zh": "请求脱敏"
+     },
+     "plugin": "request-redact",
+     "stage": "reply"
+    }
+   ],
+   "rejected": null,
+   "reply": {
+    "stopped": null,
+    "text": "proj-1 ***"
+   },
+   "steps": [
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 1,
+     "findings": [
+      {
+       "category": "email",
+       "count": 1,
+       "rule": "email"
+      }
+     ],
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "reply",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 1,
+     "findings": [
+      {
+       "category": "email",
+       "count": 1,
+       "rule": "email"
+      }
+     ],
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "reply",
+     "version": "1.0.0"
+    }
+   ]
+  },
+  "message": "",
+  "success": true
+ },
+ "dry effort": {
+  "data": {
+   "body": {
+    "messages": [
+     {
+      "content": "Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. ",
+      "role": "user"
+     }
+    ],
+    "model": "sv-o",
+    "stream": false,
+    "top_p": 0.5
+   },
+   "failed": null,
+   "headers": {
+    "remove": [],
+    "set": {}
+   },
+   "reasoning_effort": "high",
+   "reasoning_effort_before": "",
+   "record": [
+    {
+     "name": {
+      "en": "Automatic reasoning effort",
+      "zh": "自动推理强度"
+     },
+     "plugin": "auto-reasoning",
+     "reasoning_effort": "high",
+     "stage": "request"
+    },
+    {
+     "changes": [
+      {
+       "op": "add",
+       "path": "top_p",
+       "value": 0.5
+      }
+     ],
+     "name": {
+      "en": "Global parameter override",
+      "zh": "全局参数覆盖"
+     },
+     "plugin": "param-override",
+     "stage": "outbound"
+    }
+   ],
+   "rejected": null,
+   "steps": [
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 1,
+     "instance": "rp_X",
+     "name": "auto-reasoning",
+     "plugin": "auto-reasoning",
+     "stage": "request",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 1,
+     "instance": "rp_X",
+     "name": "param-override",
+     "plugin": "param-override",
+     "stage": "outbound",
+     "version": "1.0.0"
+    }
+   ]
+  },
+  "message": "",
+  "success": true
+ },
+ "dry redact": {
+  "data": {
+   "body": {
+    "max_tokens": 90,
+    "messages": [
+     {
+      "content": "mail [REDACTED]",
+      "role": "user"
+     }
+    ],
+    "model": "sv-c",
+    "stream": false
+   },
+   "failed": null,
+   "headers": {
+    "remove": [],
+    "set": {}
+   },
+   "reasoning_effort_before": "",
+   "record": [
+    {
+     "changes": [
+      {
+       "op": "replace",
+       "path": "messages[0].content",
+       "value": "mail [REDACTED]"
+      }
+     ],
+     "findings": [
+      {
+       "category": "email",
+       "count": 1
+      }
+     ],
+     "name": {
+      "en": "Request redaction",
+      "zh": "请求脱敏"
+     },
+     "plugin": "request-redact",
+     "stage": "ingress"
+    },
+    {
+     "findings": [
+      {
+       "category": "email",
+       "count": 1
+      }
+     ],
+     "masked": 1,
+     "name": {
+      "en": "Request redaction",
+      "zh": "请求脱敏"
+     },
+     "plugin": "request-redact",
+     "stage": "reply"
+    }
+   ],
+   "rejected": null,
+   "reply": {
+    "stopped": null,
+    "text": "call ***"
+   },
+   "steps": [
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 1,
+     "findings": [
+      {
+       "category": "email",
+       "count": 1,
+       "rule": "email"
+      }
+     ],
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 1,
+     "findings": [
+      {
+       "category": "email",
+       "count": 1,
+       "rule": "email"
+      }
+     ],
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "reply",
+     "version": "1.0.0"
+    }
+   ]
+  },
+  "message": "",
+  "success": true
+ },
+ "dry reply stop": {
+  "data": {
+   "body": {
+    "contents": [
+     {
+      "parts": [
+       {
+        "text": "x"
+       }
+      ],
+      "role": "user"
+     }
+    ]
+   },
+   "failed": null,
+   "headers": {
+    "remove": [],
+    "set": {}
+   },
+   "reasoning_effort_before": "",
+   "record": [
+    {
+     "findings": [
+      {
+       "count": 1
+      }
+     ],
+     "name": {
+      "en": "Request filter",
+      "zh": "请求过滤"
+     },
+     "plugin": "request-filter",
+     "rejected": {
+      "code": "request_filtered"
+     },
+     "stage": "reply"
+    }
+   ],
+   "rejected": null,
+   "reply": {
+    "stopped": {
+     "code": "request_filtered",
+     "instance": "rp_X",
+     "message": ""
+    },
+    "text": "a banana split"
+   },
+   "steps": [
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "stop",
+     "duration_ms": 0,
+     "effects": 0,
+     "findings": [
+      {
+       "count": 1,
+       "rule": "keywords"
+      }
+     ],
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "reply",
+     "version": "1.0.0"
+    }
+   ]
+  },
+  "message": "",
+  "success": true
+ },
+ "dry stop": {
+  "data": {
+   "body": {
+    "messages": [
+     {
+      "content": "internal use only",
+      "role": "user"
+     }
+    ],
+    "model": "sv-o",
+    "stream": false
+   },
+   "failed": null,
+   "headers": {
+    "remove": [],
+    "set": {}
+   },
+   "reasoning_effort_before": "",
+   "record": [
+    {
+     "name": {
+      "en": "Request filter",
+      "zh": "请求过滤"
+     },
+     "plugin": "request-filter",
+     "rejected": {
+      "code": "request_filtered"
+     },
+     "stage": "ingress"
+    }
+   ],
+   "rejected": {
+    "code": "request_filtered",
+    "instance": "rp_X",
+    "message": ""
+   },
+   "steps": [
+    {
+     "action": "reject",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "rule": "memo",
+     "stage": "ingress",
+     "version": "1.0.0"
+    }
+   ]
+  },
+  "message": "",
+  "success": true
+ },
+ "effort long": {
+  "got": {
+   "choices": [
+    {
+     "finish_reason": "stop",
+     "index": 0,
+     "message": {
+      "content": "The long story begins here and it says that proj-123 is what we all call it.",
+      "role": "assistant"
+     }
+    }
+   ],
+   "created": 1,
+   "id": "c1",
+   "model": "o3",
+   "object": "chat.completion",
+   "usage": {
+    "completion_tokens": 7,
+    "prompt_tokens": 5,
+    "total_tokens": 12
+   }
+  },
+  "log": {
+   "admin": [
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 1,
+     "instance": "rp_X",
+     "name": "auto-reasoning",
+     "plugin": "auto-reasoning",
+     "stage": "request",
+     "version": "1.0.0"
+    }
+   ],
+   "own": [
+    {
+     "name": {
+      "en": "Automatic reasoning effort",
+      "zh": "自动推理强度"
+     },
+     "plugin": "auto-reasoning",
+     "reasoning_effort": "high",
+     "stage": "request"
+    }
+   ]
+  },
+  "sent": [
+   {
+    "body": {
+     "messages": [
+      {
+       "content": "Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. Prove that there are infinitely many primes. ",
+       "role": "user"
+      }
+     ],
+     "model": "o3",
+     "reasoning_effort": "high",
+     "stream": false
+    },
+    "x": {}
+   }
+  ],
+  "status": 200
+ },
+ "effort short": {
+  "got": {
+   "choices": [
+    {
+     "finish_reason": "stop",
+     "index": 0,
+     "message": {
+      "content": "The long story begins here and it says that proj-123 is what we all call it.",
+      "role": "assistant"
+     }
+    }
+   ],
+   "created": 1,
+   "id": "c1",
+   "model": "o3",
+   "object": "chat.completion",
+   "usage": {
+    "completion_tokens": 7,
+    "prompt_tokens": 5,
+    "total_tokens": 12
+   }
+  },
+  "log": {
+   "admin": [
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "auto-reasoning",
+     "plugin": "auto-reasoning",
+     "stage": "request",
+     "version": "1.0.0"
+    }
+   ],
+   "own": null
+  },
+  "sent": [
+   {
+    "body": {
+     "messages": [
+      {
+       "content": "hi",
+       "role": "user"
+      }
+     ],
+     "model": "o3",
+     "stream": false
+    },
+    "x": {}
+   }
+  ],
+  "status": 200
+ },
+ "gemini filter stops": {
+  "got": {
+   "error": {
+    "code": "request_rejected",
+    "message": "Request rejected by policy (code: request_filtered) (request id: R)",
+    "param": "",
+    "type": "new_api_error"
+   }
+  },
+  "log": null,
+  "sent": [],
+  "status": 400
+ },
+ "gemini redacts": {
+  "got": {
+   "candidates": [
+    {
+     "content": {
+      "parts": [
+       {
+        "text": "A calm answer that nobody has to look at twice, really."
+       }
+      ],
+      "role": "model"
+     },
+     "finishReason": "STOP",
+     "index": 0
+    }
+   ],
+   "usageMetadata": {
+    "candidatesTokenCount": 7,
+    "promptTokenCount": 5,
+    "totalTokenCount": 12
+   }
+  },
+  "log": {
+   "admin": [
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 1,
+     "findings": [
+      {
+       "category": "email",
+       "count": 1,
+       "rule": "email"
+      },
+      {
+       "category": "ipv4",
+       "count": 1,
+       "rule": "ipv4"
+      }
+     ],
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "reply",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "reply",
+     "version": "1.0.0"
+    }
+   ],
+   "own": [
+    {
+     "changes": [
+      {
+       "op": "replace",
+       "path": "contents[0].parts[0].text",
+       "value": "write to [REDACTED] or [REDACTED]"
+      }
+     ],
+     "findings": [
+      {
+       "category": "email",
+       "count": 1
+      },
+      {
+       "category": "ipv4",
+       "count": 1
+      }
+     ],
+     "name": {
+      "en": "Request redaction",
+      "zh": "请求脱敏"
+     },
+     "plugin": "request-redact",
+     "stage": "ingress"
+    }
+   ]
+  },
+  "sent": [
+   {
+    "body": {
+     "contents": [
+      {
+       "parts": [
+        {
+         "text": "write to [REDACTED] or [REDACTED]"
+        }
+       ],
+       "role": "user"
+      }
+     ]
+    },
+    "x": {}
+   }
+  ],
+  "status": 200
+ },
+ "gemini stream masked": {
+  "got": {
+   "errors": [],
+   "full": [],
+   "kinds": [],
+   "text": "Ask *** for more. She answers from *** in the evening, mostly."
+  },
+  "log": {
+   "admin": [
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "reply",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 2,
+     "findings": [
+      {
+       "category": "email",
+       "count": 1,
+       "rule": "email"
+      },
+      {
+       "category": "ipv4",
+       "count": 1,
+       "rule": "ipv4"
+      }
+     ],
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "reply",
+     "version": "1.0.0"
+    }
+   ],
+   "own": [
+    {
+     "findings": [
+      {
+       "category": "email",
+       "count": 1
+      },
+      {
+       "category": "ipv4",
+       "count": 1
+      }
+     ],
+     "masked": 2,
+     "name": {
+      "en": "Request redaction",
+      "zh": "请求脱敏"
+     },
+     "plugin": "request-redact",
+     "stage": "reply"
+    }
+   ]
+  },
+  "sent": [
+   {
+    "body": {
+     "contents": [
+      {
+       "parts": [
+        {
+         "text": "hello"
+        }
+       ],
+       "role": "user"
+      }
+     ]
+    },
+    "x": {}
+   }
+  ],
+  "status": 200
+ },
+ "gemini stream stopped": {
+  "got": {
+   "errors": [
+    {
+     "code": "response_rejected",
+     "message": "Response stopped by policy (code: request_filtered) (request id: R)",
+     "param": "",
+     "type": "new_api_error"
+    }
+   ],
+   "full": [],
+   "kinds": [
+    "done"
+   ],
+   "text": ""
+  },
+  "log": {
+   "admin": [
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "stop",
+     "duration_ms": 0,
+     "effects": 0,
+     "findings": [
+      {
+       "count": 1,
+       "rule": "rule-2"
+      }
+     ],
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "reply",
+     "version": "1.0.0"
+    }
+   ],
+   "own": [
+    {
+     "findings": [
+      {
+       "count": 1
+      }
+     ],
+     "name": {
+      "en": "Request filter",
+      "zh": "请求过滤"
+     },
+     "plugin": "request-filter",
+     "rejected": {
+      "code": "request_filtered"
+     },
+     "stage": "reply"
+    }
+   ]
+  },
+  "sent": [
+   {
+    "body": {
+     "contents": [
+      {
+       "parts": [
+        {
+         "text": "hello"
+        }
+       ],
+       "role": "user"
+      }
+     ]
+    },
+    "x": {}
+   }
+  ],
+  "status": 200
+ },
+ "gemini whole masked": {
+  "got": {
+   "candidates": [
+    {
+     "content": {
+      "parts": [
+       {
+        "text": "Ask *** for more. She answers from *** in the evening, mostly."
+       }
+      ],
+      "role": "model"
+     },
+     "finishReason": "STOP",
+     "index": 0
+    }
+   ],
+   "usageMetadata": {
+    "candidatesTokenCount": 7,
+    "promptTokenCount": 5,
+    "totalTokenCount": 12
+   }
+  },
+  "log": {
+   "admin": [
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "reply",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 2,
+     "findings": [
+      {
+       "category": "email",
+       "count": 1,
+       "rule": "email"
+      },
+      {
+       "category": "ipv4",
+       "count": 1,
+       "rule": "ipv4"
+      }
+     ],
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "reply",
+     "version": "1.0.0"
+    }
+   ],
+   "own": [
+    {
+     "findings": [
+      {
+       "category": "email",
+       "count": 1
+      },
+      {
+       "category": "ipv4",
+       "count": 1
+      }
+     ],
+     "masked": 2,
+     "name": {
+      "en": "Request redaction",
+      "zh": "请求脱敏"
+     },
+     "plugin": "request-redact",
+     "stage": "reply"
+    }
+   ]
+  },
+  "sent": [
+   {
+    "body": {
+     "contents": [
+      {
+       "parts": [
+        {
+         "text": "hello"
+        }
+       ],
+       "role": "user"
+      }
+     ]
+    },
+    "x": {}
+   }
+  ],
+  "status": 200
+ },
+ "gemini whole stopped": {
+  "got": {
+   "error": {
+    "code": "response_rejected",
+    "message": "Response stopped by policy (code: request_filtered) (request id: R)",
+    "param": "",
+    "type": "new_api_error"
+   }
+  },
+  "log": {
+   "admin": [
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "stop",
+     "duration_ms": 0,
+     "effects": 0,
+     "findings": [
+      {
+       "count": 1,
+       "rule": "rule-2"
+      }
+     ],
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "reply",
+     "version": "1.0.0"
+    }
+   ],
+   "own": [
+    {
+     "findings": [
+      {
+       "count": 1
+      }
+     ],
+     "name": {
+      "en": "Request filter",
+      "zh": "请求过滤"
+     },
+     "plugin": "request-filter",
+     "rejected": {
+      "code": "request_filtered"
+     },
+     "stage": "reply"
+    }
+   ]
+  },
+  "sent": [
+   {
+    "body": {
+     "contents": [
+      {
+       "parts": [
+        {
+         "text": "hello"
+        }
+       ],
+       "role": "user"
+      }
+     ]
+    },
+    "x": {}
+   }
+  ],
+  "status": 400
+ },
+ "none": {
+  "got": {
+   "choices": [
+    {
+     "finish_reason": "stop",
+     "index": 0,
+     "message": {
+      "content": "The long story begins here and it says that proj-123 is what we all call it.",
+      "role": "assistant"
+     }
+    }
+   ],
+   "created": 1,
+   "id": "c1",
+   "model": "sv-o",
+   "object": "chat.completion",
+   "usage": {
+    "completion_tokens": 7,
+    "prompt_tokens": 5,
+    "total_tokens": 12
+   }
+  },
+  "log": {
+   "admin": null,
+   "own": null
+  },
+  "sent": [
+   {
+    "body": {
+     "messages": [
+      {
+       "content": "internal use only a@example.com",
+       "role": "user"
+      }
+     ],
+     "model": "sv-o",
+     "stream": false
+    },
+    "x": {}
+   }
+  ],
+  "status": 200
+ },
+ "openai filter stops": {
+  "got": {
+   "error": {
+    "code": "request_rejected",
+    "message": "Request rejected by policy (code: request_filtered) (request id: R)",
+    "param": "",
+    "type": "new_api_error"
+   }
+  },
+  "log": null,
+  "sent": [],
+  "status": 400
+ },
+ "openai redacts": {
+  "got": {
+   "choices": [
+    {
+     "finish_reason": "stop",
+     "index": 0,
+     "message": {
+      "content": "A calm answer that nobody has to look at twice, really.",
+      "role": "assistant"
+     }
+    }
+   ],
+   "created": 1,
+   "id": "c1",
+   "model": "sv-o",
+   "object": "chat.completion",
+   "usage": {
+    "completion_tokens": 7,
+    "prompt_tokens": 5,
+    "total_tokens": 12
+   }
+  },
+  "log": {
+   "admin": [
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 1,
+     "findings": [
+      {
+       "category": "email",
+       "count": 1,
+       "rule": "email"
+      },
+      {
+       "category": "ipv4",
+       "count": 1,
+       "rule": "ipv4"
+      }
+     ],
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "reply",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "reply",
+     "version": "1.0.0"
+    }
+   ],
+   "own": [
+    {
+     "changes": [
+      {
+       "op": "replace",
+       "path": "messages[0].content",
+       "value": "write to [REDACTED] or [REDACTED]"
+      }
+     ],
+     "findings": [
+      {
+       "category": "email",
+       "count": 1
+      },
+      {
+       "category": "ipv4",
+       "count": 1
+      }
+     ],
+     "name": {
+      "en": "Request redaction",
+      "zh": "请求脱敏"
+     },
+     "plugin": "request-redact",
+     "stage": "ingress"
+    }
+   ]
+  },
+  "sent": [
+   {
+    "body": {
+     "messages": [
+      {
+       "content": "write to [REDACTED] or [REDACTED]",
+       "role": "user"
+      }
+     ],
+     "model": "sv-o",
+     "stream": false
+    },
+    "x": {}
+   }
+  ],
+  "status": 200
+ },
+ "openai stream masked": {
+  "got": {
+   "errors": [],
+   "full": [],
+   "kinds": [
+    "done"
+   ],
+   "text": "Ask *** for more. She answers from *** in the evening, mostly."
+  },
+  "log": {
+   "admin": [
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "reply",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 2,
+     "findings": [
+      {
+       "category": "email",
+       "count": 1,
+       "rule": "email"
+      },
+      {
+       "category": "ipv4",
+       "count": 1,
+       "rule": "ipv4"
+      }
+     ],
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "reply",
+     "version": "1.0.0"
+    }
+   ],
+   "own": [
+    {
+     "findings": [
+      {
+       "category": "email",
+       "count": 1
+      },
+      {
+       "category": "ipv4",
+       "count": 1
+      }
+     ],
+     "masked": 2,
+     "name": {
+      "en": "Request redaction",
+      "zh": "请求脱敏"
+     },
+     "plugin": "request-redact",
+     "stage": "reply"
+    }
+   ]
+  },
+  "sent": [
+   {
+    "body": {
+     "messages": [
+      {
+       "content": "hello",
+       "role": "user"
+      }
+     ],
+     "model": "sv-o",
+     "stream": true,
+     "stream_options": {
+      "include_usage": true
+     }
+    },
+    "x": {}
+   }
+  ],
+  "status": 200
+ },
+ "openai stream stopped": {
+  "got": {
+   "errors": [
+    {
+     "code": "response_rejected",
+     "message": "Response stopped by policy (code: request_filtered) (request id: R)",
+     "param": "",
+     "type": "new_api_error"
+    }
+   ],
+   "full": [],
+   "kinds": [
+    "done"
+   ],
+   "text": ""
+  },
+  "log": {
+   "admin": [
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "stop",
+     "duration_ms": 0,
+     "effects": 0,
+     "findings": [
+      {
+       "count": 1,
+       "rule": "rule-2"
+      }
+     ],
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "reply",
+     "version": "1.0.0"
+    }
+   ],
+   "own": [
+    {
+     "findings": [
+      {
+       "count": 1
+      }
+     ],
+     "name": {
+      "en": "Request filter",
+      "zh": "请求过滤"
+     },
+     "plugin": "request-filter",
+     "rejected": {
+      "code": "request_filtered"
+     },
+     "stage": "reply"
+    }
+   ]
+  },
+  "sent": [
+   {
+    "body": {
+     "messages": [
+      {
+       "content": "hello",
+       "role": "user"
+      }
+     ],
+     "model": "sv-o",
+     "stream": true,
+     "stream_options": {
+      "include_usage": true
+     }
+    },
+    "x": {}
+   }
+  ],
+  "status": 200
+ },
+ "openai whole masked": {
+  "got": {
+   "choices": [
+    {
+     "finish_reason": "stop",
+     "index": 0,
+     "message": {
+      "content": "Ask *** for more. She answers from *** in the evening, mostly.",
+      "role": "assistant"
+     }
+    }
+   ],
+   "created": 1,
+   "id": "c1",
+   "model": "sv-o",
+   "object": "chat.completion",
+   "usage": {
+    "completion_tokens": 7,
+    "prompt_tokens": 5,
+    "total_tokens": 12
+   }
+  },
+  "log": {
+   "admin": [
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "reply",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 2,
+     "findings": [
+      {
+       "category": "email",
+       "count": 1,
+       "rule": "email"
+      },
+      {
+       "category": "ipv4",
+       "count": 1,
+       "rule": "ipv4"
+      }
+     ],
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "reply",
+     "version": "1.0.0"
+    }
+   ],
+   "own": [
+    {
+     "findings": [
+      {
+       "category": "email",
+       "count": 1
+      },
+      {
+       "category": "ipv4",
+       "count": 1
+      }
+     ],
+     "masked": 2,
+     "name": {
+      "en": "Request redaction",
+      "zh": "请求脱敏"
+     },
+     "plugin": "request-redact",
+     "stage": "reply"
+    }
+   ]
+  },
+  "sent": [
+   {
+    "body": {
+     "messages": [
+      {
+       "content": "hello",
+       "role": "user"
+      }
+     ],
+     "model": "sv-o",
+     "stream": false
+    },
+    "x": {}
+   }
+  ],
+  "status": 200
+ },
+ "openai whole stopped": {
+  "got": {
+   "error": {
+    "code": "response_rejected",
+    "message": "Response stopped by policy (code: request_filtered) (request id: R)",
+    "param": "",
+    "type": "new_api_error"
+   }
+  },
+  "log": {
+   "admin": [
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "stop",
+     "duration_ms": 0,
+     "effects": 0,
+     "findings": [
+      {
+       "count": 1,
+       "rule": "rule-2"
+      }
+     ],
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "reply",
+     "version": "1.0.0"
+    }
+   ],
+   "own": [
+    {
+     "findings": [
+      {
+       "count": 1
+      }
+     ],
+     "name": {
+      "en": "Request filter",
+      "zh": "请求过滤"
+     },
+     "plugin": "request-filter",
+     "rejected": {
+      "code": "request_filtered"
+     },
+     "stage": "reply"
+    }
+   ]
+  },
+  "sent": [
+   {
+    "body": {
+     "messages": [
+      {
+       "content": "hello",
+       "role": "user"
+      }
+     ],
+     "model": "sv-o",
+     "stream": false
+    },
+    "x": {}
+   }
+  ],
+  "status": 400
+ },
+ "other group": {
+  "got": {
+   "choices": [
+    {
+     "finish_reason": "stop",
+     "index": 0,
+     "message": {
+      "content": "The long story begins here and it says that proj-123 is what we all call it.",
+      "role": "assistant"
+     }
+    }
+   ],
+   "created": 1,
+   "id": "c1",
+   "model": "sv-o",
+   "object": "chat.completion",
+   "usage": {
+    "completion_tokens": 7,
+    "prompt_tokens": 5,
+    "total_tokens": 12
+   }
+  },
+  "log": {
+   "admin": null,
+   "own": null
+  },
+  "sent": [
+   {
+    "body": {
+     "messages": [
+      {
+       "content": "hello",
+       "role": "user"
+      }
+     ],
+     "model": "sv-o",
+     "stream": false
+    },
+    "x": {}
+   }
+  ],
+  "status": 200
+ },
+ "other model": {
+  "got": {
+   "choices": [
+    {
+     "finish_reason": "stop",
+     "index": 0,
+     "message": {
+      "content": "The long story begins here and it says that proj-123 is what we all call it.",
+      "role": "assistant"
+     }
+    }
+   ],
+   "created": 1,
+   "id": "c1",
+   "model": "sv-o",
+   "object": "chat.completion",
+   "usage": {
+    "completion_tokens": 7,
+    "prompt_tokens": 5,
+    "total_tokens": 12
+   }
+  },
+  "log": {
+   "admin": null,
+   "own": null
+  },
+  "sent": [
+   {
+    "body": {
+     "messages": [
+      {
+       "content": "hello",
+       "role": "user"
+      }
+     ],
+     "model": "sv-o",
+     "stream": false
+    },
+    "x": {}
+   }
+  ],
+  "status": 200
+ },
+ "override": {
+  "got": {
+   "choices": [
+    {
+     "finish_reason": "stop",
+     "index": 0,
+     "message": {
+      "content": "The long story begins here and it says that proj-123 is what we all call it.",
+      "role": "assistant"
+     }
+    }
+   ],
+   "created": 1,
+   "id": "c1",
+   "model": "sv-o",
+   "object": "chat.completion",
+   "usage": {
+    "completion_tokens": 7,
+    "prompt_tokens": 5,
+    "total_tokens": 12
+   }
+  },
+  "log": {
+   "admin": [
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 2,
+     "instance": "rp_X",
+     "name": "param-override",
+     "plugin": "param-override",
+     "stage": "outbound",
+     "version": "1.0.0"
+    }
+   ],
+   "own": [
+    {
+     "changes": [
+      {
+       "op": "remove",
+       "path": "metadata"
+      },
+      {
+       "op": "replace",
+       "path": "messages[0].content",
+       "value": "P:hello"
+      },
+      {
+       "op": "add",
+       "path": "temperature",
+       "value": 0.7
+      }
+     ],
+     "headers": {
+      "set": [
+       "x-t-source"
+      ]
+     },
+     "name": {
+      "en": "Global parameter override",
+      "zh": "全局参数覆盖"
+     },
+     "plugin": "param-override",
+     "stage": "outbound"
+    }
+   ]
+  },
+  "sent": [
+   {
+    "body": {
+     "messages": [
+      {
+       "content": "P:hello",
+       "role": "user"
+      }
+     ],
+     "model": "sv-o",
+     "stream": false,
+     "temperature": 0.7
+    },
+    "x": {
+     "x-t-source": "new-api"
+    }
+   }
+  ],
+  "status": 200
+ },
+ "override claude": {
+  "got": {
+   "content": [
+    {
+     "text": "The long story begins here and it says that proj-123 is what we all call it.",
+     "type": "text"
+    }
+   ],
+   "id": "m",
+   "model": "sv-c",
+   "role": "assistant",
+   "stop_reason": "end_turn",
+   "type": "message",
+   "usage": {
+    "input_tokens": 5,
+    "output_tokens": 7
+   }
+  },
+  "log": {
+   "admin": [
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 2,
+     "instance": "rp_X",
+     "name": "param-override",
+     "plugin": "param-override",
+     "stage": "outbound",
+     "version": "1.0.0"
+    }
+   ],
+   "own": [
+    {
+     "changes": [
+      {
+       "op": "replace",
+       "path": "messages[0].content",
+       "value": "P:hello"
+      },
+      {
+       "op": "replace",
+       "path": "temperature",
+       "value": 0.7
+      }
+     ],
+     "headers": {
+      "set": [
+       "x-t-source"
+      ]
+     },
+     "name": {
+      "en": "Global parameter override",
+      "zh": "全局参数覆盖"
+     },
+     "plugin": "param-override",
+     "stage": "outbound"
+    }
+   ]
+  },
+  "sent": [
+   {
+    "body": {
+     "max_tokens": 90,
+     "messages": [
+      {
+       "content": "P:hello",
+       "role": "user"
+      }
+     ],
+     "model": "sv-c",
+     "stream": false,
+     "temperature": 0.7
+    },
+    "x": {
+     "x-t-source": "new-api"
+    }
+   }
+  ],
+  "status": 200
+ },
+ "responses filter stops": {
+  "got": {
+   "error": {
+    "code": "request_rejected",
+    "message": "Request rejected by policy (code: request_filtered) (request id: R)",
+    "param": "",
+    "type": "new_api_error"
+   }
+  },
+  "log": null,
+  "sent": [],
+  "status": 400
+ },
+ "responses redacts": {
+  "got": {
+   "created_at": 1,
+   "id": "r1",
+   "model": "sv-o",
+   "object": "response",
+   "output": [
+    {
+     "content": [
+      {
+       "annotations": [],
+       "text": "A calm answer that nobody has to look at twice, really.",
+       "type": "output_text"
+      }
+     ],
+     "id": "i1",
+     "role": "assistant",
+     "status": "completed",
+     "type": "message"
+    }
+   ],
+   "status": "completed",
+   "usage": {
+    "input_tokens": 5,
+    "output_tokens": 7,
+    "total_tokens": 12
+   }
+  },
+  "log": {
+   "admin": [
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 1,
+     "findings": [
+      {
+       "category": "email",
+       "count": 1,
+       "rule": "email"
+      },
+      {
+       "category": "ipv4",
+       "count": 1,
+       "rule": "ipv4"
+      }
+     ],
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "reply",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "reply",
+     "version": "1.0.0"
+    }
+   ],
+   "own": [
+    {
+     "changes": [
+      {
+       "op": "replace",
+       "path": "input",
+       "value": "write to [REDACTED] or [REDACTED]"
+      }
+     ],
+     "findings": [
+      {
+       "category": "email",
+       "count": 1
+      },
+      {
+       "category": "ipv4",
+       "count": 1
+      }
+     ],
+     "name": {
+      "en": "Request redaction",
+      "zh": "请求脱敏"
+     },
+     "plugin": "request-redact",
+     "stage": "ingress"
+    }
+   ]
+  },
+  "sent": [
+   {
+    "body": {
+     "input": "write to [REDACTED] or [REDACTED]",
+     "model": "sv-o",
+     "stream": false
+    },
+    "x": {}
+   }
+  ],
+  "status": 200
+ },
+ "responses stream masked": {
+  "got": {
+   "errors": [],
+   "full": [
+    "Ask *** for more. She answers from *** in the evening, mostly.",
+    "Ask *** for more. She answers from *** in the evening, mostly."
+   ],
+   "kinds": [
+    "response.created",
+    "response.output_item.added",
+    "response.content_part.added",
+    "response.output_text.done",
+    "response.content_part.done",
+    "response.output_item.done",
+    "response.completed"
+   ],
+   "text": "Ask *** for more. She answers from *** in the evening, mostly."
+  },
+  "log": {
+   "admin": [
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "reply",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 2,
+     "findings": [
+      {
+       "category": "email",
+       "count": 1,
+       "rule": "email"
+      },
+      {
+       "category": "ipv4",
+       "count": 1,
+       "rule": "ipv4"
+      }
+     ],
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "reply",
+     "version": "1.0.0"
+    }
+   ],
+   "own": [
+    {
+     "findings": [
+      {
+       "category": "email",
+       "count": 1
+      },
+      {
+       "category": "ipv4",
+       "count": 1
+      }
+     ],
+     "masked": 2,
+     "name": {
+      "en": "Request redaction",
+      "zh": "请求脱敏"
+     },
+     "plugin": "request-redact",
+     "stage": "reply"
+    }
+   ]
+  },
+  "sent": [
+   {
+    "body": {
+     "input": "hello",
+     "model": "sv-o",
+     "stream": true
+    },
+    "x": {}
+   }
+  ],
+  "status": 200
+ },
+ "responses stream stopped": {
+  "got": {
+   "errors": [
+    {
+     "code": "response_rejected",
+     "message": "Response stopped by policy (code: request_filtered) (request id: R)",
+     "param": "",
+     "type": "new_api_error"
+    }
+   ],
+   "full": [],
+   "kinds": [
+    "response.created",
+    "response.output_item.added",
+    "response.content_part.added",
+    "done"
+   ],
+   "text": ""
+  },
+  "log": {
+   "admin": [
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "stop",
+     "duration_ms": 0,
+     "effects": 0,
+     "findings": [
+      {
+       "count": 1,
+       "rule": "rule-2"
+      }
+     ],
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "reply",
+     "version": "1.0.0"
+    }
+   ],
+   "own": [
+    {
+     "findings": [
+      {
+       "count": 1
+      }
+     ],
+     "name": {
+      "en": "Request filter",
+      "zh": "请求过滤"
+     },
+     "plugin": "request-filter",
+     "rejected": {
+      "code": "request_filtered"
+     },
+     "stage": "reply"
+    }
+   ]
+  },
+  "sent": [
+   {
+    "body": {
+     "input": "hello",
+     "model": "sv-o",
+     "stream": true
+    },
+    "x": {}
+   }
+  ],
+  "status": 200
+ },
+ "responses whole masked": {
+  "got": {
+   "created_at": 1,
+   "id": "r1",
+   "model": "sv-o",
+   "object": "response",
+   "output": [
+    {
+     "content": [
+      {
+       "annotations": [],
+       "text": "Ask *** for more. She answers from *** in the evening, mostly.",
+       "type": "output_text"
+      }
+     ],
+     "id": "i1",
+     "role": "assistant",
+     "status": "completed",
+     "type": "message"
+    }
+   ],
+   "status": "completed",
+   "usage": {
+    "input_tokens": 5,
+    "output_tokens": 7,
+    "total_tokens": 12
+   }
+  },
+  "log": {
+   "admin": [
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "reply",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 2,
+     "findings": [
+      {
+       "category": "email",
+       "count": 1,
+       "rule": "email"
+      },
+      {
+       "category": "ipv4",
+       "count": 1,
+       "rule": "ipv4"
+      }
+     ],
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "reply",
+     "version": "1.0.0"
+    }
+   ],
+   "own": [
+    {
+     "findings": [
+      {
+       "category": "email",
+       "count": 1
+      },
+      {
+       "category": "ipv4",
+       "count": 1
+      }
+     ],
+     "masked": 2,
+     "name": {
+      "en": "Request redaction",
+      "zh": "请求脱敏"
+     },
+     "plugin": "request-redact",
+     "stage": "reply"
+    }
+   ]
+  },
+  "sent": [
+   {
+    "body": {
+     "input": "hello",
+     "model": "sv-o",
+     "stream": false
+    },
+    "x": {}
+   }
+  ],
+  "status": 200
+ },
+ "responses whole stopped": {
+  "got": {
+   "error": {
+    "code": "response_rejected",
+    "message": "Response stopped by policy (code: request_filtered) (request id: R)",
+    "param": "",
+    "type": "new_api_error"
+   }
+  },
+  "log": {
+   "admin": [
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "ingress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "continue",
+     "duration_ms": 0,
+     "effects": 0,
+     "instance": "rp_X",
+     "name": "request-redact",
+     "plugin": "request-redact",
+     "stage": "egress",
+     "version": "1.0.0"
+    },
+    {
+     "action": "stop",
+     "duration_ms": 0,
+     "effects": 0,
+     "findings": [
+      {
+       "count": 1,
+       "rule": "rule-2"
+      }
+     ],
+     "instance": "rp_X",
+     "name": "request-filter",
+     "plugin": "request-filter",
+     "stage": "reply",
+     "version": "1.0.0"
+    }
+   ],
+   "own": [
+    {
+     "findings": [
+      {
+       "count": 1
+      }
+     ],
+     "name": {
+      "en": "Request filter",
+      "zh": "请求过滤"
+     },
+     "plugin": "request-filter",
+     "rejected": {
+      "code": "request_filtered"
+     },
+     "stage": "reply"
+    }
+   ]
+  },
+  "sent": [
+   {
+    "body": {
+     "input": "hello",
+     "model": "sv-o",
+     "stream": false
+    },
+    "x": {}
+   }
+  ],
+  "status": 400
+ },
+ "same model": {
+  "got": {
+   "error": {
+    "message": "Request rejected by policy (code: request_filtered) (request id: R)",
+    "type": "new_api_error"
+   },
+   "type": "error"
+  },
+  "log": null,
+  "sent": [],
+  "status": 400
+ },
+ "save": {
+  "data": {
+   "instances": [
+    {
+     "config": {
+      "keywords": "forbidden\nbanana split",
+      "keywordsCaseSensitive": false,
+      "message": "",
+      "replies": true,
+      "rules": [
+       {
+        "caseSensitive": false,
+        "id": "memo",
+        "pattern": "internal use only",
+        "type": "keyword"
+       },
+       {
+        "caseSensitive": false,
+        "pattern": "proj-\\d{3}",
+        "type": "regex"
+       }
+      ]
+     },
+     "enabled": true,
+     "global": true,
+     "groups": [],
+     "id": "rp_X",
+     "models": [],
+     "name": "request-filter",
+     "plugin": "request-filter"
+    },
+    {
+     "config": {
+      "categories": [
+       "email",
+       "phone",
+       "ipv4"
+      ],
+      "finalCheck": "reject",
+      "replacement": "[REDACTED]",
+      "replies": true,
+      "rules": []
+     },
+     "enabled": true,
+     "global": true,
+     "groups": [],
+     "id": "rp_X",
+     "models": [],
+     "name": "request-redact",
+     "plugin": "request-redact"
+    }
+   ]
+  },
+  "message": "",
+  "success": true
+ },
+ "save bad config": {
+  "message": "Request plugin instance request-filter has an invalid config: config.rules must be an array",
+  "success": false
+ },
+ "save bad model": {
+  "message": "Request plugin instance request-filter has an invalid model regex re:(",
+  "success": false
+ },
+ "save bad name": {
+  "message": "Request plugin instance names must be 1 to 64 characters",
+  "success": false
+ },
+ "save bad regex": {
+  "message": "Request plugin instance request-filter has an invalid config: Rule \"rule-1\" has an invalid regular expression",
+  "success": false
+ },
+ "save unknown": {
+  "message": "Plugin nothing is not installed or is turned off",
+  "success": false
+ }
+}
