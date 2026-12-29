@@ -6,12 +6,14 @@ It is a modified version, started in December 2026, and not an official New API 
 ## What works
 
 - First-run setup, sign in, sign up, sign out, session refresh, list of signed-in devices, consent to the user agreement and privacy policy.
+- E-mail through SMTP or Resend: codes for new accounts, password resets, changing the address, address rules. Sign-in through GitHub, Discord, LinuxDO and OpenID Connect, and binding them to an account.
+- The public home page and its footer, Rankings, and chat presets: pages inside the console, apps that open from an API key, CC Switch and AstrLink.
 - Overview and dashboards: balance, usage, charts by model and by user, announcements, API addresses, FAQ, Uptime Kuma status, model health.
 - Channels: list, filter, sort, create, edit, enable, disable, delete, connection test, and scheduled tests that switch channels off and on.
 - API keys: list, filter, create, edit, copy, enable, disable, delete, quota, expiry, group and model limits.
 - Models, their prices, and vendors. Model Square with filters, price table and a page for each model.
 - Users: list, create, edit, enable, disable, promote, delete, adjust quota.
-- Redemption codes, the wallet, invitation rewards, and online top-up through an Epay gateway with MD5 signatures.
+- Redemption codes, the wallet, invitation rewards, and online top-up through Stripe Checkout or an Epay gateway with MD5 signatures.
 - Playground: streamed replies, editing, asking again, parameters, reasoning, export.
 - Usage logs.
 - The console in seven languages: English, Vietnamese, Chinese (simplified and traditional), French, Japanese and Russian.
@@ -23,17 +25,18 @@ It is a modified version, started in December 2026, and not an official New API 
 
 ## What does not work yet
 
-- Pages: public home page and its footer, Chat, Rankings, Audit, Task and Drawing Logs, Deployments, Subscriptions, System Info, Plugins, Request processing.
-- E-mail, sign-in through other sites, passkeys, two-factor sign-in, Turnstile, check-in.
-- Payment through Stripe, Creem or Waffo, and Epay with RSA signatures.
+- Pages: Audit, Task and Drawing Logs, Deployments, Subscriptions, System Info, Plugins, Request processing.
+- Sign-in through Telegram, WeChat and custom OAuth providers, passkeys, two-factor sign-in, Turnstile, check-in.
+- Payment through Creem or Waffo, and Epay with RSA signatures.
+- E-mail needs a server with TLS 1.3 and a valid certificate; there is no way to skip the check, and no NTLM sign-in.
 - Theme settings, site search, exports of tables, batch and tag modes, model fetch, channel balance, model and price sync.
-- Saved but without effect: SSRF filter, drawing, worker proxy, io.net, Grok, disk cache and performance monitor, pre-consumed quota, keep-alive pings, display currency, chat presets, header and sidebar modules, dashboard defaults, model price table (prices are set under Models), group ratio exceptions, log files. Notices show as plain text, not Markdown.
+- Saved but without effect: SSRF filter, drawing, worker proxy, io.net, Grok, disk cache and performance monitor, pre-consumed quota, keep-alive pings, display currency, dashboard defaults, model price table (prices are set under Models), group ratio exceptions, log files. Notices show as plain text, not Markdown.
 - Session affinity follows the two standard rules only, the thinking blacklist takes no `re:` patterns, and scheduled tests run one at a time.
 - `reasoning_effort` is not passed on to Claude and Gemini channels, the surcharge for writing Claude's cache is not billed, and Gemini embeddings are missing.
 - A channel test uses the channel's test model; choosing several models in one test is missing.
 - Model pages leave out the rate limit table, because the original fills it with example figures.
 - Buttons for unfinished features answer "Not part of this version yet".
-- Payment, Claude, Gemini and Uptime Kuma were tested against stand-in servers only, never with real accounts.
+- Payment, e-mail, sign-in services, Claude, Gemini and Uptime Kuma were tested against stand-in servers only, never with real accounts.
 - Blood is pre-alpha and its TLS code has not been audited. Do not put this on the public internet with real keys yet.
 
 ## Run
@@ -48,6 +51,10 @@ PORT=3000 SQLITE_PATH=data.db WEB_DIR=dist ./gateway
 
 Then open http://localhost:3000. The server listens on this computer only, unless `LISTEN_ALL=1` is set.
 
+Only for tests, `STRIPE_URL`, `RESEND_URL` and `OAUTH_STAND_IN` name stand-ins for Stripe, Resend and the sign-in services.
+For Stripe, let it call `https://your-address/api/stripe/webhook` with the events `checkout.session.completed`, `checkout.session.expired`,
+`checkout.session.async_payment_succeeded` and `checkout.session.async_payment_failed`.
+
 ## Check
 
 ```sh
@@ -57,7 +64,7 @@ python3 tools/effects.py ./gateway                  # settings that change what 
 RUN=folder node tools/settings-flow.cjs             # own database
 RUN=folder node tools/formats.mjs                   # official OpenAI, Claude and Gemini clients
 node tools/flow.cjs http://localhost:3000 shots     # empty database
-node tools/{account,playground,square,pay}-flow.cjs # a test server; the first lines of each say what it needs
+node tools/{account,auth,chat,playground,square,pay,stripe}-flow.cjs # a test server; the first lines of each say what it needs
 ```
 
 The browser tests need Playwright. They change settings and balances, so never run them against a real server.

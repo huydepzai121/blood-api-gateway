@@ -28,7 +28,7 @@ const code = html => (html || '').replace(/<style[\s\S]*?<\/style>/g, '').replac
     page.on('pageerror', e => { bad++; console.log('page error', e.message); });
     return [context, page];
   };
-  const agree = async page => { const box = page.getByRole('checkbox'); if (await box.count()) await box.first().click(); };
+  const agree = async page => { await page.locator('button[type=submit]').waitFor(); const box = page.getByRole('checkbox'); if (await box.count()) await box.first().click(); };
   const toast = (page, words) => until(async () => (await page.locator('body').innerText()).includes(words));
 
   await clear();
