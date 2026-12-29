@@ -47,6 +47,11 @@ pub struct Site {
     pub oidc_client_id: str = ""
     pub oidc_authorization_endpoint: str = ""
     pub oidc_display_name: str = ""
+    pub telegram_oauth: bool = false
+    pub wechat_login: bool = false
+    /// The picture people scan to follow the WeChat account that hands out codes.
+    pub wechat_qrcode: str = ""
+    pub custom_oauth_providers: Vec<RealmLink> = []
     pub passkey_login: bool = false
     pub passkey_rp_id: str = ""
     pub passkey_rp_ids: Vec<str> = []
@@ -181,6 +186,8 @@ pub struct User {
     pub discord_id: str = ""
     pub oidc_id: str = ""
     pub linux_do_id: str = ""
+    pub telegram_id: str = ""
+    pub wechat_id: str = ""
     pub has_password: bool = true
     /// The person's own choices, as JSON.
     pub setting: str = ""
@@ -203,7 +210,7 @@ pub struct MailFlow {
 pub struct MailFlowReply { pub success: bool = false, pub code: str = "", pub data: Option<MailFlow> = .None }
 
 @derive(std.Json)
-pub struct ServiceFlow { pub flow_token: str = "" }
+pub struct ServiceFlow { pub flow_token: str = "", pub authorization_url: str = "" }
 
 @derive(std.Json)
 pub struct ServiceFlowReply { pub success: bool = false, pub data: Option<ServiceFlow> = .None }
@@ -820,7 +827,11 @@ pub struct CodeReply { pub code: str = "" }
 pub struct ProofWay { pub method: str = "", pub available: bool = false, pub reason: Option<str> = .None }
 
 @derive(std.Json)
-pub struct ProofWays { pub methods: Vec<ProofWay> = [] }
+pub struct ProofWays { pub methods: Vec<ProofWay> = [], pub oauth_providers: Vec<ProofHelper> = [] }
+
+/// A service whose linked account proves who someone is.
+@derive(std.Json)
+pub struct ProofHelper { pub slug: str = "", pub name: str = "" }
 
 /// The passkey of the person signed in.
 @derive(std.Json)

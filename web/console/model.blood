@@ -188,6 +188,7 @@ pub enum Menu {
     PrefCalls
     ModelMore
     Sync(SyncMenu)
+    Realm(RealmMenu)
     ModelRow(i64)
     ModelPolicy
     ModelState
@@ -330,6 +331,16 @@ pub enum Dialog {
     /// Buying this one of Creem's products.
     CreemConfirm(u64)
     BindEmail
+    /// WeChat: signing in with a code, and linking the account.
+    WechatIn
+    WechatBind
+    /// Asks before the provider with this id is unlinked.
+    Unlink(i64)
+    /// The accounts linked to a person, for administrators.
+    Ties(i64)
+    /// A sign-in provider of the root account: its form, and taking it away.
+    Realm
+    DropRealm(i64)
     /// The identity check passed; the next click opens the service in a new window.
     BindGo
     /// The three pages of setting up two-step sign-in.
@@ -475,12 +486,18 @@ pub enum Proof {
     KeyOn
     KeyOff
     ResetKey(i64)
+    /// Links WeChat with the code in `State.wechat`.
+    BindWechat
+    /// Unlinks the provider with this id, for oneself or for the first number's account. There, a negative
+    /// second number stands for a place in `TIE_KINDS`.
+    Unlink(i64)
+    Untie(i64, i64)
 }
 
 /// The account a change is about, or 0.
 pub fn Proof.user(p: Proof) -> i64 {
     match p {
-        .Manage(id, _) | .DeleteUser(id) | .SaveUser(id) | .ResetStep(id) | .ResetKey(id) => id,
+        .Manage(id, _) | .DeleteUser(id) | .SaveUser(id) | .ResetStep(id) | .ResetKey(id) | .Untie(id, _) => id,
         _ => 0,
     }
 }
@@ -610,6 +627,8 @@ pub enum Field {
     Gear(GearField)
     Flock(FlockField)
     Sync(SyncField)
+    Realm(RealmField)
+    WechatCode
     Group(GroupField)
 }
 
@@ -860,6 +879,12 @@ pub enum Msg {
     Flock(FlockAct)
     Watch(WatchAct)
     Sync(SyncAct)
+    Realm(RealmAct)
+    /// WeChat: opens the dialog that links it, and sends the code.
+    OpenWechat
+    SendWechat
+    /// Proves who one is with the account at this service.
+    ProveWith(u64)
     /// Makes a shop and a product in Waffo Pancake; `true` also without a return address.
     PancakeMake(bool)
     /// Makes a product in Waffo Pancake for the plan being edited.
@@ -1162,8 +1187,12 @@ pub struct Toast {
     pub going: bool = false
 }
 
-/// Sign-in services: the name in addresses, and the name people know.
-pub const SERVICES: [(str, str); 4] = [("github", "GitHub"), ("discord", "Discord"), ("oidc", "OIDC"), ("linuxdo", "LinuxDO")]
+/// Sign-in services: the name in addresses, and the name people know. A service is known by its place here;
+/// `REALMS` and more stand for those the root account added, and `STRANGE` for one that only the address names.
+pub const SERVICES: [(str, str); 6] = [("github", "GitHub"), ("discord", "Discord"), ("oidc", "OIDC"), ("linuxdo", "LinuxDO"), ("telegram", "Telegram"), ("wechat", "WeChat")]
+pub const WECHAT: u32 = 5
+pub const REALMS: u32 = 100
+pub const STRANGE: u32 = 99
 
 /// The pages before signing in, beyond a name and a password.
 pub struct Door {
@@ -1175,8 +1204,11 @@ pub struct Door {
     /// What the address of the page brought: the token of a reset link, or the answer of a service.
     pub token: str = ""
     pub answer: str = ""
-    /// The page is a window that another page opened to link an account.
+    /// The page is a window that another page opened to link an account, or to prove who someone is.
     pub linking: bool = false
+    pub proving: bool = false
+    /// The service in the address, when it is not one of `SERVICES`.
+    pub slug: str = ""
     /// Names the sign-in that waits for a code.
     pub flow: str = ""
     pub new_password: str = ""
@@ -1199,6 +1231,8 @@ pub struct Binding {
     pub problem: str = ""
     pub service: u32 = 0
     pub state: str = ""
+    /// Where to send the person, when the gateway said so.
+    pub visit: str = ""
 }
 
 /// The proof from Turnstile that a person is here. Each token works once; a new `round` draws the box again.
@@ -1233,7 +1267,7 @@ pub struct TwoStep {
 
 /// How the person can prove who they are.
 @derive(Copy, Eq, Show)
-pub enum Way { Asking, Password, Code, Passkey, Shut }
+pub enum Way { Asking, Password, Code, Passkey, Linked, Shut }
 
 /// What a device is asked to sign for.
 @derive(Copy, Eq, Show)
@@ -1287,6 +1321,14 @@ pub struct State {
     pub flock: FlockDesk = FlockDesk {}
     pub watch: WatchDesk = WatchDesk {}
     pub sync: SyncDesk = SyncDesk {}
+    pub realms: RealmDesk = RealmDesk {}
+    pub ties: TieDesk = TieDesk {}
+    /// The code from WeChat, and what is wrong with it.
+    pub wechat: str = ""
+    pub wechat_problem: str = ""
+    /// Services that can prove who the person is, and the one being asked.
+    pub helpers: Vec<ProofHelper> = []
+    pub helper: str = ""
     pub facts: FactsDesk = FactsDesk {}
     pub missing: MissingDesk = MissingDesk {}
     /// Interface language, and its texts by their English wording (empty for English).
@@ -1518,7 +1560,7 @@ pub fn State.open(init_state: str) -> State {
     for name in ["code", "state", "error", "error_description"] {
         if form.get(name) is .Some(text) { answer.push("${if answer.is_empty() { "" } else { "&" }}$name=${web.percent_encode(text)}") }
     }
-    let door = Door { email: if route == Route.Reset { (form.get("email") ?? "").clone() } else { "" }, token: (form.get("token") ?? "").clone(), answer, linking: form.get("linking") is .Some(_) }
+    let door = Door { email: if route == Route.Reset { (form.get("email") ?? "").clone() } else { "" }, token: (form.get("token") ?? "").clone(), answer, linking: form.get("linking") is .Some(_), proving: (form.get("linking") ?? "") == "verify", slug: slug_in(form.get("path") ?? "/") }
     let rank_period: u32 = 1
     for i in 0..RANK_PERIODS.len() { if RANK_PERIODS[i].0 == (form.get("period") ?? "") { rank_period = i.to_u32() } }
     let gears = GearDesk {}
@@ -1614,6 +1656,7 @@ pub fn route_of(target: str) -> Route {
     }
     if path.starts_with("/pricing/") { return .SquareModel }
     for i in 0..SERVICES.len() { if path == "/oauth/${SERVICES[i].0}" { return .Callback(i.to_u32()) } }
+    if !slug_in(path).is_empty() { return .Callback(STRANGE) }
     for i in 0..SECTIONS.len() { if path == "/system-settings/${SECTIONS[i].path}" { return .Settings(i.to_u32()) } }
     let items = nav_items()
     for i in 0..items.len() {
@@ -1630,7 +1673,7 @@ pub fn route_path(r: Route) -> str {
         .Forgot => "/forgot-password",
         .Otp => "/otp",
         .Reset => "/user/reset",
-        .Callback(i) => "/oauth/${SERVICES[i.to_u64()].0}",
+        .Callback(i) => "/oauth/${if i < 6 { SERVICES[i.to_u64()].0 } else { "" }}",
         .Home => "/",
         .Rankings => "/rankings",
         .Overview => "/dashboard/overview",
@@ -1940,12 +1983,47 @@ pub fn State.service_on(s: State, i: u32) -> bool {
         0 => s.site.github_oauth,
         1 => s.site.discord_oauth,
         2 => s.site.oidc_enabled,
-        _ => s.site.linuxdo_oauth,
+        3 => s.site.linuxdo_oauth,
+        4 => s.site.telegram_oauth,
+        5 => s.site.wechat_login,
+        _ => i >= REALMS && (i - REALMS).to_u64() < s.site.custom_oauth_providers.len(),
     }
 }
 
+/// The services that are on, in the order of `builtin`, and then those the root account added.
+pub fn State.services(s: State, builtin: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in builtin { if s.service_on(i) { out.push(i) } }
+    for n in 0..s.site.custom_oauth_providers.len() { out.push(REALMS + n.to_u32()) }
+    out
+}
+
+/// The service's name in addresses.
+pub fn State.service_slug(s: State, i: u32) -> str {
+    if i < 6 { return SERVICES[i.to_u64()].0.clone() }
+    if i >= REALMS && s.service_on(i) { return s.site.custom_oauth_providers[(i - REALMS).to_u64()].slug.clone() }
+    s.door.slug.clone()
+}
+
+/// The place of a service, by its name in addresses.
+pub fn State.service_at(s: State, slug: str) -> u32 {
+    for i in 0..SERVICES.len() { if SERVICES[i].0 == slug { return i.to_u32() } }
+    for n in 0..s.site.custom_oauth_providers.len() { if s.site.custom_oauth_providers[n].slug == slug { return REALMS + n.to_u32() } }
+    STRANGE
+}
+
+/// What follows `/oauth/` in an address, when a service may be called that.
+priv fn slug_in(path: str) -> str {
+    if !path.starts_with("/oauth/") { return "" }
+    let name = path[7..path.len()].clone()
+    for b in std.bytes.of_str(name) { if !((b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45) { return "" } }
+    name
+}
+
 pub fn State.service_name(s: State, i: u32) -> str {
-    if i == 2 && !s.site.oidc_display_name.trim().is_empty() { s.site.oidc_display_name.trim().clone() } else { SERVICES[i.to_u64()].1 }
+    if i == 2 && !s.site.oidc_display_name.trim().is_empty() { return s.site.oidc_display_name.trim().clone() }
+    if i < 6 { return SERVICES[i.to_u64()].1.clone() }
+    if s.service_on(i) { s.site.custom_oauth_providers[(i - REALMS).to_u64()].name.clone() } else { "account" }
 }
 
 /// The domains of passkeys that fit the address of this page.
@@ -1981,20 +2059,25 @@ pub fn State.is_proven(s: State) -> bool {
 }
 
 pub fn State.any_service(s: State) -> bool {
-    for i in 0u32..4u32 { if s.service_on(i) { return true } }
-    false
+    !s.services([5, 0, 1, 2, 3, 4]).is_empty()
 }
 
 /// The page of the service that asks for permission, coming back with `state`.
 pub fn State.service_url(s: State, i: u32, state: str) -> str {
     let site = s.site
-    let back = web.percent_encode("${s.origin}/oauth/${SERVICES[i.to_u64()].0}")
+    let back = web.percent_encode("${s.origin}/oauth/${s.service_slug(i)}")
     let state = web.percent_encode(state)
     match i {
         0 => "https://github.com/login/oauth/authorize?client_id=${web.percent_encode(site.github_client_id)}&state=$state&scope=user:email",
         1 => "https://discord.com/oauth2/authorize?client_id=${web.percent_encode(site.discord_client_id)}&redirect_uri=$back&response_type=code&scope=identify+openid&state=$state",
         2 => "${site.oidc_authorization_endpoint}?client_id=${web.percent_encode(site.oidc_client_id)}&redirect_uri=$back&response_type=code&scope=openid%20profile%20email&state=$state",
-        _ => "https://connect.linux.do/oauth2/authorize?response_type=code&client_id=${web.percent_encode(site.linuxdo_client_id)}&state=$state",
+        3 => "https://connect.linux.do/oauth2/authorize?response_type=code&client_id=${web.percent_encode(site.linuxdo_client_id)}&state=$state",
+        _ => {
+            if i < REALMS || !s.service_on(i) { return "" }
+            let r = site.custom_oauth_providers[(i - REALMS).to_u64()]
+            let scope = if r.scopes.is_empty() { "" } else { "&scope=${web.percent_encode(r.scopes)}" }
+            "${r.authorization_endpoint}${if r.authorization_endpoint.contains("?") { "&" } else { "?" }}client_id=${web.percent_encode(r.client_id)}&redirect_uri=$back&response_type=code&state=$state$scope"
+        }
     }
 }
 

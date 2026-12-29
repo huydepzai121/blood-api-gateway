@@ -33,6 +33,7 @@ priv fn draw_page(s: State, mut v: web.View<Msg>) {
         menu_backdrop(mut v)
         draw_lang_menu(s, mut v)
     }
+    if s.dialog == Dialog.WechatIn { draw_wechat_in(s, mut v) }
     toaster(s, mut v)
     v.span { v =>
         v.attr("id", LINK_OPENER)
@@ -154,7 +155,12 @@ pub fn draw_layers(s: State, mut v: web.View<Msg>) {
         .AdjustQuota(_) => draw_quota(s, mut v),
         .RateSet => draw_rate_set(s, mut v),
         .Rate => draw_rate(s, mut v),
-        .Verify => draw_verify(s, mut v),
+        .Verify => {
+            if s.proof is .Untie(_, _) {
+                draw_ties(s, mut v)
+            }
+            draw_verify(s, mut v)
+        }
         .EndSession(i) => draw_end_session(s, i, mut v),
         .EndOthers => confirm_dialog(s, "Sign out other sessions?", "Every other device will lose access immediately. This device will remain signed in.", "Sign out others", mut v),
         .ChangePassword => draw_change_password(s, mut v),
@@ -188,6 +194,12 @@ pub fn draw_layers(s: State, mut v: web.View<Msg>) {
         .CreemConfirm(i) => draw_creem_confirm(s, i, mut v),
         .BindEmail => draw_bind_email(s, mut v),
         .BindGo => draw_bind_go(s, mut v),
+        .WechatIn => {},
+        .WechatBind => draw_wechat_bind(s, mut v),
+        .Unlink(id) => draw_unlink(s, id, mut v),
+        .Ties(_) => draw_ties(s, mut v),
+        .Realm => draw_realm_form(s, mut v),
+        .DropRealm(id) => confirm_dialog(s, "Delete Provider", s.say("Are you sure you want to delete \"{{name}}\"? Users who authenticated with this provider will no longer be able to log in.", [("name", s.realm_name(id))]), "Delete", mut v),
         .HumanCheck => draw_human_check(s, mut v),
         .StepSetup => draw_step_setup(s, mut v),
         .StepCodes => draw_step_codes(s, mut v),
@@ -218,6 +230,7 @@ pub fn draw_layers(s: State, mut v: web.View<Msg>) {
             .PassDomain => draw_pass_domains(s, mut v),
             .PageSize => draw_page_sizes(s, mut v),
             .Sync(m) => draw_sync_menu(s, m, mut v),
+            .Realm(m) => draw_realm_menu(s, m, mut v),
             .SideChat => draw_side_chats(s, mut v),
             .CcModel(i) => draw_cc_models(s, i, mut v),
             .KeyRow(id) => draw_key_menu(s, id, mut v),

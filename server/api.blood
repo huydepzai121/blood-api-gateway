@@ -89,6 +89,7 @@ priv fn respond(req: http.Request, path: str, web_dir: str, started: i64, rid: s
         "POST /api/waffo/webhook" => return waffo_news(req)?,
         "POST /api/user/login" => return sign_in(req)?,
         "POST /api/user/register" => return register(req)?,
+        "GET /api/oauth/telegram/login" | "POST /api/oauth/telegram/bind/start" => return telegram_retired(),
         "POST /api/oauth/state" => return start_flow(req)?,
         "GET /api/verification" => return send_sign_up_code(req, query)?,
         "GET /api/reset_password" => return send_reset_link(req, query)?,
@@ -135,6 +136,7 @@ priv fn respond(req: http.Request, path: str, web_dir: str, started: i64, rid: s
         "PUT /api/user/self" => return update_self(user, req)?,
         "POST /api/oauth/email/bind/start" => return start_binding(user, req)?,
         "POST /api/oauth/email/bind/resend" => return resend_binding(user, req)?,
+        "GET /api/user/oauth/bindings" => return own_bindings(user)?,
         "POST /api/oauth/email/bind" => return finish_binding(user, req)?,
         "GET /api/user/aff" => return invite_code(user)?,
         "POST /api/user/aff_transfer" => return take_rewards(user, req)?,
@@ -182,6 +184,11 @@ priv fn respond(req: http.Request, path: str, web_dir: str, started: i64, rid: s
         }
     }
     if parts.len() == 5 && parts[2] == "task" && route == "GET /api/task/${parts[3]}/artifacts" { return task_results(user, percent_plain(parts[3]), true)? }
+    if path == "/api/custom-oauth-provider" || path.starts_with("/api/custom-oauth-provider/") { return if user.role == ROLE_ROOT { serve_realms(req, clean)? } else { forbidden() } }
+    if parts.len() >= 5 && parts[2] == "oauth" && parts[3] == "telegram" { return telegram_retired() }
+    if parts.len() >= 6 && route == "DELETE /api/user/oauth/bindings/${parts[5]}" || route == "POST /api/user/oauth/bindings/${if parts.len() > 5 { parts[5] } else { "" }}/unbind" {
+        return unbind_own(user, id_of(parts[5]), req)?
+    }
     if parts.len() >= 5 && parts[2] == "user" && parts[3] == "sessions" {
         let sid = parts[4]
         if route == "DELETE /api/user/sessions/$sid" || route == "POST /api/user/sessions/$sid/revoke" { return end_session(user, sid)? }
@@ -302,6 +309,12 @@ priv fn respond(req: http.Request, path: str, web_dir: str, started: i64, rid: s
     if parts.len() >= 4 && (parts[2] == "user" || parts[2] == "redemption") {
         let id = id_of(parts[3])
         if route == "GET /api/user/$id" { return show_user(user, id) }
+        if parts.len() >= 6 {
+            let what = parts[5]
+            if route == "GET /api/user/$id/oauth/bindings" { return bindings_of(user, id)? }
+            if parts.len() >= 7 && (route == "DELETE /api/user/$id/oauth/bindings/${parts[6]}" || route == "POST /api/user/$id/oauth/bindings/${parts[6]}/unbind") { return unbind_other(user, id, id_of(parts[6]), req)? }
+            if route == "DELETE /api/user/$id/bindings/$what" || route == "POST /api/user/$id/bindings/$what/clear" { return clear_binding(user, id, what, req)? }
+        }
         if route == "DELETE /api/user/$id/reset_passkey" || route == "POST /api/user/$id/reset_passkey" { return reset_passkey(user, id, req)? }
         if route == "DELETE /api/user/$id/2fa" || route == "POST /api/user/$id/2fa/disable" { return reset_two_step(user, id, req)? }
         if route == "DELETE /api/user/$id" || route == "POST /api/user/$id/delete" { return delete_user(user, id, req)? }
@@ -350,7 +363,7 @@ priv fn chats_of(presets: str) -> str {
 }
 
 /// Settings this version cannot change yet, at New API's defaults.
-priv const STATUS_DEFAULTS: str = "\"enable_batch_update\":false,\"enable_drawing\":true,\"enable_task\":true,\"telegram_bot_name\":\"\",\"telegram_oauth_configured\":false,\"wechat_qrcode\":\"\""
+priv const STATUS_DEFAULTS: str = "\"enable_batch_update\":false,\"enable_drawing\":true,\"enable_task\":true,\"telegram_bot_name\":\"\""
 
 /// A list setting as JSON, or an empty list while its switch is off.
 priv fn shown_list(key: str, on: str) -> str needs { sql.Db } { if setting_on(on) { setting(key) } else { "[]" } }
@@ -368,7 +381,7 @@ priv fn status(started: i64) -> http.Response needs { sql.Db } {
     out.push("\"register_enabled\":${setting_on("RegisterEnabled")},\"password_login_enabled\":${setting_on("PasswordLoginEnabled")},")
     out.push("\"password_register_enabled\":${setting_on("PasswordRegisterEnabled")},\"password_login_encryption_enabled\":false,")
     out.push("\"email_verification\":${setting_on("EmailVerificationEnabled")},\"turnstile_check\":${setting_on("TurnstileCheckEnabled")},\"turnstile_site_key\":${jstr(setting("TurnstileSiteKey"))},\"github_oauth\":${setting_on("GitHubOAuthEnabled")},\"github_client_id\":${jstr(setting("GitHubClientId"))},\"discord_oauth\":${setting_on("discord.enabled")},\"discord_client_id\":${jstr(setting("discord.client_id"))},")
-    out.push("\"linuxdo_oauth\":${setting_on("LinuxDOOAuthEnabled")},\"linuxdo_client_id\":${jstr(setting("LinuxDOClientId"))},\"linuxdo_minimum_trust_level\":${setting_int("LinuxDOMinimumTrustLevel")},\"oidc_enabled\":${setting_on("oidc.enabled")},\"oidc_client_id\":${jstr(setting("oidc.client_id"))},\"oidc_authorization_endpoint\":${jstr(setting("oidc.authorization_endpoint"))},\"oidc_display_name\":${jstr(oidc_name())},\"telegram_oauth\":false,\"wechat_login\":false,${passkey_status()}")
+    out.push("\"linuxdo_oauth\":${setting_on("LinuxDOOAuthEnabled")},\"linuxdo_client_id\":${jstr(setting("LinuxDOClientId"))},\"linuxdo_minimum_trust_level\":${setting_int("LinuxDOMinimumTrustLevel")},\"oidc_enabled\":${setting_on("oidc.enabled")},\"oidc_client_id\":${jstr(setting("oidc.client_id"))},\"oidc_authorization_endpoint\":${jstr(setting("oidc.authorization_endpoint"))},\"oidc_display_name\":${jstr(oidc_name())},\"telegram_oauth\":${setting_on("TelegramOAuthEnabled")},\"telegram_oauth_configured\":${telegram_ready()},\"wechat_login\":${setting_on("WeChatAuthEnabled")},\"wechat_qrcode\":${jstr(setting("WeChatAccountQRCodeImageURL"))},${realms_status()}${passkey_status()}")
     out.push("\"quota_remind_enabled\":${setting_on("QuotaRemindEnabled")},\"quota_remind_threshold\":${setting_int("QuotaRemindThreshold")},")
     out.push("\"checkin_enabled\":${setting_on("checkin_setting.enabled")},\"default_collapse_sidebar\":${setting_on("DefaultCollapseSidebar")},")
     out.push("\"user_agreement_enabled\":${!setting("legal.user_agreement").trim().is_empty()},\"privacy_policy_enabled\":${!setting("legal.privacy_policy").trim().is_empty()},\"HeaderNavModules\":\"\",\"SidebarModulesAdmin\":\"\",")

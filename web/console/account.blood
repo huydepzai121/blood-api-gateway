@@ -1813,9 +1813,11 @@ pub fn draw_security(s: State, mut v: web.View<Msg>) {
                                     v.class("grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3")
                                     v.attr("aria-label", "Account Bindings")
                                     bound_line(s, 99, "Email", s.user.email, .OpenBindEmail, mut v)
-                                    for i in 0u32..4u32 {
-                                        if s.service_on(i) {
-                                            bound_line(s, i, SERVICES[i.to_u64()].1, s.linked_to(i), .AskProof(.Bind(i)), mut v)
+                                    for i in s.services([WECHAT, 0, 1, 2, 4, 3]) {
+                                        if i < REALMS {
+                                            bound_line(s, i, SERVICES[i.to_u64()].1, s.linked_to(i), if i == WECHAT { Msg.OpenWechat } else { Msg.AskProof(.Bind(i)) }, mut v)
+                                        } else {
+                                            realm_line(s, i, mut v)
                                         }
                                     }
                                 }
@@ -2049,7 +2051,7 @@ priv fn bound_line(s: State, i: u32, label: str, value: str, msg: Msg, mut v: we
                         }
                     }
                 }
-                leaf(mut v, "p", "text-muted-foreground truncate text-xs", if on { value } else { "Not bound" })
+                leaf(mut v, "p", "text-muted-foreground truncate text-xs", if on && i != WECHAT { value } else { "Not bound" })
             }
         }
         v.button { v =>
@@ -2071,7 +2073,130 @@ pub fn State.linked_to(s: State, i: u32) -> str {
         0 => u.github_id.clone(),
         1 => u.discord_id.clone(),
         2 => u.oidc_id.clone(),
-        _ => u.linux_do_id.clone(),
+        3 => u.linux_do_id.clone(),
+        4 => u.telegram_id.clone(),
+        _ => u.wechat_id.clone(),
+    }
+}
+
+/// An account at a provider that the root account added.
+priv fn realm_line(s: State, i: u32, mut v: web.View<Msg>) {
+    let p = s.site.custom_oauth_providers[(i - REALMS).to_u64()]
+    let tie: Option<Tie> = .None
+    for t in s.ties.own { if t.provider_id == p.id { tie = .Some(t.clone()) } }
+    let value = if tie is .Some(t) { if t.provider_user_id.is_empty() { "Bound" } else { t.provider_user_id.clone() } } else { "Not bound" }
+    v.li { v =>
+        v.class("flex min-w-0 items-center justify-between gap-2 rounded-lg border px-2.5 py-2")
+        box(mut v, "flex min-w-0 items-center gap-2") { v =>
+            box(mut v, "bg-muted shrink-0 rounded-md p-1.5") { v =>
+                icon(mut v, "link2", "24", "h-4 w-4")
+            }
+            box(mut v, "min-w-0") { v =>
+                box(mut v, "flex items-center gap-1.5") { v =>
+                    v.p { v =>
+                        v.class("truncate text-sm font-medium")
+                        v.attr("title", p.name)
+                        v.attr("translate", "no")
+                        v.text(p.name)
+                    }
+                    if tie.is_some() {
+                        badge(CARD_BADGE_OK, "Bound", mut v)
+                    }
+                }
+                leaf(mut v, "p", "text-muted-foreground truncate text-xs", value)
+            }
+        }
+        if tie.is_some() {
+            v.button { v =>
+                v.class(UNLINK_BUTTON)
+                v.attr("type", "button")
+                v.attr("id", "unbind-${p.slug}")
+                v.attr("data-slot", "button")
+                v.disabled(s.busy)
+                v.on_click(.AskDelete(.Unlink(p.id)))
+                icon(mut v, "unlink", "24", "mr-1 h-3 w-3")
+                v.text("Unbind")
+            }
+        } else {
+            v.button { v =>
+                v.class(BIND_BUTTON)
+                v.attr("type", "button")
+                v.attr("id", "bind-${p.slug}")
+                v.attr("data-slot", "button")
+                v.disabled(s.busy)
+                v.on_click(.AskProof(.Bind(i)))
+                v.text("Bind")
+            }
+        }
+    }
+}
+
+/// Asks before an account is unlinked.
+pub fn draw_unlink(s: State, id: i64, mut v: web.View<Msg>) {
+    let name = ""
+    for t in s.ties.own { if t.provider_id == id { name = t.provider_name.clone() } }
+    confirm_dialog(s, "Confirm Unbind", s.say("Are you sure you want to unbind {{provider}}? You will no longer be able to log in via this method.", [("provider", name)]), "Confirm Unbind", mut v)
+}
+
+pub fn draw_wechat_bind(s: State, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class(OVERLAY_DIALOG)
+        if true { v.attr("data-open", "") }
+        v.attr("role", "presentation")
+        v.attr("data-slot", "dialog-overlay")
+        v.on_click(.CloseDialog)
+    }
+    v.div { v =>
+        v.class(DIALOG_FORM)
+        if true { v.attr("data-open", "") }
+        v.attr("role", "dialog")
+        v.attr("aria-modal", "true")
+        v.attr("aria-label", "Bind WeChat")
+        v.attr("tabindex", "-1")
+        v.attr("data-slot", "dialog-content")
+        v.attr("style", "--dialog-content-height: auto;")
+        v.div { v =>
+            v.class("flex flex-col gap-2 flex-shrink-0 text-start")
+            v.attr("data-slot", "dialog-header")
+            v.h2 { v =>
+                v.class("text-base leading-none font-medium")
+                v.attr("data-slot", "dialog-title")
+                v.text("Bind WeChat")
+            }
+        }
+        box(mut v, "-mx-1 min-h-0 overflow-x-hidden overflow-y-auto overscroll-contain h-[var(--dialog-content-height)]") { v =>
+            box(mut v, DIALOG_BODY) { v =>
+                v.form { v =>
+                    v.class("space-y-4")
+                    v.on_submit(.SendWechat)
+                    wechat_picture(s, "size-48 rounded-lg border object-contain", mut v)
+                    v.div { v =>
+                        v.class("grid gap-2")
+                        v.attr("data-slot", "form-item")
+                        v.label { v =>
+                            v.class(LABEL)
+                            v.attr("data-slot", "form-label")
+                            v.attr("for", "wechat-code")
+                            v.text("Verification code")
+                        }
+                        v.input { v =>
+                            v.class(INPUT)
+                            v.attr("id", "wechat-code")
+                            v.attr("type", "text")
+                            v.attr("data-slot", "form-control")
+                            v.attr("autocomplete", "one-time-code")
+                            v.attr("placeholder", "Enter the verification code")
+                            v.disabled(s.busy)
+                            v.attr("aria-invalid", if s.wechat_problem.is_empty() { "false" } else { "true" })
+                            v.prop_str("value", s.wechat)
+                            v.on_input(.Type(.WechatCode))
+                        }
+                        field_error(s.wechat_problem, mut v)
+                    }
+                }
+            }
+        }
+        dialog_bar(.CloseDialog, "Bind", .SendWechat, s.busy, mut v)
     }
 }
 

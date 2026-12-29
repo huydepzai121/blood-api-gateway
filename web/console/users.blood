@@ -431,7 +431,7 @@ pub fn draw_user_menu(s: State, id: i64, mut v: web.View<Msg>) {
                     } else if !root {
                         menu_item(.AskProof(.Manage(id, .Promote)), "Promote", "arrow-up", MENU_ITEM, mut v)
                     }
-                    menu_item(.Unavailable, "Manage Bindings", "link2", MENU_ITEM, mut v)
+                    menu_item(.AskDelete(.Ties(id)), "Manage Bindings", "link2", MENU_ITEM, mut v)
                     menu_item(.OpenSheet(.Subs(id)), "Manage Subscriptions", "credit-card", MENU_ITEM, mut v)
                     menu_line(mut v)
                     menu_item_if(!root, .AskDelete(.ResetKey(id)), "Reset Passkey", "key-round", MENU_ITEM, mut v)
@@ -1014,7 +1014,7 @@ pub fn draw_verify(s: State, mut v: web.View<Msg>) {
                                 v.attr("data-slot", "tabs-list")
                                 v.attr("data-variant", "default")
                                 for (way, open) in s.ways {
-                                    let label = match way { .Code => "Authenticator code", .Passkey => "Passkey", _ => "Password" }
+                                    let label = match way { .Code => "Authenticator code", .Passkey => "Passkey", .Linked => "Linked account", _ => "Password" }
                                     let shut = !open || s.busy
                                     v.button { v =>
                                         v.class(TAB)
@@ -1039,6 +1039,24 @@ pub fn draw_verify(s: State, mut v: web.View<Msg>) {
                                         v.class("text-muted-foreground flex items-center gap-2 text-sm")
                                         icon(mut v, "key-round", "24", "size-5")
                                         v.text("We will prompt your device to confirm using biometrics or your hardware key.")
+                                    }
+                                } else if s.way == Way.Linked {
+                                    leaf(mut v, "p", "text-muted-foreground text-sm", "Continue with an account already linked to your profile.")
+                                    box(mut v, "flex flex-wrap gap-2") { v =>
+                                        for i in 0..s.helpers.len() {
+                                            v.button { v =>
+                                                v.class(BTN_PRIMARY)
+                                                v.attr("type", "button")
+                                                v.attr("id", "prove-$i")
+                                                v.attr("data-slot", "button")
+                                                v.disabled(s.busy)
+                                                v.on_click(.ProveWith(i))
+                                                if s.busy && s.helper == s.helpers[i].slug {
+                                                    icon(mut v, "loader-circle", "24", "size-4 animate-spin")
+                                                }
+                                                v.text("Continue with ${s.helpers[i].name}")
+                                            }
+                                        }
                                     }
                                 } else if !coded {
                                     v.label { v =>
@@ -1081,7 +1099,22 @@ pub fn draw_verify(s: State, mut v: web.View<Msg>) {
                 }
             }
         }
-        dialog_bar(.CloseDialog, "Verify", .SubmitProof, s.busy || !s.can_prove(), mut v)
+        if s.way == Way.Linked {
+            v.div { v =>
+                v.class(DIALOG_BAR)
+                v.attr("data-slot", "dialog-footer")
+                v.button { v =>
+                    v.class(BTN_OUTLINE)
+                    v.attr("type", "button")
+                    v.attr("data-slot", "button")
+                    v.on_click(.CloseDialog)
+                    v.text("Cancel")
+                }
+            }
+            dialog_cross(.CloseDialog, mut v)
+        } else {
+            dialog_bar(.CloseDialog, "Verify", .SubmitProof, s.busy || !s.can_prove(), mut v)
+        }
     }
 }
 
@@ -1099,7 +1132,8 @@ priv fn proof_text(s: State) -> (str, str) {
         .Enter => ("Complete sign-in", "Verify your identity to finish signing in."),
         .ResetStep(_) => ("Verify to reset 2FA", change),
         .ResetKey(_) => ("Verify to reset passkey", change),
-        .BindEmail | .Bind(_) | .StepOn | .StepCodes | .StepOff | .KeyOn | .KeyOff => ("Security verification", "Confirm your identity before accessing this sensitive action."),
+        .Untie(_, _) => ("Verify to unbind account", s.say("Confirm your identity before unbinding {{provider}} from this user.", [("provider", s.ties.label.clone())])),
+        .BindEmail | .Bind(_) | .StepOn | .StepCodes | .StepOff | .KeyOn | .KeyOff | .BindWechat | .Unlink(_) => ("Security verification", "Confirm your identity before accessing this sensitive action."),
     }
 }
 

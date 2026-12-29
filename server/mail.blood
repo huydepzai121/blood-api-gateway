@@ -112,6 +112,8 @@ pub enum SecurityNews {
     EmailChanged
     EmailConfirmed
     Linked(str)
+    Unlinked
+    WechatLinked
 }
 
 /// Tells an account's owner that its security settings changed. Accounts without an address hear nothing.
@@ -122,6 +124,8 @@ pub fn tell_owner(lang: str, to: str, news: SecurityNews) needs { sql.Db, std.sy
         .EmailChanged => in_lang(lang, "Email address changed", "邮箱地址已更换", "電子郵件地址已更換"),
         .EmailConfirmed => in_lang(lang, "Email address confirmed", "邮箱地址已确认", "電子郵件地址已確認"),
         .Linked(p) => in_lang(lang, "Login account linked: $p", "已绑定登录账号 $p", "已綁定登入帳號 $p"),
+        .Unlinked => in_lang(lang, "Login account unlinked", "已解绑登录账号", "已解綁登入帳號"),
+        .WechatLinked => in_lang(lang, "WeChat account linked", "已绑定微信账号", "已綁定微信帳號"),
     }
     let system = setting("SystemName")
     let e = html_text(event)

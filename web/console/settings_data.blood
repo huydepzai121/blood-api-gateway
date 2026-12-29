@@ -70,7 +70,7 @@ pub const SECTIONS: [Section; 39] = [
 ]
 
 /// Settings the gateway or the console acts on. The others are kept, and used by nothing yet.
-pub const WORKING: [str; 187] = [
+pub const WORKING: [str; 195] = [
     "MjAccountFilterEnabled",
     "MjActionCheckSuccessEnabled",
     "MjForwardUrlEnabled",
@@ -185,7 +185,15 @@ pub const WORKING: [str; 187] = [
     "global.thinking_model_blacklist",
     "DataExportEnabled",
     "log_setting.max_range_days",
-    "log_setting.user_export_enabled system_task_setting.retention_days",
+    "log_setting.user_export_enabled",
+    "system_task_setting.retention_days",
+    "TelegramOAuthEnabled",
+    "telegram.client_id",
+    "telegram.client_secret",
+    "WeChatAuthEnabled",
+    "WeChatServerAddress",
+    "WeChatServerToken",
+    "WeChatAccountQRCodeImageURL",
     "DisplayTokenStatEnabled",
     "legal.user_agreement",
     "legal.privacy_policy",
@@ -478,7 +486,10 @@ priv fn auth_oauth() -> Vec<Item> {
         field("oidc.user_info_endpoint", "User Info Endpoint (Optional)", "Override auto-discovered endpoint", ""),
         end(),
         when("tab", "3", "flex-1 text-sm outline-none grid min-w-0 gap-x-5 gap-y-6 lg:grid-cols-2 [&>[data-slot=form-item]]:min-w-0"),
-        words_of("p", "text-muted-foreground text-sm lg:col-span-2", "Telegram sign-in is not part of this version yet."),
+        special("guide-telegram"),
+        toggle("TelegramOAuthEnabled", "Enable Telegram OAuth", "Allow users to sign in with Telegram"),
+        secret("telegram.client_secret", "Client Secret", "Telegram OAuth Client Secret from BotFather", ""),
+        field("telegram.client_id", "Client ID", "Telegram OAuth Client ID from BotFather", ""),
         end(),
         when("tab", "4", "flex-1 text-sm outline-none grid min-w-0 gap-x-5 gap-y-6 lg:grid-cols-2 [&>[data-slot=form-item]]:min-w-0"),
         special("guide-linuxdo"),
@@ -488,7 +499,10 @@ priv fn auth_oauth() -> Vec<Item> {
         field("LinuxDOMinimumTrustLevel", "Minimum Trust Level", "0", "Minimum LinuxDO trust level required"),
         end(),
         when("tab", "5", "flex-1 text-sm outline-none grid min-w-0 gap-x-5 gap-y-6 lg:grid-cols-2 [&>[data-slot=form-item]]:min-w-0"),
-        words_of("p", "text-muted-foreground text-sm lg:col-span-2", "WeChat sign-in is not part of this version yet."),
+        toggle("WeChatAuthEnabled", "Enable WeChat Auth", "Allow users to sign in with WeChat"),
+        field("WeChatServerAddress", "Server Address", "https://wechat-server.example.com", ""),
+        secret("WeChatServerToken", "Server Token", "Server Token", ""),
+        field("WeChatAccountQRCodeImageURL", "QR Code Image URL", "https://example.com/qr-code.png", ""),
         end(),
         end(),
         end(),
@@ -526,7 +540,6 @@ priv fn auth_bot_protection() -> Vec<Item> {
 
 priv fn auth_custom_oauth() -> Vec<Item> {
     [
-        words_of("p", "text-muted-foreground text-sm", "Manage custom OAuth providers for user authentication"),
         special("custom-oauth"),
     ]
 }

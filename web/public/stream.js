@@ -71,7 +71,8 @@
 
   // Port message: {url} opens a link to another program or page in a new tab, {go} opens a page here, and
   // {fluent} hands a key to the FluentRead extension, answered with fluent "sent" or "missing".
-  // {link: {url, state}} opens a sign-in service in its own window, answered with linked {query} or with unlinked
+  // {link: {url, state, why}} opens a sign-in service in its own window ({link: {hold}} only the window, for an address
+  // that comes later, and {link: {drop}} gives it up), answered with linked {query} or with unlinked
   // "blocked", "closed" or "late"; {linked: {ok, why}} then tells that window how it went.
   let link = null;
   const drop = (why) => {
@@ -84,22 +85,32 @@
     drop();
     link.ctx.push("linked", JSON.stringify({ query: String(e.data.query) }));
   });
-  const openLink = ({ url, state }, ctx) => {
-    if (!/^https?:\/\//i.test(url)) return;
+  let held = null;
+  const openLink = ({ url, state, why, hold, drop: leave }, ctx) => {
+    if (leave) {
+      held?.close();
+      held = null;
+      if (link) { clearInterval(link.watch); link.win.close(); link = null; }
+      return;
+    }
+    if (hold) { held?.close(); held = window.open("", "_blank"); return; }
+    const win = why ? held : window.open("", "_blank");
+    held = null;
+    if (!/^https?:\/\//i.test(url)) { win?.close(); return ctx.push("unlinked", "closed"); }
     drop("closed");
-    const win = window.open("", "_blank");
-    if (!win) return ctx.push("unlinked", "blocked");
+    if (!win || win.closed) return ctx.push("unlinked", win ? "closed" : "blocked");
     link = { win, state, ctx, until: Date.now() + 600000 };
     link.watch = setInterval(() => { if (win.closed) drop("closed"); else if (Date.now() > link.until) drop("late"); }, 500);
     // The new window starts at this origin, so the mark is there when the service sends it back.
     win.sessionStorage.setItem("new-api:link", state);
+    win.sessionStorage.setItem("new-api:link-why", why || "1");
     win.location.replace(url);
   };
   // In that window: hand the service's answer to the page that opened it.
   const back = new URLSearchParams(location.search);
   if (window.opener && location.pathname.startsWith("/oauth/") && back.get("state") && sessionStorage.getItem("new-api:link") === back.get("state")) {
     const root = document.getElementById("root");
-    root.setAttribute("data-bw-state", `${root.getAttribute("data-bw-state")}&linking=1`);
+    root.setAttribute("data-bw-state", `${root.getAttribute("data-bw-state")}&linking=${sessionStorage.getItem("new-api:link-why") === "verify" ? "verify" : 1}`);
     window.opener.postMessage({ type: "new-api:link", state: back.get("state"), query: location.search.slice(1) }, location.origin);
   }
 

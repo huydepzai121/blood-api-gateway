@@ -38,6 +38,17 @@ pub layer Exchange.Gateway(web_dir: str, started: i64, flights: std.sync.Shared<
                 }
             }
             let detects = path == "/api/channel/upstream_updates/detect" && req.method() is .Post
+            let finds = path == "/api/custom-oauth-provider/discovery" && req.method() is .Post
+            let wechats = path == "/api/oauth/wechat/bind" && req.method() is .Post
+            if finds || wechats {
+                return match if finds { plan_discovery(req, rid)? } else { plan_wechat_bind(req, rid)? } {
+                    .Refuse(r) => .Reply(r),
+                    .Send { flight, upstream } => {
+                        std.sync.Shared.with_mutex(flights, { mut all => all.insert(meta.request_id, move flight) })
+                        .Pipe { upstream, flight: http.FlightId.new(meta.request_id) }
+                    },
+                }
+            }
             let quotes = path == "/api/ratio_sync/fetch" && req.method() is .Post
             if detects || quotes || studies(req.method(), path) {
                 return match if detects { plan_detect(req, rid)? } else if quotes { plan_quest(req, rid)? } else { plan_study(req, path, rid)? } {

@@ -113,6 +113,15 @@ CREATE TABLE IF NOT EXISTS email_flows(
 CREATE TABLE IF NOT EXISTS oauth_flows(
   hash TEXT PRIMARY KEY, provider TEXT NOT NULL, intent TEXT NOT NULL, user_id INTEGER NOT NULL, session_hash TEXT NOT NULL,
   browser TEXT NOT NULL, aff TEXT NOT NULL, expires_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS custom_oauth_providers(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, slug TEXT NOT NULL UNIQUE, icon TEXT NOT NULL, enabled INTEGER NOT NULL,
+  client_id TEXT NOT NULL, client_secret TEXT NOT NULL, authorization_endpoint TEXT NOT NULL, token_endpoint TEXT NOT NULL,
+  user_info_endpoint TEXT NOT NULL, scopes TEXT NOT NULL, user_id_field TEXT NOT NULL, username_field TEXT NOT NULL,
+  display_name_field TEXT NOT NULL, email_field TEXT NOT NULL, well_known TEXT NOT NULL, auth_style INTEGER NOT NULL,
+  access_policy TEXT NOT NULL, access_denied_message TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS user_oauth_bindings(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, provider_id INTEGER NOT NULL, provider_user_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL, UNIQUE(user_id, provider_id), UNIQUE(provider_id, provider_user_id));
 CREATE TABLE IF NOT EXISTS model_prices(
   model_name TEXT PRIMARY KEY, per_call REAL NOT NULL, input REAL NOT NULL, completion REAL NOT NULL, cache REAL NOT NULL,
   cache_write REAL NOT NULL DEFAULT 1.25);
@@ -190,6 +199,12 @@ pub fn create_schema() needs { sql.Db } fails { sql.Error } {
         }
         sql.exec_script("ALTER TABLE auth_sessions ADD COLUMN login_method TEXT NOT NULL DEFAULT 'password'")?
     }
+    for name in ["wechat_id", "telegram_id"] {
+        let there = try sql"SELECT ${sql.unsafe_raw(name)} FROM users LIMIT 1".scalar_opt<str>()
+        if there.is_err() { sql.exec_script("ALTER TABLE users ADD COLUMN $name TEXT NOT NULL DEFAULT ''; CREATE UNIQUE INDEX IF NOT EXISTS idx_users_$name ON users($name) WHERE $name <> ''")? }
+    }
+    let noted = try sql"SELECT notes FROM oauth_flows LIMIT 1".scalar_opt<str>()
+    if noted.is_err() { sql.exec_script("ALTER TABLE oauth_flows ADD COLUMN notes TEXT NOT NULL DEFAULT ''")? }
     let weighed = try sql"SELECT balance FROM channels LIMIT 1".scalar_opt<f64>()
     if weighed.is_err() { sql.exec_script("ALTER TABLE channels ADD COLUMN balance REAL NOT NULL DEFAULT 0; ALTER TABLE channels ADD COLUMN balance_updated_time INTEGER NOT NULL DEFAULT 0; ALTER TABLE channels ADD COLUMN balance_error TEXT NOT NULL DEFAULT ''")? }
     let watched = try sql"SELECT settings FROM channels LIMIT 1".scalar_opt<str>()

@@ -6,7 +6,7 @@ It is a modified version, started in December 2026, and not an official New API 
 ## What works
 
 - First-run setup, sign in, sign up, sign out, session refresh, list of signed-in devices, consent to the user agreement and privacy policy.
-- E-mail through SMTP or Resend: codes for new accounts, password resets, changing the address, address rules. Sign-in through GitHub, Discord, LinuxDO and OpenID Connect, and binding them to an account.
+- E-mail through SMTP or Resend: codes for new accounts, password resets, changing the address, address rules. Sign-in through GitHub, Discord, LinuxDO, OpenID Connect, Telegram, WeChat and OAuth providers of your own (templates, discovery, paths into the reply, rules about who may enter); linking and unlinking them, also for administrators, and proving who one is with them.
 - Passkeys: sign-in, second step after a password, proof before a sensitive change, and a change of domain that keeps older passkeys working. Keys may be ES256, EdDSA or RS256.
 - Two-factor sign-in with backup codes, Turnstile, daily check-in, and menu entries an administrator hides.
 - The public home page and its footer, Rankings, and chat presets: pages inside the console, apps that open from an API key, CC Switch and AstrLink.
@@ -37,7 +37,6 @@ It is a modified version, started in December 2026, and not an official New API 
 ## What does not work yet
 
 - Pages: Request processing. System Info has no management of log files, and logs leave out request policy decisions.
-- Sign-in through Telegram, WeChat and custom OAuth providers.
 - Payment methods named by a react-icons name show no picture; a picture address works.
 - Passkey attestation is not checked, and domains are not compared with the public suffix list. Tested with Chromium's virtual authenticator, not with a real device.
 - E-mail needs a server with TLS 1.3 and a valid certificate; there is no way to skip the check, and no NTLM sign-in.
@@ -55,7 +54,7 @@ It is a modified version, started in December 2026, and not an official New API 
 - Model pages leave out the rate limit table, because the original fills it with example figures.
 - Buttons for unfinished features answer "Not part of this version yet".
 - Notices are drawn as Markdown without raw HTML, formulas or diagrams. Balances and usage follow the display currency; the price of a model is always typed in dollars.
-- Payment, e-mail, sign-in services, io.net, Midjourney, Sora, Claude, Gemini and Uptime Kuma were tested against stand-in servers only, never with real accounts.
+- Payment, e-mail, sign-in services (Telegram, WeChat and your own providers included), io.net, Midjourney, Sora, Claude, Gemini and Uptime Kuma were tested against stand-in servers only, never with real accounts.
 - Blood is pre-alpha and its TLS code has not been audited. Do not put this on the public internet with real keys yet.
 
 ## Run
@@ -93,7 +92,7 @@ python3 tools/billing.py                           # see its first lines
 RUN=folder node tools/settings-flow.cjs             # own database
 RUN=folder node tools/formats.mjs                   # official OpenAI, Claude and Gemini clients
 node tools/flow.cjs http://localhost:3000 shots     # empty database
-node tools/{account,auth,chat,playground,square,pay,stripe,twofa,passkey,checkin,audit,logs,system,plans,channels,flocks,sync,notices,groups,cache,currency,look,tasks,gates,rigs,plugins}-flow.cjs # a test server; the first lines of each say what it needs
+node tools/{account,auth,chat,playground,square,pay,stripe,twofa,passkey,checkin,audit,logs,system,plans,channels,flocks,sync,notices,groups,cache,currency,look,signin,tasks,gates,rigs,plugins}-flow.cjs # a test server; the first lines of each say what it needs
 ```
 
 The browser tests need Playwright. Browsers allow passkeys on localhost only, so `tools/passkey-flow.cjs` wants `http://localhost:PORT`. They change settings and balances, so never run them against a real server.

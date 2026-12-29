@@ -248,7 +248,7 @@ priv fn setting_problem(o: Setting) -> Option<str> {
 priv fn locks_out(key: str) -> bool needs { sql.Db } {
     match key {
         "PasswordLoginEnabled" => !other_ways_in(""),
-        "GitHubOAuthEnabled" | "LinuxDOOAuthEnabled" | "discord.enabled" | "oidc.enabled" => !setting_on("PasswordLoginEnabled") && !other_ways_in(key),
+        "GitHubOAuthEnabled" | "LinuxDOOAuthEnabled" | "discord.enabled" | "oidc.enabled" | "TelegramOAuthEnabled" | "WeChatAuthEnabled" => !setting_on("PasswordLoginEnabled") && !other_ways_in(key),
         _ => false,
     }
 }
@@ -264,6 +264,16 @@ priv fn is_json(text: str) -> bool {
         true
     } catch { std.json.Bad { .. } => false }
 }
+
+/// A sign-in service, what has to be filled in before it can be turned on, and the refusal.
+priv const SWITCH_NEEDS: [(str, str, str); 6] = [
+    ("GitHubOAuthEnabled", "GitHubClientId", "Cannot enable GitHub OAuth. Enter the GitHub OAuth Client ID and Client Secret first."),
+    ("discord.enabled", "discord.client_id", "Cannot enable Discord OAuth. Enter the Discord OAuth Client ID and Client Secret first."),
+    ("oidc.enabled", "oidc.client_id", "Cannot enable OIDC. Enter the OIDC Client ID and Client Secret first."),
+    ("LinuxDOOAuthEnabled", "LinuxDOClientId", "Cannot enable LinuxDO OAuth. Enter the LinuxDO OAuth Client ID and Client Secret first."),
+    ("WeChatAuthEnabled", "WeChatServerAddress", "Cannot enable WeChat login. Enter the WeChat login settings first."),
+    ("TelegramOAuthEnabled", "telegram.client_id telegram.client_secret", ""),
+]
 
 /// `PUT /api/option` with `{key, value}`, or `PUT /api/option/batch` with a list of them: all or none.
 pub fn save_settings(req: http.Request, many: bool) -> http.Response needs { sql.Db } fails { sql.Error } {
@@ -284,6 +294,20 @@ pub fn save_settings(req: http.Request, many: bool) -> http.Response needs { sql
         if o.key == "TurnstileCheckEnabled" { guards = o.value.trim() == "true" }
     }
     if guards && site_key.trim().is_empty() { return refuse("Cannot enable Turnstile verification. Enter the Turnstile settings first.") }
+    for (on, needs, why) in SWITCH_NEEDS {
+        let wanted = false
+        for o in list { if o.key == on && o.value.trim() == "true" { wanted = true } }
+        if wanted {
+            for key in needs.split(" ") {
+                let value = setting(key)
+                for o in list { if o.key == key && (!o.value.is_empty() || !is_secret(key)) { value = o.value.clone() } }
+                if value.trim().is_empty() {
+                    if on == "TelegramOAuthEnabled" { return flow_problem("TELEGRAM_OAUTH_NOT_CONFIGURED", TELEGRAM_OFF) }
+                    return refuse(why)
+                }
+            }
+        }
+    }
     if epay_key_problem(list) is .Some(why) { return refuse(why) }
     if keep_domains(mut list)? is .Some(why) { return refuse(why) }
     let _ = sql.tx_write<i64>({ mut tx: sql.Tx =>

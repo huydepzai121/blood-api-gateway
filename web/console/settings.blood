@@ -858,16 +858,15 @@ priv fn special_part(s: State, name: str, mut v: web.View<Msg>) {
                 v.attr("data-slot", "tabs")
                 v.attr("data-settings-form-span", "full")
                 v.div { v =>
-                    v.class(TABS_WIDE)
+                    v.class(TABS_SIX)
                     v.attr("role", "tablist")
                     v.attr("data-orientation", "horizontal")
                     v.attr("data-slot", "tabs-list")
                     v.attr("data-variant", "default")
-                    v.attr("style", "width: 100%;")
                     for i in 0u32..6u32 {
                         let label = ["GitHub", "Discord", "OIDC", "Telegram", "LinuxDO", "WeChat"][i.to_u64()]
                         v.button { v =>
-                            v.class(TAB_WIDE)
+                            v.class(TAB)
                             v.attr("type", "button")
                             v.attr("role", "tab")
                             v.attr("aria-selected", if i == s.option_tab { "true" } else { "false" })
@@ -1069,41 +1068,7 @@ priv fn special_part(s: State, name: str, mut v: web.View<Msg>) {
             }
         }
         "custom-oauth" => {
-            box(mut v, "overflow-hidden rounded-md border") { v =>
-                v.table { v =>
-                    v.class(TABLE)
-                    v.attr("data-slot", "table")
-                    v.thead { v =>
-                        v.class("[&_tr]:border-b")
-                        v.attr("data-slot", "table-header")
-                        v.tr { v =>
-                            v.class(HEAD_ROW)
-                            v.attr("data-slot", "table-row")
-                            for label in ["Icon", "Name", "Slug", "Status", "Client ID", "Actions"] {
-                                v.th { v =>
-                                    v.class(HEAD_CELL)
-                                    v.attr("data-slot", "table-head")
-                                    v.text(label)
-                                }
-                            }
-                        }
-                    }
-                    v.tbody { v =>
-                        v.class("[&>tr]:h-15 [&_tr:last-child]:border-0")
-                        v.attr("data-slot", "table-body")
-                        v.tr { v =>
-                            v.class(HEAD_ROW)
-                            v.attr("data-slot", "table-row")
-                            v.td { v =>
-                                v.class("p-2 align-middle whitespace-nowrap h-24 text-center")
-                                v.attr("data-slot", "table-cell")
-                                v.attr("colspan", "6")
-                                v.text("Custom sign-in providers are not part of this version yet.")
-                            }
-                        }
-                    }
-                }
-            }
+            draw_realms(s, mut v)
         }
         "version" => {
             box(mut v, "grid gap-6 sm:grid-cols-2") { v =>

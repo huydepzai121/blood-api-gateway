@@ -193,6 +193,12 @@ pub enum Ask {
     Flock(FlockAsk)
     Watch(WatchAsk)
     Sync(SyncAsk)
+    Realm(RealmAsk)
+    /// WeChat: signing in, and linking the account.
+    WechatIn
+    WechatBind
+    /// The start of a proof with a linked account.
+    ProveState
     /// The shops in Waffo Pancake, and a new shop with a product.
     Shops
     NewShop
@@ -255,6 +261,7 @@ priv fn is_list(ask: Ask) -> bool {
     match ask {
         .CleanTask | .Nodes | .ActiveTasks | .TaskHistory | .LinkModels | .Catalog | .HealthAll | .Ranks | .HealthOne | .Keys | .Channels | .Logs | .Audit | .Drawings | .Works | .Found | .Person | .Stat | .Users | .Groups | .Codes | .Plans | .Subs | .Offers | .OwnSubs | .Me | .Sessions | .Orders | .Quote(_) | .Usage | .Models | .Vendors | .Options | .Uptime | .PageText => true,
         .Sync(a) => a == SyncAsk.Prices || a == SyncAsk.Facts || a == SyncAsk.Sources,
+        .Realm(a) => a == RealmAsk.List || a == RealmAsk.Own || a == RealmAsk.Ties || a == RealmAsk.Person || a == RealmAsk.Find,
         .Flock(a) => a == FlockAsk.Models || a == FlockAsk.Known,
         .Rig(a) => a != RigAsk.Save && a != RigAsk.Drop,
         .Gear(a) => match a { .Option | .List | .Detail | .Versions | .Other | .Markets | .Offers | .Code | .Offer => true, _ => false },
@@ -500,7 +507,13 @@ priv fn enter_with(mut s: State, i: u32, mut cmds: web.Cmds<Msg>) {
         cmds.replace_state(s.path())
         return
     }
-    send(mut s, .Entered, "GET", "/api/oauth/${SERVICES[i.to_u64()].0}?$answer", "", mut cmds)
+    let slug = s.service_slug(i)
+    send(mut s, .Entered, "GET", "/api/oauth/$slug?$answer", "", mut cmds)
+}
+
+/// What is wrong with a code from WeChat, or "".
+priv fn wechat_wrong(code: str) -> str {
+    if code.trim().is_empty() { "Enter the verification code" } else if code.trim().len() > 128 { "Invalid verification code" } else { "" }
 }
 
 /// Runs the one-second timer while something counts down.
@@ -740,6 +753,7 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
         }
         .Settings(n) => {
             let items = settings_items(SECTIONS[n.to_u64()].path)
+            if SECTIONS[n.to_u64()].path == "auth/custom-oauth" { load_realms(mut s, mut cmds) }
             if SECTIONS[n.to_u64()].path == "operations/logs" {
                 s.clean_at = s.now - 30 * 86_400
                 s.clean_task = .None
@@ -758,8 +772,8 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
             s.option_saved = []
             s.option_rows = []
             s.agree = false
+            s.loading = !keys.is_empty()
             if !keys.is_empty() {
-                s.loading = true
                 if keys.contains("payment_setting.compliance_confirmed") { keys = "$keys,payment_setting.compliance_confirmed_at,payment_setting.compliance_confirmed_by" }
                 send(mut s, .Options, "GET", "/api/option/?keys=$keys", "", mut cmds)
             }
@@ -797,6 +811,7 @@ priv fn load(mut s: State, mut cmds: web.Cmds<Msg>) {
         }
         .Security => {
             send(mut s, .Me, "GET", "/api/user/self", "", mut cmds)
+            if !s.site.custom_oauth_providers.is_empty() { send(mut s, .Realm(.Own), "GET", "/api/user/oauth/bindings", "", mut cmds) }
             send(mut s, .Sessions, "GET", "/api/user/sessions", "", mut cmds)
             send(mut s, .StepStatus, "GET", "/api/user/2fa/status", "", mut cmds)
             send(mut s, .PassStatus, "GET", "/api/user/passkey", "", mut cmds)
@@ -1040,7 +1055,13 @@ priv fn chat_news(mut s: State, name: str, data: str, mut cmds: web.Cmds<Msg>) -
         "linked" => {
             // The query a service sent back to the window that was opened.
             let got = std.json.decode<LinkAnswer>(data) ?? LinkAnswer {}
-            send(mut s, .Linked, "GET", "/api/oauth/${SERVICES[s.binding.service.to_u64()].0}?${got.query}", "", mut cmds)
+            if s.dialog == Dialog.Verify {
+                let helper = s.helper.clone()
+                send(mut s, .Proved, "GET", "/api/oauth/$helper?${got.query}", "", mut cmds)
+                return true
+            }
+            let slug = s.service_slug(s.binding.service)
+            send(mut s, .Linked, "GET", "/api/oauth/$slug?${got.query}", "", mut cmds)
         }
         "unlinked" => {
             s.busy = false
@@ -1049,7 +1070,7 @@ priv fn chat_news(mut s: State, name: str, data: str, mut cmds: web.Cmds<Msg>) -
                 "late" => "OAuth authorization timed out. Please try again.",
                 _ => "OAuth authorization was cancelled.",
             }
-            toast(mut s, false, why, mut cmds)
+            if s.dialog == Dialog.Verify { s.proof_problem = why.clone() } else { toast(mut s, false, why, mut cmds) }
         }
         "end" => {
             if !s.play.busy { return false }
@@ -1311,6 +1332,8 @@ pub fn State.field_text(s: State, field: Field) -> str {
         .Gear(f) => s.gears.typed(f),
         .Flock(f) => s.flock.typed(f),
         .Sync(f) => s.sync_text(f),
+        .Realm(f) => s.realm_text(f),
+        .WechatCode => s.wechat.clone(),
         .RigPart(n) => s.rigs.part(n.to_u64()),
         .GatePart(n) => s.gates.part(n.to_u64()),
         .OptionCell(row, col) => s.option_rows[row][col].clone(),
@@ -1464,6 +1487,11 @@ priv fn typed(mut s: State, field: Field, move text: str, mut cmds: web.Cmds<Msg
         .Gear(f) => gear_typed(mut s, f, text),
         .Flock(f) => flock_typed(mut s, f, text, mut cmds),
         .Sync(f) => sync_typed(mut s, f, text),
+        .Realm(f) => realm_typed(mut s, f, text),
+        .WechatCode => {
+            s.wechat = text
+            if !s.wechat_problem.is_empty() { s.wechat_problem = wechat_wrong(s.wechat) }
+        }
         .RigPart(n) => rig_typed(mut s, n.to_u64(), text, mut cmds),
         .GatePart(n) => if n.to_u64() < s.gates.parts.len() { s.gates.parts[n.to_u64()] = text },
         .KeyName => {
@@ -2250,7 +2278,7 @@ priv fn offer_ways(mut s: State, methods: Vec<ProofWay>) {
     s.way = .Shut
     s.ways = []
     for m in methods {
-        let way = match m.method { "2fa" => Way.Code, "passkey" => Way.Passkey, "password" => Way.Password, _ => continue }
+        let way = match m.method { "2fa" => Way.Code, "passkey" => Way.Passkey, "password" => Way.Password, "oauth" => Way.Linked, _ => continue }
         s.ways.push((way, m.available))
         if m.available && s.way == Way.Shut { s.way = way }
         if m.reason is .Some(why) { s.proof_problem = why.clone() }
@@ -2342,7 +2370,10 @@ priv fn proof_scope(s: State) -> (str, str) {
         .ResetStep(id) => ("admin.user.2fa.disable", "{\"user_id\":$id}"),
         .AddAdmin => ("admin.user.create", "{\"role\":$ROLE_ADMIN}"),
         .BindEmail => ("account.binding.bind", "{\"provider\":\"email\",\"email\":${json_text(s.binding.email)}}"),
-        .Bind(i) => ("account.binding.bind", "{\"provider\":\"${SERVICES[i.to_u64()].0}\"}"),
+        .Bind(i) => ("account.binding.bind", "{\"provider\":${json_text(s.service_slug(i))}}"),
+        .BindWechat => ("account.binding.bind", "{\"provider\":\"wechat\",\"code\":${json_text(s.wechat.trim())}}"),
+        .Unlink(id) => ("account.binding.unbind", "{\"provider_id\":$id}"),
+        .Untie(user, what) => ("admin.user.binding.clear", if what < 0 { "{\"user_id\":$user,\"binding_type\":\"${TIE_KINDS[(-1 - what).to_u64()].0}\"}" } else { "{\"user_id\":$user,\"provider_id\":$what}" }),
         .StepOn => ("2fa.setup", "{}"),
         .StepCodes => ("2fa.backup_codes.regenerate", "{}"),
         .StepOff => ("2fa.disable", "{}"),
@@ -2416,8 +2447,23 @@ priv fn proved(mut s: State, mut cmds: web.Cmds<Msg>) {
             send(mut s, .BindMail, "POST", "/api/oauth/email/bind/start", "{\"email\":${json_text(s.binding.email)}}", mut cmds)
         }
         .Bind(i) => {
-            let body = "{\"provider\":\"${SERVICES[i.to_u64()].0}\",\"intent\":\"bind\"}"
+            let body = "{\"provider\":${json_text(s.service_slug(i))},\"intent\":\"bind\"}"
             send(mut s, .LinkService(i), "POST", "/api/oauth/state", body, mut cmds)
+        }
+        .BindWechat => {
+            s.dialog = .WechatBind
+            s.busy = true
+            send(mut s, .WechatBind, "POST", "/api/oauth/wechat/bind", "{\"code\":${json_text(s.wechat.trim())}}", mut cmds)
+        }
+        .Unlink(id) => send(mut s, .Realm(.Unlink), "POST", "/api/user/oauth/bindings/$id/unbind", "", mut cmds),
+        .Untie(user, what) => {
+            s.dialog = .Ties(user)
+            s.ties.waits = 1
+            if what < 0 {
+                send(mut s, .Realm(.Untie), "POST", "/api/user/$user/bindings/${TIE_KINDS[(-1 - what).to_u64()].0}/clear", "", mut cmds)
+            } else {
+                send(mut s, .Realm(.Untie), "POST", "/api/user/$user/oauth/bindings/$what/unbind", "", mut cmds)
+            }
         }
     }
 }
@@ -3050,6 +3096,7 @@ priv fn menu_selector(m: Menu, s_mobile: bool) -> str {
         .SquareHead => "#menu-square-head",
         .PageSize => "#menu-page-size",
         .Sync(m) => sync_selector(m),
+        .Realm(m) => realm_selector(m),
         .KeyRow(id) => "#menu-key-$id",
         .SideChat => "#menu-side-chat",
         .CcModel(i) => "#menu-cc-$i",
@@ -3542,8 +3589,14 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
         }
         .UseService(i) => {
             if s.busy || s.door.leaving != 99 || must_agree(mut s, mut cmds) { return true }
+            if i == WECHAT {
+                s.wechat = ""
+                s.dialog = .WechatIn
+                cmds.focus_sel("#wechat-code")
+                return true
+            }
             s.door.leaving = i
-            let body = json_object([("provider", json_text(SERVICES[i.to_u64()].0)), ("intent", "\"login\""), ("aff", json_text(s.came_by))])
+            let body = json_object([("provider", json_text(s.service_slug(i))), ("intent", "\"login\""), ("aff", json_text(s.came_by))])
             send(mut s, .Service(i), "POST", "/api/oauth/state", body, mut cmds)
         }
         .OpenBindEmail => {
@@ -3551,6 +3604,36 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             s.busy = false
             s.dialog = .BindEmail
             cmds.focus_sel("#bind-email")
+        }
+        .OpenWechat => {
+            s.wechat = ""
+            s.wechat_problem = ""
+            s.busy = false
+            s.dialog = .WechatBind
+            cmds.focus_sel("#wechat-code")
+        }
+        .SendWechat => {
+            cmds.prevent_default()
+            if s.busy { return false }
+            if s.dialog == Dialog.WechatIn {
+                if s.wechat.trim().is_empty() { return false }
+                s.busy = true
+                let code = web.percent_encode(s.wechat)
+                send(mut s, .WechatIn, "GET", "/api/oauth/wechat?code=$code", "", mut cmds)
+            } else {
+                s.wechat_problem = wechat_wrong(s.wechat)
+                if s.wechat_problem.is_empty() { ask_proof(mut s, .BindWechat, mut cmds) } else { cmds.focus_sel("#wechat-code") }
+            }
+        }
+        .ProveWith(n) => {
+            if s.busy || n >= s.helpers.len() { return false }
+            s.busy = true
+            s.proof_problem = ""
+            s.helper = s.helpers[n].slug.clone()
+            // Opened by the click itself, or a browser would block it.
+            cmds.port(LINK_OPENER, "{\"link\":{\"hold\":true}}")
+            let (scope, context) = proof_scope(s)
+            send(mut s, .ProveState, "POST", "/api/oauth/state", json_object([("provider", json_text(s.helper)), ("intent", "\"verify\""), ("scope", json_text(scope)), ("context", context)]), mut cmds)
         }
         .SubmitBindEmail => {
             cmds.prevent_default()
@@ -3566,7 +3649,7 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             s.dialog = .None
             s.busy = true
             let i = s.binding.service
-            cmds.port(LINK_OPENER, "{\"link\":{\"url\":${json_text(s.service_url(i, s.binding.state))},\"state\":${json_text(s.binding.state)}}}")
+            cmds.port(LINK_OPENER, "{\"link\":{\"url\":${json_text(if s.binding.visit.is_empty() { s.service_url(i, s.binding.state) } else { s.binding.visit })},\"state\":${json_text(s.binding.state)}}}")
         }
         .OptionTab(n) => {
             s.option_tab = n
@@ -3635,6 +3718,7 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
         .Flock(act) => flock_act(mut s, act, mut cmds),
         .Watch(act) => watch_act(mut s, act, mut cmds),
         .Sync(act) => sync_act(mut s, act, mut cmds),
+        .Realm(act) => realm_act(mut s, act, mut cmds),
         .PancakeMake(sure) => {
             if s.gates.making || s.gates.looking || !s.pancake_ready() { return false }
             let back = s.gate("WaffoPancakeReturnURL").trim().clone()
@@ -3826,10 +3910,18 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                 let ways = s.wallet.shop_ways()
                 s.plans.way = if ways.is_empty() { 0 } else { ways[0] }
             }
+            if d is .Ties(_) {
+                s.ties.all = false
+                s.ties.links = []
+                s.ties.user = User {}
+                load_ties(mut s, mut cmds)
+            }
             cmds.focus_sel("#confirm-delete, #confirm-ask, #buy-balance")
         }
         .CloseDialog => {
             if sync_step_back(mut s) { return true }
+            if s.dialog is .Ties(_) && s.ties.asking >= 0 { s.ties.asking = -1; return true }
+            if s.dialog == Dialog.Realm && s.busy { return true }
             if s.dialog == Dialog.Watch {
                 if s.busy { return true }
                 if s.watch.asking { s.watch.asking = false; return true }
@@ -3853,10 +3945,13 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                 cmds.port(PASS_DEVICE, "{\"stop\":true}")
                 s.pass.errand = .None
             }
+            if s.dialog == Dialog.Verify && s.way == Way.Linked { cmds.port(LINK_OPENER, "{\"link\":{\"drop\":true}}") }
             // Giving up the identity check leads back to the address.
             let from = if s.dialog == Dialog.Verify { s.proof } else { Proof.None }
             s.dialog = match from {
                 .BindEmail => .BindEmail,
+                .BindWechat => .WechatBind,
+                .Untie(id, _) => .Ties(id),
                 .StepCodes => .StepCodes,
                 .StepOff => .StepOff,
                 .ResetStep(id) => .ResetStep(id),
@@ -3947,7 +4042,21 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                     let how = "remove_from_channels=${s.drop_from_channels}&remove_pricing=${s.drop_price}"
                     send(mut s, .DropModel, "DELETE", "/api/models/$id?$how", "", mut cmds)
                 }
-                .Rig(_) | .GearUsed | .GearUpload | .GearSources | .FlockTag | .FlockEdit | .FlockMany | .MapAdd | .MapMissing | .Watch | .SyncPrices | .SyncFacts | .Missing => s.busy = false,
+                .Rig(_) | .GearUsed | .GearUpload | .GearSources | .FlockTag | .FlockEdit | .FlockMany | .MapAdd | .MapMissing | .Watch | .SyncPrices | .SyncFacts | .Missing | .Realm | .WechatIn | .WechatBind => s.busy = false,
+                .DropRealm(id) => send(mut s, .Realm(.Drop), "POST", "/api/custom-oauth-provider/$id/delete", "", mut cmds),
+                .Unlink(id) => {
+                    for t in s.ties.own { if t.provider_id == id { s.ties.label = t.provider_name.clone() } }
+                    ask_proof(mut s, .Unlink(id), mut cmds)
+                }
+                .Ties(id) => {
+                    let lines = s.tie_list()
+                    let at = s.ties.asking
+                    s.busy = false
+                    s.ties.asking = -1
+                    if at < 0 || at.to_u64() >= lines.len() { return false }
+                    s.ties.label = lines[at.to_u64()].label.clone()
+                    ask_proof(mut s, .Untie(id, lines[at.to_u64()].id), mut cmds)
+                }
                 .FlockDrop => send(mut s, .Flock(.Drop), "POST", "/api/channel/batch", "{\"ids\":${picked_json(s)}}", mut cmds),
                 .FlockStep => send(mut s, .Flock(.Step), "PUT", "/api/channel/tag", "{\"tag\":${json_text(s.flock.tag)},\"${if s.flock.first { "priority" } else { "weight" }}\":${s.flock.value}}", mut cmds),
                 .GearsOff => turn_gears(mut s, false, mut cmds),
@@ -4917,7 +5026,7 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
         }
         .Service(i) => {
             if (std.json.decode<ServiceFlowReply>(body) ?? ServiceFlowReply {}).data is .Some(flow) {
-                cmds.port(LINK_OPENER, "{\"go\":${json_text(s.service_url(i, flow.flow_token))}}")
+                cmds.port(LINK_OPENER, "{\"go\":${json_text(if flow.authorization_url.is_empty() { s.service_url(i, flow.flow_token) } else { flow.authorization_url })}}")
             } else {
                 s.door.leaving = 99
                 toast(mut s, false, r.message, mut cmds)
@@ -4944,7 +5053,7 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
         .LinkService(i) => {
             s.busy = false
             if (std.json.decode<ServiceFlowReply>(body) ?? ServiceFlowReply {}).data is .Some(flow) {
-                s.binding = Binding { service: i, state: flow.flow_token.clone() }
+                s.binding = Binding { service: i, state: flow.flow_token.clone(), visit: flow.authorization_url.clone() }
                 s.dialog = .BindGo
                 cmds.focus_sel("#dialog-ok")
             } else {
@@ -4954,7 +5063,50 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
         .Linked => {
             // The other window shows the outcome too, or closes.
             cmds.port(LINK_OPENER, "{\"linked\":{\"ok\":${r.success},\"why\":${json_text(r.message)}}}")
-            if worked(mut s, r, "Binding successful!", mut cmds) { send(mut s, .Me, "GET", "/api/user/self", "", mut cmds) }
+            if worked(mut s, r, "Binding successful!", mut cmds) {
+                send(mut s, .Me, "GET", "/api/user/self", "", mut cmds)
+                if !s.site.custom_oauth_providers.is_empty() { send(mut s, .Realm(.Own), "GET", "/api/user/oauth/bindings", "", mut cmds) }
+            }
+        }
+        .WechatIn => {
+            s.busy = false
+            let got = (std.json.decode<SessionReply>(body) ?? SessionReply {}).data
+            if got is .Some(session) && session.require_verification {
+                s.wechat = ""
+                ask_code(mut s, session.clone(), mut cmds)
+                return
+            }
+            if got is .Some(session) && !session.access_token.is_empty() {
+                s.wechat = ""
+                s.dialog = .None
+                signed_in(mut s, session.clone(), mut cmds)
+                let to = s.home()
+                visit(mut s, to, mut cmds)
+                cmds.replace_state(s.path())
+                toast(mut s, true, "Signed in via WeChat", mut cmds)
+            } else {
+                toast(mut s, false, if r.message.is_empty() { "Login failed" } else { r.message.clone() }, mut cmds)
+            }
+        }
+        .WechatBind => if worked(mut s, r, "Binding successful!", mut cmds) {
+            s.dialog = .None
+            s.wechat = ""
+            send(mut s, .Me, "GET", "/api/user/self", "", mut cmds)
+        },
+        .ProveState => {
+            let got = (std.json.decode<ServiceFlowReply>(body) ?? ServiceFlowReply {}).data
+            if s.dialog != Dialog.Verify || got is .None {
+                cmds.port(LINK_OPENER, "{\"link\":{\"drop\":true}}")
+                if s.dialog == Dialog.Verify {
+                    s.busy = false
+                    s.proof_problem = r.message.clone()
+                }
+                return
+            }
+            if got is .Some(flow) {
+                let url = if flow.authorization_url.is_empty() { s.service_url(s.service_at(s.helper), flow.flow_token) } else { flow.authorization_url.clone() }
+                cmds.port(LINK_OPENER, "{\"link\":{\"url\":${json_text(url)},\"state\":${json_text(flow.flow_token)},\"why\":\"verify\"}}")
+            }
         }
         .BindMail | .BindCodes => {
             let got = std.json.decode<MailFlowReply>(body) ?? MailFlowReply {}
@@ -5232,6 +5384,7 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
             if first && s.auth == Auth.In { s.wishes = NoticeForm.of(s.user.setting, s.site.purse()) }
             if first && s.site.default_collapse_sidebar && !s.fold_kept { s.collapsed = true }
             cmds.set_title(s.site.system_name)
+            if first && s.auth == Auth.In && s.route == Route.Security && !s.site.custom_oauth_providers.is_empty() { send(mut s, .Realm(.Own), "GET", "/api/user/oauth/bindings", "", mut cmds) }
             if first && is_chat(s.route) { load_chat(mut s, mut cmds) }
         }
         .Notice => s.notice = (std.json.decode<TextReply>(body) ?? TextReply {}).data.clone(),
@@ -5536,6 +5689,7 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
         .Proved => {
             let got = (std.json.decode<ProofReply>(body) ?? ProofReply {}).data
             if s.dialog != Dialog.Verify { return }
+            if s.way == Way.Linked { cmds.port(LINK_OPENER, "{\"linked\":{\"ok\":${r.success},\"why\":${json_text(r.message)}}}") }
             if got is .Some(proof) {
                 keep_pass_domain(mut s, mut cmds)
                 s.pass.errand = .None
@@ -5553,6 +5707,7 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
             let got = (std.json.decode<ProofWaysReply>(body) ?? ProofWaysReply {}).data
             s.way = .Shut
             if got is .Some(ways) && ways.methods.len() > 0 {
+                s.helpers = ways.oauth_providers.clone()
                 offer_ways(mut s, ways.methods)
                 cmds.focus_sel("#proof")
             } else {
@@ -5830,6 +5985,7 @@ priv fn finish(mut s: State, ask: Ask, r: Reply, body: str, mut cmds: web.Cmds<M
         .Flock(what) => flock_answer(mut s, what, r, body, mut cmds),
         .Watch(what) => watch_answer(mut s, what, r, body, mut cmds),
         .Sync(what) => sync_answer(mut s, what, r, body, mut cmds),
+        .Realm(what) => realm_answer(mut s, what, r, body, mut cmds),
         .Shops => {
             s.gates.looking = false
             if (std.json.decode<PayState>(body) ?? PayState {}).message != "success" {

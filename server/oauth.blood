@@ -1,4 +1,4 @@
-/// Signing in with GitHub, Discord, Linux DO or any OpenID Connect provider, and linking such an account
+/// Signing in with GitHub, Discord, Linux DO, Telegram or any provider the root account adds, and linking such an account
 /// to one that exists.
 ///
 /// The browser asks for a `state`, visits the provider and comes back to `/oauth/<provider>` with a code.
@@ -10,7 +10,7 @@ priv const FLOW_SECONDS: i64 = 600
 priv const FLOW_COOKIE: str = "new_api_oauth"
 
 /// A provider and how its account is noted here.
-priv struct Provider {
+pub struct Provider {
     slug: str,
     name: str,
     column: str,
@@ -19,7 +19,12 @@ priv struct Provider {
     secret: str,
     token_url: str,
     user_url: str,
+    /// One the root account added, or `None` for those built in.
+    realm: Option<Realm> = .None,
 }
+
+/// The services built in, in the order the console shows them.
+priv const BUILT_IN: [str; 5] = ["github", "discord", "oidc", "linuxdo", "telegram"]
 
 /// The base address of a stand-in for all providers, or "". Only the environment sets it.
 priv fn stand_in(path: str, real: str) -> str needs { sql.Db } {
@@ -27,7 +32,7 @@ priv fn stand_in(path: str, real: str) -> str needs { sql.Db } {
     if base.is_empty() { real.clone() } else { "$base/$path" }
 }
 
-priv fn Provider.of(slug: str) -> Option<Provider> needs { sql.Db } {
+pub fn Provider.of(slug: str) -> Option<Provider> needs { sql.Db } {
     match slug {
         "github" => .Some(Provider {
             slug: "github", name: "GitHub", column: "github_id", enabled: setting_on("GitHubOAuthEnabled"),
@@ -52,7 +57,29 @@ priv fn Provider.of(slug: str) -> Option<Provider> needs { sql.Db } {
             token_url: stand_in("linuxdo/token", "https://connect.linux.do/oauth2/token"),
             user_url: stand_in("linuxdo/user", "https://connect.linux.do/api/user"),
         }),
-        _ => .None,
+        "telegram" => .Some(Provider {
+            slug: "telegram", name: "Telegram", column: "telegram_id", enabled: telegram_ready(),
+            id: setting("telegram.client_id").trim().clone(), secret: setting("telegram.client_secret").trim().clone(), token_url: "", user_url: "",
+        }),
+        _ => {
+            let .Some(r) = Realm.named(slug) else { return .None }
+            .Some(Provider {
+                slug: r.slug.clone(), name: r.name.clone(), column: "", enabled: r.enabled, id: r.client_id.clone(), secret: r.client_secret.clone(),
+                token_url: r.token_endpoint.trim().clone(), user_url: r.user_info_endpoint.trim().clone(), realm: .Some(r),
+            })
+        },
+    }
+}
+
+/// The id of this person at one of the services built in, or "".
+pub fn User.account_at(u: User, slug: str) -> str {
+    match slug {
+        "github" => u.github_id.clone(),
+        "discord" => u.discord_id.clone(),
+        "oidc" => u.oidc_id.clone(),
+        "linuxdo" => u.linux_do_id.clone(),
+        "telegram" => u.telegram_id.clone(),
+        _ => "",
     }
 }
 
@@ -63,7 +90,9 @@ pub fn oidc_name() -> str needs { sql.Db } {
 
 /// Whether anyone could sign in without a password, leaving out the provider that `but` turns on.
 pub fn other_ways_in(but: str) -> bool needs { sql.Db } {
-    for slug in ["github", "discord", "oidc", "linuxdo"] {
+    if but != "WeChatAuthEnabled" && setting_on("WeChatAuthEnabled") && !setting("WeChatServerAddress").trim().is_empty() { return true }
+    if !realms(false).is_empty() { return true }
+    for slug in BUILT_IN {
         if Provider.of(slug) is .Some(p) { if p.enabled && p.switch() != but && !p.id.is_empty() && !p.secret.is_empty() { return true } }
     }
     false
@@ -74,6 +103,7 @@ priv fn Provider.switch(p: Provider) -> str {
     match p.slug {
         "github" => "GitHubOAuthEnabled",
         "linuxdo" => "LinuxDOOAuthEnabled",
+        "telegram" => "TelegramOAuthEnabled",
         _ => "${p.slug}.enabled",
     }
 }
@@ -81,17 +111,35 @@ priv fn Provider.switch(p: Provider) -> str {
 // ── Starting ─────────────────────────────────────────────────────────────────
 
 @derive(std.Json)
-priv struct FlowForm { provider: str = "", intent: str = "", aff: str = "" }
+priv struct FlowForm { provider: str = "", intent: str = "", aff: str = "", scope: str = "", context: ProofContext = ProofContext {} }
 
 /// `POST /api/oauth/state`: a value that works once, within ten minutes, for this provider and purpose.
 /// It is tied to the browser by a cookie, so nobody can be signed in with a link someone else prepared.
 pub fn start_flow(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let f = std.json.decode_bytes<FlowForm>(req.body_bytes()) ?? return refuse("Invalid parameters")
     let binds = f.intent == "bind"
-    if (!binds && f.intent != "login") || f.aff.len() > 32 || (binds && !f.aff.is_empty()) { return refuse("Invalid parameters") }
+    let proves = f.intent == "verify"
+    if (!binds && !proves && f.intent != "login") || f.aff.len() > 32 || ((binds || proves) && !f.aff.is_empty()) || (!proves && !f.scope.is_empty()) { return refuse("Invalid parameters") }
     let .Some(p) = Provider.of(f.provider) else { return refuse("Invalid parameters") }
     let user_id: i64 = 0
     let session = ""
+    let state = random_text(48)
+    let notes = FlowNotes {}
+    let visit = ""
+    if p.slug == "telegram" {
+        if telegram_problem() is .Some(no) { return no }
+        visit = telegram_start(state, mut notes)
+    }
+    if proves {
+        let .Some(user) = current_user(req) else { return unauthorized("Sign in to bind an account") }
+        if !is_scope(f.scope) { return flow_problem("SECURITY_PROOF_SCOPE_MISMATCH", "Verification does not match this action.") }
+        if !proves_elsewhere(user)? { return flow_problem("SECURITY_PROOF_METHOD_MISMATCH", "This verification method is not allowed for this action.") }
+        if linked_id(user, p)?.is_empty() || !p.enabled { return flow_problem("SECURITY_METHOD_UNAVAILABLE", "This verification method is currently unavailable.") }
+        notes.scope = f.scope.clone()
+        notes.context = f.context.text()
+        user_id = user.id
+        session = session_hash(req)
+    }
     if binds {
         let .Some(user) = current_user(req) else { return unauthorized("Sign in to bind an account") }
         if missing_proof(req, "account.binding.bind", ProofContext { provider: p.slug.clone() })? is .Some(no) { return no }
@@ -100,16 +148,15 @@ pub fn start_flow(req: http.Request) -> http.Response needs { sql.Db, std.sys.Cl
     }
     let now = now_s()
     let ends = now + FLOW_SECONDS
-    let state = random_text(48)
     let mark = random_text(48)
     let _ = sql"DELETE FROM oauth_flows WHERE expires_at <= $now".exec()?
-    let _ = sql"INSERT INTO oauth_flows(hash, provider, intent, user_id, session_hash, browser, aff, expires_at) VALUES(${digest(state)}, ${p.slug}, ${f.intent}, $user_id, $session, ${digest(mark)}, ${f.aff}, $ends)".exec()?
-    ok_data("{\"flow_token\":${jstr(state)},\"expires_at\":$ends}")
+    let _ = sql"INSERT INTO oauth_flows(hash, provider, intent, user_id, session_hash, browser, aff, notes, expires_at) VALUES(${digest(state)}, ${p.slug}, ${f.intent}, $user_id, $session, ${digest(mark)}, ${f.aff}, ${std.json.encode(notes)}, $ends)".exec()?
+    ok_data("{\"flow_token\":${jstr(state)},\"expires_at\":$ends${if visit.is_empty() { "" } else { ",\"authorization_url\":${jstr(visit)}" }}}")
         .with_added_header("Set-Cookie", "$FLOW_COOKIE=$mark; Path=/api/oauth; Max-Age=$FLOW_SECONDS; HttpOnly; SameSite=Strict")
 }
 
 @derive(sql.Row)
-priv struct FlowRow { intent: str, user_id: i64, session_hash: str, browser: str, aff: str }
+priv struct FlowRow { intent: str, user_id: i64, session_hash: str, browser: str, aff: str, notes: str }
 
 // ── Coming back ──────────────────────────────────────────────────────────────
 
@@ -149,11 +196,16 @@ pub struct Errand {
     /// Prices, or model metadata, being gathered from elsewhere.
     quest: Option<Quest> = .None,
     study: Option<Study> = .None,
+    /// The address asked for discovery, or Telegram's ID token.
+    extra: str = "",
+    /// What a proof made with a linked account is good for, or "".
+    scope: str = "",
+    context: str = "",
     /// The `X-SIGNATURE` header of the last reply.
     mark: str = "",
 }
 
-pub enum ErrandStep { Token, Account, Price, Checkout, Expire, Person, Models, Balance, Drawing, Video, Gear, Gate, Rig, Quest, Study }
+pub enum ErrandStep { Token, Account, Price, Checkout, Expire, Person, Models, Balance, Drawing, Video, Gear, Gate, Rig, Quest, Study, Discovery, Keys, Wechat }
 
 /// What an errand does with a reply: another call, or the console's answer.
 pub enum Next {
@@ -167,17 +219,19 @@ priv const CALL_LIMIT: http.ClientTimeout = http.ClientTimeout { connect_ms: 10_
 pub fn plan_oauth(req: http.Request, slug: str, rid: str) -> Planned needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let mismatch = "State parameter is empty or mismatched"
     let query = std.text.from_utf8_lossy(req.query())
+    if slug == "wechat" { return plan_wechat(req, rid) }
     let .Some(p) = Provider.of(slug) else { return .Refuse(refuse("Unknown OAuth provider")) }
     let state = digest(query_value(query, "state"))
-    let row = sql"SELECT intent, user_id, session_hash, browser, aff FROM oauth_flows WHERE hash = $state AND provider = $slug AND expires_at > ${now_s()}".query_opt<FlowRow>()?
+    let row = sql"SELECT intent, user_id, session_hash, browser, aff, notes FROM oauth_flows WHERE hash = $state AND provider = $slug AND expires_at > ${now_s()}".query_opt<FlowRow>()?
     let .Some(flow) = row else { return .Refuse(refuse_status(403, mismatch)) }
     if digest(cookie_value(req, FLOW_COOKIE)) != flow.browser { return .Refuse(refuse_status(403, mismatch)) }
-    if flow.intent == "bind" {
+    if flow.intent != "login" {
         let mine = if current_user(req) is .Some(u) { u.id == flow.user_id && session_hash(req) == flow.session_hash } else { false }
         if !mine { return .Refuse(refuse_status(403, mismatch)) }
     }
     // Used up here, so that a code can't be tried twice.
     if sql"DELETE FROM oauth_flows WHERE hash = $state".exec()? != 1 { return .Refuse(refuse_status(403, mismatch)) }
+    if p.slug == "telegram" { if telegram_problem() is .Some(no) { return .Refuse(no) } }
     if !p.enabled { return .Refuse(refuse("${p.name} login and registration has not been enabled by administrator")) }
     let told = query_value(query, "error")
     if !told.is_empty() {
@@ -186,10 +240,15 @@ pub fn plan_oauth(req: http.Request, slug: str, rid: str) -> Planned needs { sql
     }
     let code = query_value(query, "code")
     if code.is_empty() || code.len() > 4096 { return .Refuse(refuse("Invalid authorization code")) }
-    let .Some(call) = token_call(p, code, req.header("Host") ?? "") else { return .Refuse(refuse("Failed to get token from ${p.name}, please check settings")) }
+    let notes = std.json.decode<FlowNotes>(flow.notes) ?? FlowNotes {}
+    let made = if p.slug == "telegram" { telegram_call(code, notes) } else { token_call(p, code, req.header("Host") ?? "") }
+    let .Some(call) = move made else {
+        if p.slug == "telegram" { return .Refuse(telegram_failed()) }
+        return .Refuse(refuse("Failed to get token from ${p.name}, please check settings"))
+    }
     let errand = Errand {
         step: .Token, slug: slug.clone(), user_id: flow.user_id, session: flow.session_hash, aff: flow.aff, lang: mail_lang(req),
-        agent: req.header("User-Agent") ?? "", ip: caller_ip(req), rid: rid.clone(),
+        agent: req.header("User-Agent") ?? "", ip: caller_ip(req), rid: rid.clone(), scope: notes.scope.clone(), context: notes.context.clone(),
     }
     .Send { flight: Flight.for_errand(errand, rid), upstream: call }
 }
@@ -215,6 +274,12 @@ pub fn form_call(url: str, form: str, headers: [(str, str)]) -> Option<http.Clie
 
 priv fn token_call(p: Provider, code: str, host: str) -> Option<http.ClientRequest> needs { sql.Db } {
     let home = trimmed_base(setting("ServerAddress"))
+    if p.realm is .Some(r) {
+        if r.auth_style == 2 {
+            let key = std.enc.base64_str(std.bytes.of_str("${p.id}:${p.secret}"), .Standard)
+            return form_call(p.token_url, form_text([("grant_type", "authorization_code"), ("code", code.clone()), ("redirect_uri", "$home/oauth/${p.slug}")]), [("Authorization", "Basic $key")])
+        }
+    }
     match p.slug {
         "github" => {
             let body = "{\"client_id\":${jstr(p.id)},\"client_secret\":${jstr(p.secret)},\"code\":${jstr(code)}}"
@@ -233,7 +298,23 @@ priv fn token_call(p: Provider, code: str, host: str) -> Option<http.ClientReque
 }
 
 @derive(std.Json)
-priv struct TokenReply { access_token: str = "" }
+priv struct TokenReply { access_token: str = "", token_type: str = "", error: str = "" }
+
+/// The token in a reply that is JSON or, as older services send it, a form.
+priv fn read_token(reply: str) -> TokenReply {
+    if (try std.json.decode<TokenReply>(reply)) is .Ok(t) { return t }
+    if reply.trim().starts_with("{") || reply.trim().starts_with("<") { return TokenReply {} }
+    TokenReply { access_token: query_value(reply, "access_token"), token_type: query_value(reply, "token_type"), error: query_value(reply, "error") }
+}
+
+test "a token as JSON and as a form" {
+    assert read_token("{\"access_token\":\"a1\",\"token_type\":\"bearer\"}").access_token == "a1"
+    assert read_token("access_token=a%2B1&scope=user&token_type=bearer").access_token == "a+1"
+    assert read_token("<html>access_token=x</html>").access_token == ""
+}
+
+/// Whether a reply of ours says that it worked.
+priv fn reply_worked(r: http.Response) -> bool { std.text.from_utf8_lossy(r.body.as_bytes()).contains("\"success\":true") }
 
 /// Carries an errand on with the reply to its last call.
 pub fn Errand.go_on(mut e: Errand, status: u16, reply: str) -> Next needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
@@ -248,32 +329,90 @@ pub fn Errand.go_on(mut e: Errand, status: u16, reply: str) -> Next needs { sql.
         return gate_step(mut e, status, reply, mark)?
     }
     if e.step is .Price || e.step is .Checkout || e.step is .Expire { return stripe_step(mut e, status, reply)? }
+    if e.step is .Discovery { return .Done(discovery_step(e, status, reply)) }
+    if e.step is .Wechat { return .Done(wechat_step(e, status, reply)?) }
     let .Some(p) = Provider.of(e.slug) else { return .Done(refuse("Unknown OAuth provider")) }
+    if e.slug == "telegram" {
+        if e.step is .Token {
+            let next = telegram_token(mut e, status, reply)
+            if next is .Done(_) && e.scope.is_empty() && e.user_id > 0 { if User.find(e.user_id) is .Some(u) { note_link(u, p.slug, false, e.ip, e.agent, e.rid)? } }
+            return next
+        }
+        let .Some(who) = telegram_person(e, status, reply) else {
+            if e.scope.is_empty() && e.user_id > 0 { if User.find(e.user_id) is .Some(u) { note_link(u, p.slug, false, e.ip, e.agent, e.rid)? } }
+            return .Done(telegram_failed())
+        }
+        return .Done(settle_person(e, p, who)?)
+    }
     if status == 502 || status == 504 { return .Done(refuse("Unable to connect to ${p.name} server, please try again later")) }
     if e.step is .Token {
-        let token = (std.json.decode<TokenReply>(reply) ?? TokenReply {}).access_token
-        if token.is_empty() { return .Done(refuse("Failed to get token from ${p.name}, please check settings")) }
+        let got = read_token(reply)
+        let token = got.access_token.clone()
+        if token.is_empty() || !got.error.is_empty() { return .Done(refuse("Failed to get token from ${p.name}, please check settings")) }
         e.step = .Account
         let failed = "Failed to get user information"
         if !p.user_url.starts_with("https://") && !p.user_url.starts_with("http://") { return .Done(refuse(failed)) }
-        let call = (try http.ClientRequest.get(p.user_url).with_bearer(token)).ok() ?? return .Done(refuse(failed))
+        // Some services name a kind of token of their own.
+        let kind = got.token_type.trim().clone()
+        let kept = if p.realm is .None || kind.is_empty() || kind.lower() == "bearer" { "Bearer" } else { kind }
+        let call = (try http.ClientRequest.get(p.user_url).with_header("Authorization", "$kept $token")).ok() ?? return .Done(refuse(failed))
         let named = (try call.with_header("User-Agent", "new-api")).ok() ?? return .Done(refuse(failed))
         let asked = (try named.with_header("Accept", "application/json")).ok() ?? return .Done(refuse(failed))
         return .Call(asked.with_timeout(CALL_LIMIT))
     }
     if status != 200 { return .Done(refuse("Failed to get user information")) }
-    let who = read_person(p.slug, reply) ?? return .Done(refuse("Failed to get user information"))
+    let who: Person = if p.realm is .Some(r) {
+        match r.person(reply) {
+            .Ok(w) => w,
+            .Err(why) => return .Done(refuse(why)),
+        }
+    } else { read_person(p.slug, reply) ?? return .Done(refuse("Failed to get user information")) }
     if who.id.is_empty() { return .Done(refuse("${p.name} returned empty user info, please check settings")) }
     if p.slug == "linuxdo" && who.trust < setting_int("LinuxDOMinimumTrustLevel") {
         return .Done(refuse("Linux DO trust level does not meet the minimum required by administrator"))
     }
+    .Done(settle_person(e, p, who)?)
+}
+
+/// Links, proves or signs in, whatever the visit was for.
+priv fn settle_person(e: Errand, p: Provider, who: Person) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if !e.scope.is_empty() {
+        let .Some(user) = User.find(e.user_id) else { return refuse("User has been deleted") }
+        let still = sql"SELECT count(*) FROM auth_sessions WHERE sid = ${e.session} AND user_id = ${e.user_id} AND expires_at > ${now_s()}".scalar<i64>()?
+        if still == 0 { return unauthorized("Sign in to bind an account") }
+        if linked_id(user, p)? != who.id || !proves_elsewhere(user)? { return flow_problem("OAUTH_ACCOUNT_MISMATCH", "The OAuth account does not match the account linked to your profile.") }
+        note_proof(user, p.slug, e.scope, e.ip, e.agent, e.rid)?
+        return proof_for(e.session, "oauth", e.scope, e.context)?
+    }
     if e.user_id > 0 {
         let reply = link(e, p, who)?
-        let linked = std.text.from_utf8_lossy(reply.body.as_bytes()).contains("\"success\":true")
-        if User.find(e.user_id) is .Some(u) { note_link(u, p.slug, linked, e.ip, e.agent, e.rid)? }
-        return .Done(reply)
+        if User.find(e.user_id) is .Some(u) { note_link(u, p.slug, reply_worked(reply), e.ip, e.agent, e.rid)? }
+        return reply
     }
-    .Done(enter(e, p, who)?)
+    enter(e, p, who)?
+}
+
+/// Who someone is at `p`, or "".
+priv fn linked_id(u: User, p: Provider) -> str needs { sql.Db } fails { sql.Error } {
+    let .Some(r) = p.realm else { return u.account_at(p.slug) }
+    let found: Option<str> = sql"SELECT provider_user_id FROM user_oauth_bindings WHERE user_id = ${u.id} AND provider_id = ${r.id}".scalar_opt<str>()?
+    found ?? ""
+}
+
+/// Whether someone has nothing here to confirm a change with, so that a linked account has to do.
+pub fn proves_elsewhere(u: User) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } { u.password.is_empty() && second_steps(u.id)?.is_empty() }
+
+/// The services that can confirm a change for `u`, as JSON.
+pub fn proving_services(u: User) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let slugs: Vec<str> = []
+    for slug in BUILT_IN { slugs.push(slug.clone()) }
+    for r in realms(false) { slugs.push(r.slug.clone()) }
+    slugs.sort()
+    let out: Vec<str> = []
+    for slug in slugs {
+        if Provider.of(slug) is .Some(p) { if p.enabled && !linked_id(u, p)?.is_empty() { out.push("{\"slug\":${jstr(slug)},\"name\":${jstr(p.name)}}") } }
+    }
+    out
 }
 
 /// Carries an order for a picture or a video on.
@@ -308,7 +447,7 @@ pub fn Errand.give_up(e: Errand) needs { sql.Db, std.sys.Clock } fails { sql.Err
 // ── The account behind the token ─────────────────────────────────────────────
 
 /// Who the provider says it is.
-priv struct Person { id: str, login: str = "", name: str = "", email: str = "", trust: i64 = 0 }
+pub struct Person { id: str, login: str = "", name: str = "", email: str = "", trust: i64 = 0 }
 
 /// A text field that may be missing, null or a number.
 priv fn loose(c: std.json.Cursor, name: str) -> str fails { std.json.Bad } {
@@ -353,8 +492,17 @@ test "accounts of the four providers" {
 }
 
 priv fn holder_of(p: Provider, id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    if p.realm is .Some(r) {
+        let held: Option<i64> = sql"SELECT b.user_id FROM user_oauth_bindings b JOIN users u ON u.id = b.user_id WHERE b.provider_id = ${r.id} AND b.provider_user_id = $id".scalar_opt<i64>()?
+        return held ?? 0
+    }
     let found: Option<i64> = sql"SELECT id FROM users WHERE ${sql.unsafe_raw(p.column)} = $id ORDER BY id LIMIT 1".scalar_opt<i64>()?
     found ?? 0
+}
+
+/// One account at a service per person: a new one takes the place of the old.
+priv fn bind_realm(user: i64, realm: i64, id: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = sql"INSERT INTO user_oauth_bindings(user_id, provider_id, provider_user_id, created_at) VALUES($user, $realm, $id, ${now_s()}) ON CONFLICT(user_id, provider_id) DO UPDATE SET provider_user_id = excluded.provider_user_id".exec()?
 }
 
 /// Links the provider's account to the signed-in one.
@@ -363,14 +511,18 @@ priv fn link(e: Errand, p: Provider, who: Person) -> http.Response needs { sql.D
     let still = sql"SELECT count(*) FROM auth_sessions WHERE sid = ${e.session} AND user_id = ${e.user_id} AND expires_at > ${now_s()}".scalar<i64>()?
     if still == 0 { return unauthorized("Sign in to bind an account") }
     if holder_of(p, who.id)? > 0 { return refuse("This ${p.name} account has already been bound") }
-    let _ = sql"UPDATE users SET ${sql.unsafe_raw(p.column)} = ${who.id} WHERE id = ${e.user_id}".exec()?
-    if User.find(e.user_id) is .Some(u) { tell_owner(e.lang, u.email, .Linked(p.name.clone()))? }
+    if p.realm is .Some(r) { bind_realm(e.user_id, r.id, who.id)? } else {
+        let _ = sql"UPDATE users SET ${sql.unsafe_raw(p.column)} = ${who.id} WHERE id = ${e.user_id}".exec()?
+    }
+    if User.find(e.user_id) is .Some(u) { tell_owner(e.lang, u.email, if p.slug == "wechat" { .WechatLinked } else { .Linked(p.name.clone()) })? }
     json_reply(200, "{\"data\":{\"action\":\"bind\",\"notification_warning\":false},\"message\":\"Binding successful\",\"message_key\":\"Binding successful\",\"success\":true}")
 }
 
 /// Signs in the account that belongs to `who`, opening one if there is none.
 priv fn enter(e: Errand, p: Provider, who: Person) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let id = holder_of(p, who.id)?
+    // Telegram never opens an account.
+    if id == 0 && p.slug == "telegram" { return flow_problem("TELEGRAM_ACCOUNT_NOT_BOUND", "This Telegram account is not linked. Sign in using another method and link it first.") }
     if id == 0 {
         if !setting_on("RegisterEnabled") { return refuse("New user registration has been disabled by administrator") }
         let address = lower_address(who.email)
@@ -384,7 +536,12 @@ priv fn enter(e: Errand, p: Provider, who: Person) -> http.Response needs { sql.
         }
         let shown = if !who.name.trim().is_empty() { who.name.trim().clone() } else if !who.login.is_empty() { who.login.clone() } else { "${p.name} User" }
         let inviter = inviter_of(e.aff)
-        id = sql"INSERT INTO users(username, password, display_name, role, quota, aff_code, email, inviter_id, created_at, ${sql.unsafe_raw(p.column)}) VALUES($name, '', $shown, $ROLE_USER, ${std.num.max(setting_int("QuotaForNewUser"), 0)}, ${random_text(4)}, $address, $inviter, ${now_s()}, ${who.id}) RETURNING id".scalar<i64>()?
+        if p.realm is .Some(r) {
+            id = sql"INSERT INTO users(username, password, display_name, role, quota, aff_code, email, inviter_id, created_at) VALUES($name, '', $shown, $ROLE_USER, ${std.num.max(setting_int("QuotaForNewUser"), 0)}, ${random_text(4)}, $address, $inviter, ${now_s()}) RETURNING id".scalar<i64>()?
+            bind_realm(id, r.id, who.id)?
+        } else {
+            id = sql"INSERT INTO users(username, password, display_name, role, quota, aff_code, email, inviter_id, created_at, ${sql.unsafe_raw(p.column)}) VALUES($name, '', $shown, $ROLE_USER, ${std.num.max(setting_int("QuotaForNewUser"), 0)}, ${random_text(4)}, $address, $inviter, ${now_s()}, ${who.id}) RETURNING id".scalar<i64>()?
+        }
         welcome(id, inviter)?
     }
     let .Some(user) = User.find(id) else { return refuse("User has been deleted") }
